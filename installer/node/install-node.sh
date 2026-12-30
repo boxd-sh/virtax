@@ -1837,14 +1837,18 @@ endpoint_reached() {
 # The kinds of card a link may be, as `ip -d -j link` names a card's kind: none, a plain card. A test gives its own.
 endpoint_kinds=${endpoint_kinds:-}
 
-# What of the host's own goes by the card LINK, one a line: every route by it, IPv4 or IPv6, but the link's own
-# link-local ones and the speaker's own (its protocol, 158).
+# What of the host's own goes by the card LINK, one a line: every route one of whose ways is by it, IPv4 or IPv6, but
+# the link's own link-local ones and the speaker's own (its protocol, 158). Each route is read on one line with all its
+# next hops (-o), so that a route the speaker put on several links is left out whole, and none of its next hops is
+# taken for a route of the host's; and all routes are read, not those `dev` gives, which some kernels give without a
+# route whose next hops are on several cards.
 endpoint_routes() {
     {
-        ip -4 route show table all dev "$1"
-        ip -6 route show table all dev "$1"
-    } 2>/dev/null | grep -v -e ' proto 158' -e '^fe80::/64 ' -e '^local fe80:' -e '^multicast ff00::/8 ' -e '^anycast fe80:' |
-        grep . || true
+        ip -o -4 route show table all
+        ip -o -6 route show table all
+    } 2>/dev/null | sed 's/$/ /' | grep -F -e " dev $1 " |
+        grep -v -e ' proto 158 ' -e '^fe80::/64 ' -e '^local fe80:' -e '^multicast ff00::/8 ' -e '^anycast fe80:' |
+        sed 's/ *\\\t */ /g; s/  *$//' || true
 }
 
 # How systemd-networkd stands to the card LINK when it configures it now, as networkd's own record of the card says it;

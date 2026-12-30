@@ -188,6 +188,12 @@ for card in sp0 sp1 sa sb; do ip netns exec {s} sh -c "echo 0 > /proc/sys/net/ip
         host
     }
 
+    /// A host of its own namespace alone, made by `script` inside it.
+    fn inside_new(&self, script: &str) {
+        sh(&format!("ip netns add {}", self.host));
+        self.inside(script);
+    }
+
     fn inside(&self, script: &str) -> String {
         sh(&format!(
             "ip netns exec {} bash -c {}",
@@ -404,7 +410,7 @@ fn as_root_a_link_in_use_is_refused_and_the_host_is_left_as_it_was() {
     );
     assert_eq!(
         refused("ens-a ens-b", ""),
-        "routes of the host's own go by the card ens-b (default via fe80::1 proto ra metric 1024 pref medium): a link in use for something else is refused, not freed (link-in-use)\n",
+        "routes of the host's own go by the card ens-b (default via fe80::1 dev ens-b proto ra metric 1024 pref medium): a link in use for something else is refused, not freed (link-in-use)\n",
         "a default route a switch's advertisement gave, which adds no address"
     );
     host.inside("ip -6 route del default dev ens-b; ip link set ens-b down");
@@ -1601,4 +1607,97 @@ fn as_root_endpoint_up_refuses_a_link_in_use_before_it_changes_anything() {
         );
         assert_eq!(everything(&host, root.path()), before, "nothing is changed");
     }
+}
+
+/// What install-node.sh's `endpoint_routes` says of the card `card` on a host whose `ip` prints `routes`, IPv4,
+/// as iproute2 prints them: a route with a next hop on each of several cards on several lines (the route, then
+/// a line for each next hop, begun with a tab) unless asked for one line a route (`-o`, which joins them with
+/// a backslash), and only the routes by the card when asked for them (`dev`): a route one of whose next hops is on
+/// it, whole, as the report's hosts print it, and a route by the card alone without its `dev`.
+fn routes_by(card: &str, routes: &str) -> String {
+    let dir = TempDir::new().expect("a directory");
+    std::fs::write(dir.path().join("routes"), routes).expect("the routes");
+    crate::stubs::executable(
+        &dir.path().join("ip"),
+        &format!(
+            r#"#!/bin/sh
+case " $* " in *" -6 "*) exit 0 ;; esac
+routes={routes}
+case " $* " in *" -o "*) routes=$(awk 'NR > 1 && /^\t/ {{ printf "\\%s", $0; next }} NR > 1 {{ print "" }} {{ printf "%s", $0 }} END {{ print "" }}' {routes}) ;; *) routes=$(cat {routes}) ;; esac
+case " $* " in *" dev "*) dev=$(printf '%s\n' "$@" | sed -n '/^dev$/{{n;p;q}}'); printf '%s\n' "$routes" | awk -v dev="$dev" 'function out() {{ if (keep) printf "%s", block; block = ""; keep = 0 }} /^[^\t]/ {{ out(); line = $0; if (index(line, " dev " dev " ")) {{ keep = 1; sub(" dev " dev " ", " ", line) }} block = line "\n"; next }} {{ block = block $0 "\n"; if (index($0, " dev " dev " ")) keep = 1 }} END {{ out() }}' ;; *) printf '%s\n' "$routes" ;; esac
+"#,
+            routes = dir.path().join("routes").display()
+        ),
+    );
+    sh(&format!(
+        "export PATH={}:$PATH\n{}endpoint_routes {card}",
+        dir.path().display(),
+        function("endpoint_routes")
+    ))
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+fn a_route_the_speaker_put_on_both_links_is_never_the_host_s_own() {
+    let speaker = "100.66.255.4 proto 158 src 100.66.255.101 metric 1580 \n\tnexthop via inet6 fe80::1 dev ens-a weight 1 \n\tnexthop via inet6 fe80::2 dev ens-b weight 1 \n100.66.255.5 via inet6 fe80::1 dev ens-a proto 158 src 100.66.255.101 metric 1580 \n";
+    assert_eq!(
+        routes_by("ens-a", speaker),
+        "",
+        "the speaker's route and its next hops are left out whole"
+    );
+    let own = "10.20.0.0/16 proto static metric 20 \n\tnexthop via inet6 fe80::1 dev ens-a weight 1 \n\tnexthop via inet6 fe80::2 dev ens-b weight 1 \n";
+    let said = routes_by("ens-b", &format!("{speaker}{own}"));
+    assert_eq!(
+        said.lines().count(),
+        1,
+        "a route of the host's own with a next hop on the link is said, once: {said}"
+    );
+    assert!(
+        said.starts_with("10.20.0.0/16 proto static") && said.contains("dev ens-b"),
+        "{said}"
+    );
+    assert_eq!(
+        routes_by("ens-c", &format!("{speaker}{own}")),
+        "",
+        "a card no route goes by"
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn as_root_the_speaker_s_route_on_both_links_lets_them_be_links_and_one_of_the_host_s_does_not() {
+    if skipped(
+        "as_root_the_speaker_s_route_on_both_links_lets_them_be_links_and_one_of_the_host_s_does_not",
+        &["veth"],
+    ) {
+        return;
+    }
+    let space = format!("vxr-{}", std::process::id());
+    let host = Host {
+        host: space.clone(),
+        switch: format!("{space}-none"),
+    };
+    host.inside_new(&format!(
+        "ip link set lo up
+ip link add up0 type veth peer name up1
+ip addr add {AT}/24 dev up0
+for card in up0 up1; do ip link set $card up; done
+for link in a b; do ip link add ens-$link type veth peer name s$link; ip link set ens-$link up; ip link set s$link up; done
+ip route add 100.66.255.4/32 proto 158 src {AT} metric 1580 nexthop via inet6 fe80::1 dev ens-a weight 1 nexthop via inet6 fe80::2 dev ens-b weight 1"
+    ));
+    assert_eq!(
+        refusal_of(&host, "ens-a ens-b", ""),
+        "",
+        "what the speaker put on the links is its own"
+    );
+    host.inside("ip route add 10.20.0.0/16 proto static metric 20 nexthop via inet6 fe80::1 dev ens-a weight 1 nexthop via inet6 fe80::2 dev ens-b weight 1");
+    let refused = refusal_of(&host, "ens-a ens-b", "");
+    assert!(
+        refused.starts_with("routes of the host's own go by the card ens-a (10.20.0.0/16 ")
+            && refused.ends_with("(link-in-use)\n"),
+        "a route of the host's own with next hops on the same links is still refused: {refused}"
+    );
 }
