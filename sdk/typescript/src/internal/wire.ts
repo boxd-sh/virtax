@@ -499,7 +499,18 @@ export class Wire {
     for (;;) {
       const client = this.#client();
       const slice = Math.min(waiting.left(), 1_000);
-      const ready = slice > 0 && (await new Promise<boolean>((resolve) => client.waitForReady(Date.now() + slice, (error) => resolve(!error))));
+      // The wait for the connection ends as soon as the call is given up, and a call given up meanwhile goes no further.
+      const ready =
+        slice > 0 &&
+        (await new Promise<boolean>((resolve) => {
+          const abort = () => resolve(false);
+          signal?.addEventListener("abort", abort, { once: true });
+          client.waitForReady(Date.now() + slice, (error) => {
+            signal?.removeEventListener("abort", abort);
+            resolve(!error);
+          });
+        }));
+      if (signal?.aborted) throw signal.reason;
       if (ready) return client;
       if (this.#outside !== undefined && outside.fake === undefined && !probed) {
         probed = true;
@@ -572,6 +583,8 @@ export class Wire {
           watching?.failed(operation, failure as VirtaxError);
           return reject(failure);
         }
+        // Given up between the connection and the call: nothing is sent.
+        if (signal?.aborted) return reject(signal.reason);
         const call = client.makeUnaryRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options, (error, answer) => {
           signal?.removeEventListener("abort", abort);
           const pause = error ? waiting.again(error) : undefined;
@@ -617,7 +630,7 @@ export class Wire {
     watching?.started(operation);
     return new Promise((resolve, reject) => {
       void this.#ready(new Waiting(), signal).then(
-        (client) => this.#uploading(client, found, options, signal, operation, watching, requests, resolve, reject),
+        (client) => (signal?.aborted ? reject(signal.reason) : this.#uploading(client, found, options, signal, operation, watching, requests, resolve, reject)),
         (failure: VirtaxError) => {
           watching?.failed(operation, failure);
           reject(failure);
@@ -716,6 +729,7 @@ export class Wire {
     const { call: options, signal } = this.#options(cancel);
     const waiting = new Waiting();
     const client = await this.#ready(waiting, signal);
+    if (signal?.aborted) throw signal.reason;
     const call = this.#held(client.makeServerStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options));
     call.on("error", () => {});
     if (signal?.aborted) call.cancel();
@@ -827,6 +841,8 @@ export class Wire {
     let failed = false;
     try {
       call = await open();
+      // Given up while the call was being opened: the listener had no call to cancel then.
+      if (signal?.aborted) call.cancel();
       for (;;) {
         let answered = false;
         try {
@@ -839,9 +855,15 @@ export class Wire {
           const pause = again && !answered && !signal?.aborted ? waiting.again(error as grpc.ServiceError) : undefined;
           if (pause === undefined || !(await pausing(pause, signal)) || this.#closed) throw error;
           call = await open();
+          if (signal?.aborted) call.cancel();
         }
       }
     } catch (error) {
+      // Given up while the client still connected: as given up, a stream that ends when given up quietly.
+      if (signal?.aborted && error === signal.reason) {
+        if (endsWhenGivenUp) return;
+        throw error;
+      }
       if (error instanceof VirtaxError) {
         failed = true;
         watching?.failed(operation, error);
