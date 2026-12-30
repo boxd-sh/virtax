@@ -1247,15 +1247,20 @@ async fn console(id: Id, cx: &mut Cx) -> Ran {
         .send(start)
         .await
         .map_err(|_| Failure::unavailable("the console cannot be reached"))?;
-    let mut answers = cx
-        .control()
-        .await?
-        .machine
-        .console(ReceiverStream::new(receiver))
-        .await?
-        .into_inner();
-    let terminal = std::io::stdin().is_terminal();
     let mut interrupt = crate::system::Interrupt::listen()?;
+    let opened = async {
+        Ok(cx
+            .control()
+            .await?
+            .machine
+            .console(ReceiverStream::new(receiver))
+            .await?
+            .into_inner())
+    };
+    let Some(mut answers) = interrupt.before(opened).await? else {
+        return Ok(INTERRUPTED);
+    };
+    let terminal = std::io::stdin().is_terminal();
     if terminal {
         cx.out.status(
             Status::Doing,

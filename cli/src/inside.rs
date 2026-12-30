@@ -232,13 +232,20 @@ impl Exec {
         };
         let (sender, receiver) = mpsc::channel(16);
         sender.send(start).await.map_err(|_| lost())?;
-        let mut answers = cx
-            .control()
-            .await?
-            .inside
-            .exec(ReceiverStream::new(receiver))
-            .await?
-            .into_inner();
+        // Until the exec is open there is no command to pass an interrupt
+        // to: it ends vx.
+        let opened = async {
+            Ok(cx
+                .control()
+                .await?
+                .inside
+                .exec(ReceiverStream::new(receiver))
+                .await?
+                .into_inner())
+        };
+        let Some(mut answers) = Interrupt::listen()?.before(opened).await? else {
+            return Ok(INTERRUPTED);
+        };
         let mut signals = Signals::listen(window)?;
         let raw = window.map(|_| Raw::enter()).transpose()?;
         let terminal = raw.is_some();
@@ -359,21 +366,23 @@ impl Logs {
             tail: self.tail,
         };
         let mut interrupt = Interrupt::listen()?;
-        let mut lines = cx
-            .control()
-            .await?
-            .inside
-            .logs(request.clone())
-            .await?
-            .into_inner();
+        let Some(mut lines) = interrupt.before(logs(cx, &request)).await? else {
+            return Ok(INTERRUPTED);
+        };
         loop {
             tokio::select! {
                 line = lines.message() => match line {
                     Ok(None) | Err(_) if self.follow => {
                         // A followed log goes on from now: what was written while it was away is not repeated.
-                        tokio::time::sleep(crate::cluster::FOLLOW_AGAIN_AFTER).await;
                         request.tail = Some(0);
-                        lines = cx.control().await?.inside.logs(request.clone()).await?.into_inner();
+                        let again = async {
+                            tokio::time::sleep(crate::cluster::FOLLOW_AGAIN_AFTER).await;
+                            logs(cx, &request).await
+                        };
+                        match interrupt.before(again).await? {
+                            Some(again) => lines = again,
+                            None => return Ok(INTERRUPTED),
+                        }
                     }
                     Err(status) => return Err(status.into()),
                     Ok(Some(line)) if cx.out.json => cx.out.item(json::of(&line, "virtax.control.inside.Line"), View::Nothing),
@@ -390,6 +399,19 @@ impl Logs {
             }
         }
     }
+}
+
+async fn logs(
+    cx: &mut Cx,
+    request: &api::LogsRequest,
+) -> Result<tonic::Streaming<api::Line>, Failure> {
+    Ok(cx
+        .control()
+        .await?
+        .inside
+        .logs(request.clone())
+        .await?
+        .into_inner())
 }
 
 pub fn listen(word: &str) -> Result<SocketAddr, String> {
@@ -465,9 +487,8 @@ async fn carry(
     mut client: InsideClient<Link>,
     machine: String,
     port: u16,
-    connection: TcpStream,
+    mut connection: TcpStream,
 ) -> Result<(), Failure> {
-    let (mut reader, mut writer) = connection.into_split();
     let (sender, receiver) = mpsc::channel(16);
     sender
         .send(tunnel_start(&machine, port))
@@ -477,43 +498,68 @@ async fn carry(
         .tunnel(ReceiverStream::new(receiver))
         .await?
         .into_inner();
-    let up = async move {
-        let mut buffer = vec![0; CHUNK];
-        loop {
-            match reader.read(&mut buffer).await {
-                Ok(0) => {
-                    let _ = sender.send(tunnel_ended()).await;
-                    break;
-                }
-                Err(_) => {
-                    let _ = sender.send(tunnel_cut()).await;
-                    break;
-                }
-                Ok(read) => {
-                    let chunk = buffer.get(..read).unwrap_or_default().to_vec();
-                    if sender.send(tunnel_chunk(chunk)).await.is_err() {
+    let ended = std::sync::atomic::AtomicBool::new(false);
+    let carried = {
+        let ended = &ended;
+        let (mut reader, mut writer) = connection.split();
+        let up = async move {
+            let mut buffer = vec![0; CHUNK];
+            loop {
+                match reader.read(&mut buffer).await {
+                    Ok(0) => {
+                        let _ = sender.send(tunnel_ended()).await;
                         break;
+                    }
+                    Err(_) => {
+                        let _ = sender.send(tunnel_cut()).await;
+                        break;
+                    }
+                    Ok(read) => {
+                        let chunk = buffer.get(..read).unwrap_or_default().to_vec();
+                        if sender.send(tunnel_chunk(chunk)).await.is_err() {
+                            break;
+                        }
                     }
                 }
             }
+        };
+        let down = async move {
+            while let Some(chunk) = answers.message().await? {
+                // The machine's end has ended what it sends: so does this
+                // connection's, and what it still sends goes on.
+                if chunk.ended {
+                    ended.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = writer.shutdown().await;
+                    continue;
+                }
+                if writer.write_all(&chunk.bytes).await.is_err() {
+                    break;
+                }
+            }
+            let _ = writer.shutdown().await;
+            Ok::<_, Failure>(())
+        };
+        tokio::pin!(up, down);
+        // A tunnel that fails is over at once: what the connection still
+        // sends is not waited for.
+        tokio::select! {
+            carried = &mut down => match carried {
+                Ok(()) => {
+                    up.await;
+                    Ok(())
+                }
+                failed => failed,
+            },
+            () = &mut up => down.await,
         }
     };
-    let down = async move {
-        while let Some(chunk) = answers.message().await? {
-            // The machine's end has ended what it sends: so does this
-            // connection's, and what it still sends goes on.
-            if chunk.ended {
-                let _ = writer.shutdown().await;
-                continue;
-            }
-            if writer.write_all(&chunk.bytes).await.is_err() {
-                break;
-            }
-        }
-        let _ = writer.shutdown().await;
-        Ok::<_, Failure>(())
-    };
-    let ((), carried) = tokio::join!(up, down);
+    if carried.is_err() && !ended.load(std::sync::atomic::Ordering::Relaxed) {
+        // Broken before the machine's end has ended what it sends: the
+        // connection is reset, never ended (SO_LINGER at 0, then closed; on
+        // Windows the same makes closesocket an abortive close, a reset too).
+        let _ = connection.set_zero_linger();
+    }
+    drop(connection);
     carried
 }
 
@@ -532,13 +578,18 @@ impl Tunnel {
             .await
             .map_err(|_| lost())?;
         let mut interrupt = Interrupt::listen()?;
-        let mut answers = cx
-            .control()
-            .await?
-            .inside
-            .tunnel(ReceiverStream::new(receiver))
-            .await?
-            .into_inner();
+        let opened = async {
+            Ok(cx
+                .control()
+                .await?
+                .inside
+                .tunnel(ReceiverStream::new(receiver))
+                .await?
+                .into_inner())
+        };
+        let Some(mut answers) = interrupt.before(opened).await? else {
+            return Ok(INTERRUPTED);
+        };
         let mut sender = Some(sender);
         let mut keys = stdin();
         let mut output = Passed::to(Side::Stdout, Terminal::Kept);
@@ -604,7 +655,10 @@ impl Tunnel {
         })?;
         let bound = listener.local_addr().unwrap_or(at);
         let mut interrupt = Interrupt::listen()?;
-        let client = cx.control().await?.inside.clone();
+        let connected = async { Ok(cx.control().await?.inside.clone()) };
+        let Some(client) = interrupt.before(connected).await? else {
+            return Ok(INTERRUPTED);
+        };
         let out: Out = cx.out;
         out.status(
             Status::Doing,
@@ -702,13 +756,18 @@ impl Call {
         sender.send(start).await.map_err(|_| lost())?;
         sender.send(said(message)).await.map_err(|_| lost())?;
         drop(sender);
-        let mut answers = cx
-            .control()
-            .await?
-            .inside
-            .call(ReceiverStream::new(receiver))
-            .await?
-            .into_inner();
+        let called = async {
+            Ok(cx
+                .control()
+                .await?
+                .inside
+                .call(ReceiverStream::new(receiver))
+                .await?
+                .into_inner())
+        };
+        let Some(mut answers) = interrupt.before(called).await? else {
+            return Ok(INTERRUPTED);
+        };
         let mut output = Passed::to(Side::Stdout, Terminal::Kept);
         loop {
             tokio::select! {

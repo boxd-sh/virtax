@@ -225,6 +225,18 @@ impl Interrupt {
     pub async fn recv(&mut self) -> Option<()> {
         self.signal.recv().await
     }
+
+    /// What WORK gives, or None when Ctrl-C comes first: a call the machine
+    /// never begins to answer still ends on an interrupt.
+    pub async fn before<T>(
+        &mut self,
+        work: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<Option<T>, Failure> {
+        tokio::select! {
+            done = work => done.map(Some),
+            _ = self.recv() => Ok(None),
+        }
+    }
 }
 
 /// Every signal of [`Signal`], for a command with a terminal or a stream it passes on.

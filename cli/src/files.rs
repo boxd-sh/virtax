@@ -270,7 +270,10 @@ impl Read {
             user: None,
         };
         let mut interrupt = Interrupt::listen()?;
-        let mut answers = cx.control().await?.fs.read(request).await?.into_inner();
+        let asked = async { Ok(cx.control().await?.fs.read(request).await?.into_inner()) };
+        let Some(mut answers) = interrupt.before(asked).await? else {
+            return Ok(INTERRUPTED);
+        };
         let output = self.output.clone().unwrap_or(Here::Standard);
         let mut received = Received::default();
         let mut saving: Option<Saving> = None;
@@ -721,7 +724,10 @@ impl Write {
         let (sender, receiver) = mpsc::channel(16);
         sender.send(start).await.map_err(|_| lost())?;
         let mut interrupt = Interrupt::listen()?;
-        let mut client = cx.control().await?.fs.clone();
+        let connected = async { Ok(cx.control().await?.fs.clone()) };
+        let Some(mut client) = interrupt.before(connected).await? else {
+            return Ok(INTERRUPTED);
+        };
         let mut progress = cx.out.progress();
         let call = client.write(ReceiverStream::new(receiver));
         tokio::pin!(call);
@@ -788,7 +794,10 @@ impl Stat {
             path: self.at.into_bytes(),
             user: None,
         };
-        let entry = cx.control().await?.fs.stat(request).await?.into_inner();
+        let asked = async { Ok(cx.control().await?.fs.stat(request).await?.into_inner()) };
+        let Some(entry) = Interrupt::listen()?.before(asked).await? else {
+            return Ok(INTERRUPTED);
+        };
         cx.out.answer(json::of(&entry, ENTRY), entry_item(&entry));
         Ok(0)
     }
@@ -810,7 +819,10 @@ impl List {
             user: None,
         };
         let mut interrupt = Interrupt::listen()?;
-        let mut listed = cx.control().await?.fs.list(request).await?.into_inner();
+        let asked = async { Ok(cx.control().await?.fs.list(request).await?.into_inner()) };
+        let Some(mut listed) = interrupt.before(asked).await? else {
+            return Ok(INTERRUPTED);
+        };
         let mut entries = Vec::new();
         loop {
             tokio::select! {
@@ -849,7 +861,10 @@ impl Mkdir {
             mode: self.mode,
             user: None,
         };
-        let entry = cx.control().await?.fs.mkdir(request).await?.into_inner();
+        let asked = async { Ok(cx.control().await?.fs.mkdir(request).await?.into_inner()) };
+        let Some(entry) = Interrupt::listen()?.before(asked).await? else {
+            return Ok(INTERRUPTED);
+        };
         let view = View::Text(format!("Made {}.", written(&entry.path)));
         cx.out.answer(json::of(&entry, ENTRY), view);
         Ok(0)
@@ -874,7 +889,10 @@ impl Remove {
             recursive: self.recursive.then_some(true),
             user: None,
         };
-        let answer = cx.control().await?.fs.remove(request).await?.into_inner();
+        let asked = async { Ok(cx.control().await?.fs.remove(request).await?.into_inner()) };
+        let Some(answer) = Interrupt::listen()?.before(asked).await? else {
+            return Ok(INTERRUPTED);
+        };
         let view = View::Text(format!("Removed {}.", written(&answer.removed)));
         cx.out
             .answer(json::of(&answer, "virtax.control.fs.RemoveAnswer"), view);
@@ -906,7 +924,10 @@ impl Rename {
             overwrite: Some(!self.keep),
             user: None,
         };
-        let entry = cx.control().await?.fs.rename(request).await?.into_inner();
+        let asked = async { Ok(cx.control().await?.fs.rename(request).await?.into_inner()) };
+        let Some(entry) = Interrupt::listen()?.before(asked).await? else {
+            return Ok(INTERRUPTED);
+        };
         let view = View::Text(format!("Moved to {}.", written(&entry.path)));
         cx.out.answer(json::of(&entry, ENTRY), view);
         Ok(0)
@@ -928,7 +949,10 @@ impl Realpath {
             path: self.at.into_bytes(),
             user: None,
         };
-        let answer = cx.control().await?.fs.realpath(request).await?.into_inner();
+        let asked = async { Ok(cx.control().await?.fs.realpath(request).await?.into_inner()) };
+        let Some(answer) = Interrupt::listen()?.before(asked).await? else {
+            return Ok(INTERRUPTED);
+        };
         let view = View::Text(written(&answer.path));
         cx.out
             .answer(json::of(&answer, "virtax.control.fs.RealpathAnswer"), view);
