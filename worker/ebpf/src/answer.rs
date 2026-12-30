@@ -28,6 +28,7 @@ pub enum NotSent {
 /// redirect it to. A route whose next hop the host has not resolved leaves
 /// the answer untouched, to go through the ingress node. Everything it
 /// keeps lies in maps, not on the machine's program's stack.
+#[inline(always)]
 pub fn send(
     ctx: &TcContext,
     config: &Config,
@@ -49,20 +50,35 @@ pub fn send(
         let new = u64::from(u32::from_ne_bytes((*public).address));
         ctx.l3_csum_replace(IP_CHECKSUM, old, new, ADDRESS_SIZE)
             .map_err(spoilt)?;
-        ctx.l4_csum_replace(
-            transport + checksum,
-            old,
-            new,
-            u64::from(BPF_F_PSEUDO_HDR) | mangled | ADDRESS_SIZE,
-        )
-        .map_err(spoilt)?;
-        ctx.l4_csum_replace(
-            transport + checksum,
-            u64::from(u16::from_ne_bytes(flow.machine_port)),
-            u64::from(u16::from_ne_bytes((*public).port)),
-            mangled | PORT_SIZE,
-        )
-        .map_err(spoilt)?;
+        let by_hand = match mangled {
+            0 => maps::by_hand::NOT,
+            _ => maps::finished_by_hand(
+                ctx,
+                transport + checksum,
+                transport,
+                maps::point(flow.machine, flow.machine_port),
+                maps::point((*public).address, (*public).port),
+            ),
+        };
+        if by_hand == maps::by_hand::FAILED {
+            return Err(NotSent::Spoilt);
+        }
+        if by_hand == maps::by_hand::NOT {
+            ctx.l4_csum_replace(
+                transport + checksum,
+                old,
+                new,
+                u64::from(BPF_F_PSEUDO_HDR) | mangled | ADDRESS_SIZE,
+            )
+            .map_err(spoilt)?;
+            ctx.l4_csum_replace(
+                transport + checksum,
+                u64::from(u16::from_ne_bytes(flow.machine_port)),
+                u64::from(u16::from_ne_bytes((*public).port)),
+                mangled | PORT_SIZE,
+            )
+            .map_err(spoilt)?;
+        }
         ctx.store(IP_SOURCE, &(*public).address, 0)
             .map_err(spoilt)?;
         ctx.store(transport, &(*public).port, 0).map_err(spoilt)?;

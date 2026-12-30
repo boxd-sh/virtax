@@ -70,6 +70,7 @@ pub fn answered_to_itself(ctx: &TcContext, packet: &Packet, own: Address) -> Hai
 /// Puts `new` for `old` at `at`, the source or destination address of a TCP
 /// or UDP packet, keeping its checksums as the card or the kernel finishes
 /// them.
+#[inline(always)]
 fn readdress(ctx: &TcContext, packet: &Packet, at: usize, old: Address, new: Address) -> Hairpin {
     let (checksum, mangled) = match packet.ip.protocol {
         protocol::TCP => (TCP_CHECKSUM, 0),
@@ -81,15 +82,28 @@ fn readdress(ctx: &TcContext, packet: &Packet, at: usize, old: Address, new: Add
         u64::from(u32::from_ne_bytes(old)),
         u64::from(u32::from_ne_bytes(new)),
     );
+    let ports = packet.ports().map_or([0; 2], |ports| ports.source);
+    let by_hand = match checksum {
+        UDP_CHECKSUM => maps::finished_by_hand(
+            ctx,
+            transport + checksum,
+            transport,
+            maps::point(u32::try_from(old).unwrap_or(0).to_ne_bytes(), ports),
+            maps::point(u32::try_from(new).unwrap_or(0).to_ne_bytes(), ports),
+        ),
+        _ => maps::by_hand::NOT,
+    };
     let rewritten = ctx
         .l3_csum_replace(IP_CHECKSUM, old, new, ADDRESS_SIZE)
-        .and_then(|()| {
-            ctx.l4_csum_replace(
+        .and_then(|()| match by_hand {
+            maps::by_hand::FAILED => Err(-1),
+            maps::by_hand::DONE => Ok(()),
+            _ => ctx.l4_csum_replace(
                 transport + checksum,
                 old,
                 new,
                 u64::from(BPF_F_PSEUDO_HDR) | mangled | ADDRESS_SIZE,
-            )
+            ),
         })
         .and_then(|()| ctx.store(at, &u32::try_from(new).unwrap_or(0).to_ne_bytes(), 0));
     match rewritten {

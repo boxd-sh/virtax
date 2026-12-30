@@ -3079,11 +3079,13 @@ fn load(
     }
     let mut replaced = Vec::new();
     let mut raced = 0;
+    let layout = crate::skb::of_this_host();
     let mut ebpf = loop {
         let mut loader = EbpfLoader::new();
         for (name, path) in &paths {
             loader.map_pin_path(name, path.as_path());
         }
+        loader.override_global(virtax_network_maps::checksum::LAYOUT, &layout, false);
         match loader.load(object) {
             Ok(ebpf) => break ebpf,
             Err(EbpfError::MapError(MapError::IncompatiblePinnedMap {

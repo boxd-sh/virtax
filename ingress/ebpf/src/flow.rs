@@ -165,6 +165,23 @@ impl Flow {
         let mangled = self.transport.mangled();
         ctx.l3_csum_replace(IP_CHECKSUM, old, new, ADDRESS_SIZE)
             .map_err(|_| ())?;
+        let by_hand = match self.transport {
+            Transport::Udp => crate::maps::finished_by_hand(
+                ctx,
+                checksum,
+                self.start,
+                crate::maps::point(from.address, from.port),
+                crate::maps::point(to.address, to.port),
+            ),
+            Transport::Tcp => crate::maps::by_hand::NOT,
+        };
+        if by_hand == crate::maps::by_hand::FAILED {
+            return Err(());
+        }
+        if by_hand == crate::maps::by_hand::DONE {
+            ctx.store(address, &to.address, 0).map_err(|_| ())?;
+            return ctx.store(port, &to.port, 0).map_err(|_| ());
+        }
         ctx.l4_csum_replace(
             checksum,
             old,

@@ -7,8 +7,8 @@ use aya::programs::tc::TcAttachType;
 use virtax_network_maps::{self as maps, Address, MOST_BLOCKS, names};
 
 use super::{
-    GATEWAY, TcpSeen, attached, carries, isolated, kernel_name, programs, read, receive, routes,
-    tap, tcp_answer, tcp_frame, udp_frame, up_with_its_queue,
+    GATEWAY, TcpSeen, VIRTIO_NET_HEADER, attached, carries, checksum, isolated, kernel_name,
+    programs, read, receive, routes, tap, tcp_answer, tcp_frame, udp_frame, up_with_its_queue,
 };
 use crate::netlink::{Change, Netlink};
 use crate::network::{EDGES, edge_pin, table};
@@ -919,4 +919,179 @@ fn a_connection_through_a_public_port_is_kept_again_from_any_segment_once_its_ma
             "the caller's next segment is kept again"
         );
     });
+}
+
+/// What a tunnel sends from a virtual machine on the caller's own computer,
+/// its outer UDP checksum finished and its inner TCP checksum left for the
+/// card (local checksum offload): handed to the card with a virtio header
+/// that says so, as the machine's card hands it to the computer's kernel.
+/// With `left` false, the same datagram with both checksums finished.
+fn a_tunnel_left_for_its_inner_checksum(
+    from: (Ipv4Addr, u16),
+    to: (Ipv4Addr, u16),
+    left_for_the_card: bool,
+) -> Vec<u8> {
+    let (inner_from, inner_to) = (Ipv4Addr::new(10, 9, 0, 1), Ipv4Addr::new(10, 9, 0, 2));
+    let mut segment = vec![
+        0x15, 0xb3, 0x00, 0x50, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x02, 0xff, 0xff, 0, 0, 0, 0,
+    ];
+    let mut pseudo = Vec::new();
+    pseudo.extend(inner_from.octets());
+    pseudo.extend(inner_to.octets());
+    pseudo.extend([0, 6, 0, 20]);
+    let left = !checksum(&pseudo);
+    pseudo.extend(&segment);
+    let done = checksum(&pseudo);
+    let mut inner_ip = vec![0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, 6, 0, 0];
+    inner_ip.extend(inner_from.octets());
+    inner_ip.extend(inner_to.octets());
+    let sum = checksum(&inner_ip);
+    inner_ip[10..12].copy_from_slice(&sum.to_be_bytes());
+    let mut payload = vec![0x08, 0, 0, 0, 0, 0, 42, 0];
+    payload.extend([0x02, 0, 0, 0, 0, 1, 0x02, 0, 0, 0, 0, 2, 0x08, 0x00]);
+    payload.extend(&inner_ip);
+    let segment_at = payload.len();
+    segment[16..18].copy_from_slice(&done.to_be_bytes());
+    payload.extend(&segment);
+    let udp_length = u16::try_from(8 + payload.len()).expect("small");
+    let mut outer = Vec::new();
+    outer.extend(from.0.octets());
+    outer.extend(to.0.octets());
+    outer.extend([0, 17]);
+    outer.extend(udp_length.to_be_bytes());
+    outer.extend(from.1.to_be_bytes());
+    outer.extend(to.1.to_be_bytes());
+    outer.extend(udp_length.to_be_bytes());
+    outer.extend([0, 0]);
+    outer.extend(&payload);
+    let outer_sum = match checksum(&outer) {
+        0 => 0xffff,
+        sum => sum,
+    };
+    // The outer checksum is over the inner one as it will be; the inner one
+    // is left as the card is to finish it.
+    let mut frame = super::udp_frame(from, to, &payload);
+    let udp = VIRTIO_NET_HEADER + 14 + 20;
+    frame[udp + 6..udp + 8].copy_from_slice(&outer_sum.to_be_bytes());
+    if !left_for_the_card {
+        return frame;
+    }
+    let inner = udp + 8 + segment_at + 16;
+    frame[inner..inner + 2].copy_from_slice(&left.to_be_bytes());
+    let start = u16::try_from(14 + 20 + 8 + segment_at).expect("small");
+    frame[0] = 1;
+    frame[6..8].copy_from_slice(&start.to_le_bytes());
+    frame[8..10].copy_from_slice(&16_u16.to_le_bytes());
+    frame
+}
+
+/// Whether the outer UDP checksum of `frame`, read from a machine's tap,
+/// is right, once whatever checksum its virtio header says is left is
+/// finished as the machine's card would.
+fn outer_checksum_right(frame: &[u8]) -> bool {
+    let mut packet = frame[VIRTIO_NET_HEADER..].to_vec();
+    if frame[0] & 1 != 0 {
+        let start = usize::from(u16::from_le_bytes([frame[6], frame[7]]));
+        let offset = usize::from(u16::from_le_bytes([frame[8], frame[9]]));
+        packet[start + offset..start + offset + 2].copy_from_slice(&[0, 0]);
+        let sum = !checksum(&packet[start..]);
+        let left = u16::from_be_bytes([
+            frame[VIRTIO_NET_HEADER + start + offset],
+            frame[VIRTIO_NET_HEADER + start + offset + 1],
+        ]);
+        let mut total = u32::from(sum) + u32::from(left);
+        total = (total & 0xffff) + (total >> 16);
+        let finished = !u16::try_from(total).expect("folded");
+        packet[start + offset..start + offset + 2].copy_from_slice(&finished.to_be_bytes());
+    }
+    let ip = &packet[14..34];
+    let udp = &packet[34..];
+    let mut pseudo = Vec::new();
+    pseudo.extend(&ip[12..20]);
+    pseudo.extend([0, 17]);
+    pseudo.extend(u16::try_from(udp.len()).expect("small").to_be_bytes());
+    pseudo.extend(udp);
+    checksum(&pseudo) == 0
+}
+
+/// What arrives at a public port reaches the machine whole, its checksums
+/// right, however its sender's computer left them: a tunnel's datagram whose
+/// outer checksum is finished while its inner one is left for the card, as a
+/// virtual machine on the caller's own computer sends it, reaches the
+/// machine with its outer checksum right; a plain one does too.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_tunnels_datagram_left_for_its_inner_checksum_reaches_the_machine_with_its_outer_checksum_right()
+ {
+    isolated("edge-partial", |settings| {
+        let name = tap("vx-card-p");
+        system::make_tap(&name).expect("a card");
+        let card = system::queue(&name).expect("a queue of the card");
+        let index = system::index(name.as_str()).expect("the card");
+        Netlink::open()
+            .expect("a netlink socket")
+            .set(index, Change::Up)
+            .expect("the card up");
+        let settings = with_edge(settings, name.as_str().parse().expect("a device name"));
+        let mut network = Network::open(settings).expect("the network opens");
+        let machine = tap("vx-carry-p");
+        network
+            .tap(&machine, crate::Scope::Cluster, MACHINE)
+            .expect("the tap");
+        let mut given: Routes = routes(&machine);
+        given.public = vec![public(4789, Transport::Udp, target(MACHINE, 4789), None)];
+        network.apply(&given).expect("apply");
+        let queue = system::queue(&machine).expect("a queue of the tap, as a vmm opens it");
+        let heard = |frame: &[u8]| {
+            (0..15).find_map(|_| {
+                std::io::Write::write_all(&mut &card, frame).expect("the caller sends");
+                raw(&queue, Duration::from_millis(200))
+            })
+        };
+        let left = a_tunnel_left_for_its_inner_checksum((CALLER, 40000), (PUBLIC, 4789), true);
+        let seen = heard(&left).expect("the machine hears the tunnel");
+        assert!(
+            outer_checksum_right(&seen),
+            "a datagram left for its inner checksum keeps its outer one right"
+        );
+        let plain = a_tunnel_left_for_its_inner_checksum((CALLER, 40000), (PUBLIC, 4789), false);
+        let seen = heard(&plain).expect("the machine hears a plain datagram");
+        assert!(outer_checksum_right(&seen), "and a plain one, as before");
+    });
+}
+
+/// The first UDP frame to the machine's port 4789 its tap gives within
+/// `within`, whole, its virtio header first.
+fn raw(queue: &std::fs::File, within: Duration) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    let deadline = std::time::Instant::now() + within;
+    let mut buffer = vec![0; 65_536];
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let mut wait = libc::pollfd {
+            fd: queue.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let milliseconds = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: poll reads and writes one pollfd, which lives across the call.
+        let ready = unsafe { libc::poll(&raw mut wait, 1, milliseconds) };
+        if ready <= 0 {
+            continue;
+        }
+        let read = (&*queue).read(&mut buffer).expect("a frame from the tap");
+        let frame = &buffer[..read];
+        let ip = VIRTIO_NET_HEADER + 14;
+        if frame.len() > ip + 28
+            && frame[ip + 9] == 17
+            && frame[ip + 16..ip + 20] == MACHINE.octets()
+            && frame[ip + 22..ip + 24] == 4789_u16.to_be_bytes()
+        {
+            return Some(frame.to_vec());
+        }
+    }
 }

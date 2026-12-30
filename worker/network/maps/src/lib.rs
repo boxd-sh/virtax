@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod checksum;
+
 pub const GENEVE_PORT: u16 = 6082;
 
 /// Where a fabric's tunnel endpoints take what is wrapped for a routed
@@ -716,6 +718,7 @@ mod user {
         Scoped,
         Fabric,
         Range,
-        SingleNodeConfig
+        SingleNodeConfig,
+        crate::checksum::SkbLayout
     );
 }
