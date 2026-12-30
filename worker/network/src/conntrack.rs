@@ -81,12 +81,23 @@ pub(crate) fn forget(of: impl Fn(Ipv4Addr) -> bool) -> Result<usize, Error> {
     Ok(forgotten)
 }
 
+/// What a stand-in for the host's kernel answers a read of its tracking with.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StandIn {
+    /// The kernel itself.
+    Real,
+    /// An empty record.
+    Empty,
+    /// This errno: `EINVAL` as a kernel without nf_conntrack_netlink does.
+    Fails(i32),
+}
+
 #[cfg(test)]
 thread_local! {
-    /// Whether this thread's kernel is taken for one without
-    /// nf_conntrack_netlink, which cannot be asked at all: for tests of a
-    /// host that cannot forget.
-    pub(crate) static WITHOUT_DRIVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What this thread's reads of the host's tracking are answered with: for
+    /// tests of a host whose kernel cannot be asked, or fails to answer.
+    pub(crate) static KERNEL: std::cell::Cell<StandIn> = const { std::cell::Cell::new(StandIn::Real) };
 }
 
 #[cfg(test)]
@@ -107,15 +118,34 @@ pub(crate) fn tracked() -> Result<Vec<(Ipv4Addr, Ipv4Addr)>, Error> {
         .collect())
 }
 
-/// Whether the host's kernel answers its connection tracking over netlink:
-/// one without ctnetlink (nf_conntrack_netlink) refuses every request to it
-/// as invalid, as nfnetlink does for a subsystem it does not have.
-pub(crate) fn answers() -> bool {
-    #[cfg(test)]
-    if WITHOUT_DRIVER.get() {
-        return false;
+/// How the host's kernel answers a read of its connection tracking.
+#[derive(Debug)]
+pub(crate) enum Answering {
+    Answers,
+    /// It has no ctnetlink (nf_conntrack_netlink): it refuses every request
+    /// to it as invalid, as nfnetlink does for a subsystem it does not have.
+    Absent,
+    /// The read failed otherwise: the kernel may well have it.
+    Failed(Error),
+}
+
+/// How the host's kernel answers a read of its connection tracking that
+/// keeps nothing.
+pub(crate) fn answering() -> Answering {
+    let read = Ctnetlink::open().and_then(|mut link| link.dump(|_| false).map_err(read_failed));
+    match read {
+        Ok(_) => Answering::Answers,
+        Err(Error::Netlink { source, .. }) if source.raw_os_error() == Some(libc::EINVAL) => {
+            Answering::Absent
+        }
+        Err(error) => Answering::Failed(error),
     }
-    Ctnetlink::open().is_ok_and(|mut link| link.dump(|_| false).is_ok())
+}
+
+/// Whether the host's kernel answers its connection tracking over netlink.
+#[cfg(test)]
+pub(crate) fn answers() -> bool {
+    matches!(answering(), Answering::Answers)
 }
 
 /// The module by which the host's kernel answers its connection tracking.
@@ -173,6 +203,12 @@ impl Ctnetlink {
 
     /// Every connection tracked for IPv4.
     fn dump(&mut self, taken: impl Fn(&Tracked) -> bool) -> io::Result<Vec<Tracked>> {
+        #[cfg(test)]
+        match KERNEL.get() {
+            StandIn::Real => {}
+            StandIn::Empty => return Ok(Vec::new()),
+            StandIn::Fails(code) => return Err(io::Error::from_raw_os_error(code)),
+        }
         let sequence = self.request(IPCTNL_MSG_CT_GET, NLM_F_DUMP, &[])?;
         let mut tracked = Vec::new();
         loop {

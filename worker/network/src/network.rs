@@ -444,13 +444,27 @@ impl Network {
         // request where it has one) runs as before that was done: the new
         // machine's net is written, the old machine's tracking stays until it
         // runs out, and it is said here, at the start, and at each change.
-        let cannot_forget = settings.outside.is_some() && !crate::conntrack::answers();
-        if cannot_forget {
-            error!(
-                module = crate::conntrack::MODULE,
-                "this host's kernel cannot be asked to forget its tracking of a machine's connections (it has no nf_conntrack_netlink): when an address goes to another machine, what the outside still sends to the machine that had it, and what the new one sends in a connection the old one opened, can pass for as long as the host still tracks that connection (a UDP flow while it keeps coming, an open TCP connection for up to five days)"
-            );
-        }
+        // Any other failure is no such sign: forgetting stays on, and fails
+        // closed.
+        let cannot_forget = settings.outside.is_some()
+            && match crate::conntrack::answering() {
+                crate::conntrack::Answering::Answers => false,
+                crate::conntrack::Answering::Absent => {
+                    error!(
+                        module = crate::conntrack::MODULE,
+                        "this host's kernel cannot be asked to forget its tracking of a machine's connections (it has no nf_conntrack_netlink): when an address goes to another machine, what the outside still sends to the machine that had it, and what the new one sends in a connection the old one opened, can pass for as long as the host still tracks that connection (a UDP flow while it keeps coming, an open TCP connection for up to five days), until the kernel is built with CONFIG_NF_CT_NETLINK or has its module installed"
+                    );
+                    true
+                }
+                crate::conntrack::Answering::Failed(failure) => {
+                    error!(
+                        module = crate::conntrack::MODULE,
+                        %failure,
+                        "the host's kernel answers no connection tracking over netlink: an address that another machine has from now on is cut off until it does (its kernel needs nf_conntrack_netlink, built in or as a module)"
+                    );
+                    false
+                }
+            };
         if settings.name_servers.len() > MOST_NAME_SERVERS {
             return Err(Error::NameServers(settings.name_servers.len()));
         }
@@ -2110,15 +2124,31 @@ impl Network {
                 self.tracking_to_forget.insert(*address);
             }
         }
-        if self.cannot_forget {
-            for address in std::mem::take(&mut self.tracking_to_forget) {
-                warn!(
-                    %address,
-                    was = self.last_owners.get(&address).map_or("", String::as_str),
-                    now = owned.get(&address).copied().unwrap_or(""),
-                    "an address went to another machine, and this host cannot forget the connections of the machine that had it: what the outside still sends to that machine can reach the new one until the host's tracking of them runs out"
-                );
+        // A host that could not be asked is asked again at each change: one
+        // whose module came meanwhile forgets from this change on. One that
+        // fails otherwise takes the way that forgets, and fails closed.
+        if self.cannot_forget && !self.tracking_to_forget.is_empty() {
+            match crate::conntrack::answering() {
+                crate::conntrack::Answering::Absent => {
+                    for address in std::mem::take(&mut self.tracking_to_forget) {
+                        warn!(
+                            %address,
+                            was = self.last_owners.get(&address).map_or("", String::as_str),
+                            now = owned.get(&address).copied().unwrap_or(""),
+                            "an address went to another machine, and this host cannot forget the connections of the machine that had it: what the outside still sends to that machine can reach the new one until the host's tracking of them runs out"
+                        );
+                    }
+                    return;
+                }
+                crate::conntrack::Answering::Answers => {
+                    self.cannot_forget = false;
+                    info!(
+                        "this host's kernel answers its connection tracking now: an address that goes to another machine has it forgotten from now on"
+                    );
+                }
+                crate::conntrack::Answering::Failed(_) => {}
             }
+        } else if self.cannot_forget {
             return;
         }
         let sweep = self.may_sweep && !self.tracking_swept;

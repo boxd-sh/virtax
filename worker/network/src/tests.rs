@@ -6800,7 +6800,7 @@ fn on_a_host_that_cannot_forget_an_address_goes_to_its_new_machine_and_is_said()
         let told = Told::default();
         let dispatch = tracing::Dispatch::new(told.clone());
         tracing::dispatcher::with_default(&dispatch, || {
-            crate::conntrack::WITHOUT_DRIVER.set(true);
+            crate::conntrack::KERNEL.set(crate::conntrack::StandIn::Fails(libc::EINVAL));
             let address = Ipv4Addr::new(10, 0, 5, 12);
             let net_of = |network: &mut Network| {
                 read::<Address, maps::Net>(network, names::NETS)
@@ -6842,7 +6842,106 @@ fn on_a_host_that_cannot_forget_an_address_goes_to_its_new_machine_and_is_said()
             ] {
                 assert!(changes[0].contains(&said), "{said} in {}", changes[0]);
             }
-            crate::conntrack::WITHOUT_DRIVER.set(false);
+            crate::conntrack::KERNEL.set(crate::conntrack::StandIn::Real);
+        });
+    });
+}
+
+/// A read of the host's tracking at the start that fails otherwise than as a
+/// kernel without nf_conntrack_netlink does (a full socket buffer, say) is no
+/// sign that the kernel cannot be asked: forgetting stays on, and an address
+/// whose forget fails too has its new owner's net left out, as before.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_failed_read_at_the_start_leaves_forgetting_on_and_the_new_owner_s_net_out() {
+    isolated("tracking-failed", |settings| {
+        let told = Told::default();
+        let dispatch = tracing::Dispatch::new(told.clone());
+        tracing::dispatcher::with_default(&dispatch, || {
+            crate::conntrack::KERNEL.set(crate::conntrack::StandIn::Fails(libc::ENOBUFS));
+            let address = Ipv4Addr::new(10, 0, 5, 13);
+            let written = |network: &mut Network| {
+                read::<Address, maps::Net>(network, names::NETS)
+                    .iter()
+                    .any(|(at, _)| *at == address.octets())
+            };
+            let mut network = Network::open(as_a_worker(settings)).expect("the network opens");
+            network
+                .apply(&owned_by("machine-a", address))
+                .expect("applied");
+            assert!(written(&mut network), "machine-a's net");
+            network
+                .apply(&owned_by("machine-b", address))
+                .expect("applied");
+            assert!(
+                !written(&mut network),
+                "the forget fails: machine-b's net is left out"
+            );
+            assert!(
+                told.lines(tracing::Level::ERROR)
+                    .iter()
+                    .chain(&told.lines(tracing::Level::WARN))
+                    .all(|line| !line.contains("cannot be asked to forget")
+                        && !line.contains("cannot forget")),
+                "never taken for a host that cannot forget"
+            );
+            crate::conntrack::KERNEL.set(crate::conntrack::StandIn::Real);
+        });
+    });
+}
+
+/// A host whose kernel could not be asked at the start, and answers later
+/// (its module installed meanwhile), is taken up at the next change of owner,
+/// that very change included, and it is said.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_kernel_that_begins_to_answer_is_taken_up_at_the_next_change_and_said() {
+    isolated("tracking-later", |settings| {
+        let told = Told::default();
+        let dispatch = tracing::Dispatch::new(told.clone());
+        tracing::dispatcher::with_default(&dispatch, || {
+            crate::conntrack::KERNEL.set(crate::conntrack::StandIn::Fails(libc::EINVAL));
+            let address = Ipv4Addr::new(10, 0, 5, 14);
+            let written = |network: &mut Network| {
+                read::<Address, maps::Net>(network, names::NETS)
+                    .iter()
+                    .any(|(at, _)| *at == address.octets())
+            };
+            let mut network = Network::open(as_a_worker(settings)).expect("the network opens");
+            network
+                .apply(&owned_by("machine-a", address))
+                .expect("applied");
+            assert!(written(&mut network), "machine-a's net");
+            crate::conntrack::KERNEL.set(crate::conntrack::StandIn::Empty);
+            // The forget itself refused: only the way that forgets leaves the
+            // net out.
+            crate::conntrack::REFUSED.set(true);
+            network
+                .apply(&owned_by("machine-b", address))
+                .expect("applied");
+            assert!(
+                !written(&mut network),
+                "this very change takes the way that forgets: machine-b's net is left out"
+            );
+            assert!(
+                told.lines(tracing::Level::INFO)
+                    .iter()
+                    .any(|line| line.contains("answers its connection tracking now")),
+                "said: {:?}",
+                told.lines(tracing::Level::INFO)
+            );
+            assert!(
+                told.lines(tracing::Level::WARN)
+                    .iter()
+                    .all(|line| !line.contains("cannot forget")),
+                "not said as a change the host cannot forget"
+            );
+            crate::conntrack::REFUSED.set(false);
+            network
+                .apply(&owned_by("machine-b", address))
+                .expect("applied");
+            assert!(written(&mut network), "forgotten: machine-b's net");
+            crate::conntrack::KERNEL.set(crate::conntrack::StandIn::Real);
         });
     });
 }
