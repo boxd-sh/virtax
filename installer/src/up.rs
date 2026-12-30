@@ -1907,7 +1907,10 @@ pub(crate) fn one_target_address(spec: &ClusterSpec) -> Result<()> {
         .collect();
     let nodes = spec.control.len() + spec.worker.len() + spec.ingress.len();
     if nodes > 1 && targets.len() == 1 {
-        crate::one_host::host_address(spec)?;
+        let host = crate::one_host::host_address(spec)?;
+        if let Some(why) = crate::one_host::listens_where_the_ingress_takes(spec, host) {
+            bail!("{why}");
+        }
     }
     Ok(())
 }

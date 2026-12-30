@@ -899,3 +899,75 @@ fn a_single_node_s_firewall_lines_name_the_ports_its_control_node_listens_on() {
         "with neither, as before: the API at the host's 7400, the console on the control node's own address"
     );
 }
+
+/// The single node of the starter file whose control node says `lines` beside its name, with the ingress node's
+/// DNS answering on the host's address where `dns`.
+fn listening_at(lines: &str, dns: bool) -> ClusterSpec {
+    let mut file = SINGLE_NODE.replacen(
+        "name = \"ctl-0\"\n",
+        &format!("name = \"ctl-0\"\n{lines}"),
+        1,
+    );
+    if dns {
+        file = file.replacen("# dns = {", "dns = {", 1);
+    }
+    ClusterSpec::parse(&file).expect("valid")
+}
+
+fn placed(spec: &mut ClusterSpec) -> anyhow::Result<()> {
+    place(
+        spec,
+        OneHost {
+            host: Ipv4Addr::new(192, 0, 2, 10),
+            range: range("10.255.255.248/29"),
+        },
+    )
+}
+
+#[test]
+fn a_single_node_s_console_or_api_where_the_ingress_node_takes_what_arrives_is_refused() {
+    for (lines, dns, said) in [
+        (
+            "console_listen = \"192.0.2.10:443\"\n",
+            false,
+            "the console would listen at 192.0.2.10:443, on port 443 of the host's address, which the ingress node takes for itself (443/tcp, hosts)",
+        ),
+        (
+            "console_listen = \"0.0.0.0:80\"\n",
+            false,
+            "the console would listen at 0.0.0.0:80, on port 80 of the host's address, which the ingress node takes for itself (80/tcp, hosts)",
+        ),
+        (
+            "console_listen = \"192.0.2.10:53\"\n",
+            true,
+            "the console would listen at 192.0.2.10:53, on port 53 of the host's address, which the ingress node takes for itself (53/tcp, DNS)",
+        ),
+        (
+            "api_listen = \"192.0.2.10:443\"\n",
+            false,
+            "the API would listen at 192.0.2.10:443, on port 443 of the host's address, which the ingress node takes for itself (443/tcp, hosts)",
+        ),
+    ] {
+        let mut spec = listening_at(lines, dns);
+        let refused = placed(&mut spec).expect_err(lines).to_string();
+        assert!(refused.starts_with(said), "{lines}: {refused}");
+        assert!(
+            refused.contains("never be reached")
+                && refused.ends_with("_listen another port, or 127.0.0.1"),
+            "{refused}"
+        );
+        let dry = crate::up::one_target_address(&listening_at(lines, dns))
+            .expect_err("the file alone decides it, so a dry run says it too")
+            .to_string();
+        assert_eq!(dry, refused, "the dry run says it in the run's words");
+    }
+    for lines in [
+        "console_listen = \"192.0.2.10:7480\"\n",
+        "console_listen = \"127.0.0.1:443\"\napi_listen = \"127.0.0.1:80\"\n",
+        "console_listen = \"192.0.2.10:53\"\n",
+    ] {
+        placed(&mut listening_at(lines, false)).unwrap_or_else(|why| panic!("{lines}: {why:#}"));
+        crate::up::one_target_address(&listening_at(lines, false))
+            .unwrap_or_else(|why| panic!("{lines}: {why:#}"));
+    }
+}

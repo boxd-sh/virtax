@@ -249,6 +249,32 @@ pub(crate) fn ingress_own_ports(
     own
 }
 
+/// Why a single node's control node, as the file gives it, would listen where its ingress node takes what arrives:
+/// its console or its API at a port the ingress node takes for itself ([`ingress_own_ports`]), of the host's address
+/// `host` or of every address. The file alone decides it, before any host is changed.
+pub(crate) fn listens_where_the_ingress_takes(
+    spec: &ClusterSpec,
+    host: Ipv4Addr,
+) -> Option<String> {
+    let own = ingress_own_ports(spec, host);
+    let control = spec.control.first()?;
+    [
+        ("the console", "console_listen", control.console_listen),
+        ("the API", "api_listen", control.api_listen),
+    ]
+    .into_iter()
+    .find_map(|(what, key, at)| {
+        let at = at?;
+        let here = at.ip().is_unspecified() || at.ip() == IpAddr::V4(host);
+        let (port, protocol, whose) = own
+            .iter()
+            .find(|(port, protocol, _)| here && *port == at.port() && *protocol == "tcp")?;
+        Some(format!(
+            "{what} would listen at {at}, on port {port} of the host's address, which the ingress node takes for itself ({port}/{protocol}, {whose}): on a single node what arrives there is handed to the ingress node, so {what} would never be reached there; give {key} another port, or 127.0.0.1"
+        ))
+    })
+}
+
 /// The host's own sockets on the host's address, or on every address, at a port and protocol the ingress node is to
 /// take for itself.
 pub(crate) fn taken_own_ports(
@@ -509,6 +535,9 @@ pub(crate) fn place(spec: &mut ClusterSpec, one: OneHost) -> Result<()> {
         bail!(
             "the range for ports '{unbounded}' on the host's address says no only, so it would give out every port of the address, the host's own ssh server among them: a single node's range for ports names the ports it gives out, such as only = [{{ from = 30000, to = 32767 }}]"
         );
+    }
+    if let Some(why) = listens_where_the_ingress_takes(spec, one.host) {
+        bail!("{why}");
     }
     if let Some(control) = spec.control.first() {
         let api = control
@@ -808,6 +837,9 @@ pub(crate) async fn look(
             local.0,
             local.1
         );
+    }
+    if let Some(why) = listens_where_the_ingress_takes(spec, host) {
+        bail!("{why}");
     }
     let said_sockets = crate::ssh::run(ssh, "sudo -n ss -Htlnp && echo --- && sudo -n ss -Hulnp")
         .await
