@@ -1533,7 +1533,8 @@ impl Built {
         let reporting = shape.reporting;
         let kernel = matches!(fittings.boot, crate::fitting::Boot::Kernel { .. });
         if how == How::Restored && kernel && comeback::resumed(&guest)? {
-            arch::tell_module(&vm).context("cannot tell the machine it was moved")?;
+            arch::tell_module_once(&vm, vcpus.first())
+                .context("cannot tell the machine it was moved")?;
         }
         if matches!(wanted, Wanted::Pause) {
             maker.joins.hold();
@@ -1580,8 +1581,14 @@ impl Built {
                 gate.first_alone();
                 hotplug.until_taken(Arc::clone(&gate));
             }
-            arch::tell(&vm, &hotplug, &fittings.boot, comeback::known(&guest)?)
-                .context("cannot tell the machine it was carried on")?;
+            arch::tell(
+                &vm,
+                &hotplug,
+                &fittings.boot,
+                comeback::known(&guest)?,
+                vcpus.first(),
+            )
+            .context("cannot tell the machine it was carried on")?;
         }
         let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
         steps.mark("started");
@@ -2098,7 +2105,8 @@ impl Vm {
 
     fn tell_resumed(&self) -> anyhow::Result<()> {
         if comeback::resumed(&self.maker.guest)? {
-            arch::tell_module(&self.vm).context("cannot tell the machine it was resumed")?;
+            self.with_clocks(|vm, vcpus, _| arch::tell_module_once(vm, vcpus.first().copied()))
+                .context("cannot tell the machine it was resumed")?;
         }
         Ok(())
     }

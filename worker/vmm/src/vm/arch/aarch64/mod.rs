@@ -317,7 +317,13 @@ mod machine {
     /// Tells a machine carried on: its generation changed, and, when it was
     /// started by kernel and its guest module is there to take it (`module`),
     /// the module, on its line. A machine with no module is told nothing more.
-    pub fn tell(vm: &VmFd, hotplug: &Hotplug, how: &Boot, module: bool) -> anyhow::Result<()> {
+    pub fn tell(
+        vm: &VmFd,
+        hotplug: &Hotplug,
+        how: &Boot,
+        module: bool,
+        _first: Option<&kvm_ioctls::VcpuFd>,
+    ) -> anyhow::Result<()> {
         hotplug.raise(Event::Generation)?;
         if let Boot::Kernel { .. } = how
             && module
@@ -325,6 +331,12 @@ mod machine {
             tell_module(vm)?;
         }
         Ok(())
+    }
+
+    /// The module is told on its line, never by an NMI: nothing a state
+    /// carries makes it told twice.
+    pub fn tell_module_once(vm: &VmFd, _first: Option<&kvm_ioctls::VcpuFd>) -> anyhow::Result<()> {
+        tell_module(vm)
     }
 
     pub fn tell_module(vm: &VmFd) -> anyhow::Result<()> {

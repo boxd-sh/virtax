@@ -361,6 +361,64 @@ async fn a_machine_carried_on_is_told_and_puts_its_clock_and_randomness_right() 
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
 }
 
+/// The NMIs processor 0 of a machine has taken, as its kernel counts them.
+#[cfg(not(target_arch = "aarch64"))]
+async fn nmis(vm: &Vm, console: &mut Console, mark: &str) -> u64 {
+    let line = console
+        .run(
+            vm,
+            "grep NMI: /proc/interrupts | tr -s ' ' | cut -d' ' -f2",
+            mark,
+        )
+        .await;
+    line.split_whitespace()
+        .last()
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("no count of NMIs in {line:?}"))
+}
+
+/// A machine whose first processor was saved with an NMI on its way (one
+/// whose delivery the save's exit cut short, which KVM keeps as injected)
+/// is restored and told of it once: that NMI is the one its guest module
+/// claims, and none more is sent, so it takes one NMI on its arrival and
+/// logs none of unknown reason.
+#[cfg(not(target_arch = "aarch64"))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine with the guest module: needs root, KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT and VIRTAX_TRY_ASLEEP"]
+async fn a_machine_saved_with_an_nmi_on_its_way_is_told_once_on_its_arrival() {
+    /// Where KVM's kvm_vcpu_events keeps `nmi.injected` and `nmi.masked`.
+    const NMI_INJECTED: usize = 12;
+    const NMI_MASKED: usize = 14;
+    virtax_program::logs();
+    let machine = Try::new();
+    let (vm, mut console) = machine.start(None, false).await;
+    loaded(&vm, &mut console).await;
+    let before = nmis(&vm, &mut console, "before").await;
+    let shape = vm.shape();
+    let _ = vm.pause();
+    let mut state = saved(&vm);
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+    let events = &mut state.processors[0].events;
+    events[NMI_INJECTED] = 1;
+    events[NMI_MASKED] = 0;
+
+    let (prepared, mut console) = machine.prepare(shape).await;
+    let vm = tokio::task::spawn_blocking(move || prepared.restore(&state, false).ok())
+        .await
+        .unwrap()
+        .expect("the machine is restored");
+    let after = nmis(&vm, &mut console, "after").await;
+    let logged = dmesg(&vm, &mut console).await;
+    println!("virtax-try: processor 0 took {before} NMIs before, {after} after its arrival");
+    assert_eq!(after, before + 1, "one NMI on the arrival, not two");
+    assert!(!logged.contains("unknown reason"), "{logged}");
+    assert!(
+        logged.contains("resumed 1"),
+        "the module was told: {logged}"
+    );
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+}
+
 async fn dmesg(vm: &Vm, console: &mut Console) -> String {
     let logged = console
         .run(

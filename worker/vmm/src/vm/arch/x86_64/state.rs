@@ -289,6 +289,14 @@ pub(super) fn nmi_cut_short(events: &mut kvm_vcpu_events) {
     {
         return;
     }
+    tracing::info!(
+        exception_injected = events.exception.injected,
+        exception_pending = events.exception.pending,
+        nmi_injected = events.nmi.injected,
+        nmi_pending = events.nmi.pending,
+        nmi_masked = events.nmi.masked,
+        "KVM gives an NMI as an exception of its vector, as a hypervisor under it tells one whose delivery was cut short: it is made the NMI injected"
+    );
     events.exception = Default::default();
     events.exception_has_payload = 0;
     events.exception_payload = 0;
