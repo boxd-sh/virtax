@@ -5614,6 +5614,26 @@ ip -n {0} link set vx-un-o up
 ip -n {0} route add 203.0.113.0/24 via 198.51.100.1",
         outside.0
     ));
+    // A cable carries nothing until the kernel has taken both its ends for
+    // up, which it does after a while of its own, longer under load: what is
+    // sent before is dropped, and a probe sent then would see no answer.
+    let up = |namespace: Option<&str>, card: &str| {
+        let mut ip = std::process::Command::new("ip");
+        if let Some(namespace) = namespace {
+            ip.args(["-n", namespace]);
+        }
+        ip.args(["-o", "link", "show", card])
+            .output()
+            .is_ok_and(|shown| String::from_utf8_lossy(&shown.stdout).contains("state UP"))
+    };
+    let began = std::time::Instant::now();
+    while !(up(None, "vx-un") && up(Some(&outside.0), "vx-un-o")) {
+        assert!(
+            began.elapsed() < Duration::from_secs(30),
+            "the cable to the outside never came up"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     outside
 }
 
