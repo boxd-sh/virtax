@@ -18,7 +18,7 @@ const RUNNING: &str = "6.18.0-boxd5";
 
 /// What a worker on a kernel that cannot be asked to forget its tracking of connections is told before anything of
 /// its host is changed (in the worker's own words for it at its start, worker:network's hostThatCannotForget), with what a person can do; `up` names the worker before it.
-const UNFORGETTING: &str = "this worker's host cannot be asked to forget its tracking of a machine's connections: when an address goes to another machine, what the outside still sends to the machine that had it, and what the new one sends in a connection the old one opened, can pass for as long as the host still tracks that connection (a UDP flow while it keeps coming, an open TCP connection for up to five days). A kernel built with CONFIG_NF_CT_NETLINK, or with its module installed, ends this; the install goes on";
+const UNFORGETTING: &str = "this worker's host cannot be asked to forget its tracking of a machine's connections: when an address goes to another machine, what the outside still sends to the machine that had it, and what the new one sends in a connection the old one opened, can pass for as long as the host still tracks that connection (a UDP flow while it keeps coming, an open TCP connection for up to five days), until the kernel is built with CONFIG_NF_CT_NETLINK or has its module installed; the install goes on";
 
 /// A host whose worker has an endpoint in a fabric, or is a single node's, and whether its machines have a way out
 /// (`outside`).

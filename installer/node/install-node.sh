@@ -1278,7 +1278,7 @@ DRIVERS
         echo "warning: kernel $running has no ${wanted#, }: the worker runs without the rule that keeps its host from answering a machine's connection to the outside, so the host may answer one with a reset after a boot"
     fi
     if [ -n "$said_lacked" ]; then
-        echo "warning: kernel $running has no ${said_lacked#, }, built in or as a module installed for it: this worker's host cannot be asked to forget its tracking of a machine's connections: when an address goes to another machine, what the outside still sends to the machine that had it, and what the new one sends in a connection the old one opened, can pass for as long as the host still tracks that connection (a UDP flow while it keeps coming, an open TCP connection for up to five days). A kernel built with CONFIG_NF_CT_NETLINK, or with its module installed, ends this; the install goes on"
+        echo "warning: kernel $running has no ${said_lacked#, }, built in or as a module installed for it: this worker's host cannot be asked to forget its tracking of a machine's connections: when an address goes to another machine, what the outside still sends to the machine that had it, and what the new one sends in a connection the old one opened, can pass for as long as the host still tracks that connection (a UDP flow while it keeps coming, an open TCP connection for up to five days), until the kernel is built with CONFIG_NF_CT_NETLINK or has its module installed; the install goes on"
     fi
     if [ -n "$without" ]; then
         echo "this host runs kernel $running, which a worker cannot run on: it lacks ${without#; } (a distribution's generic kernel has them all; a driver this kernel is built without may be added as a module DKMS builds for it)" >&2
