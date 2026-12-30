@@ -228,7 +228,7 @@ pub fn shown_here(kvm: &Kvm, count: u8) -> anyhow::Result<Shown> {
 /// is `first`: what `first` shows it, wherever it now runs.
 fn placed_as(first: &saved::Processor, id: u8, count: u8) -> anyhow::Result<CpuId> {
     let mut entries = entries(first)?;
-    cpu::place(&mut entries, u32::from(id), u32::from(count));
+    cpu::place_added(&mut entries, u32::from(id), u32::from(count));
     CpuId::from_entries(&entries).map_err(|error| anyhow::anyhow!("{error:?}"))
 }
 

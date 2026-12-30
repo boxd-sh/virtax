@@ -149,13 +149,16 @@ pub fn place(entries: &mut [kvm_cpuid_entry2], id: u32, count: u32) {
                 }
             }
             4 => {
-                let level = (entry.eax >> 5) & 0x7;
-                let sharing = if level >= 3 { count - 1 } else { 0 };
                 // Bits 31:26 say the cores of the package less one, in six
                 // bits: past 64 processors they say 63, the most they can.
                 entry.eax = (entry.eax & 0x3fff)
-                    | ((sharing & 0xfff) << 14)
+                    | (sharing(entry.eax, count) << 14)
                     | ((count - 1).min(0x3f) << 26);
+            }
+            // AMD's leaf 4, which Linux reads where TOPOEXT is offered: the
+            // same sharing, bits 31:26 its own as they were.
+            0x8000_001d => {
+                entry.eax = (entry.eax & !SHARING) | (sharing(entry.eax, count) << 14);
             }
             0xb | 0x1f => {
                 entry.edx = id;
@@ -189,6 +192,60 @@ pub fn place(entries: &mut [kvm_cpuid_entry2], id: u32, count: u32) {
             _ => {}
         }
     }
+}
+
+/// Bits 25:14 of leaves 4 and 0x8000001d: how many processors share the
+/// cache, less one.
+const SHARING: u32 = 0xfff << 14;
+
+/// How many processors of `count` share the cache leaf 4 or 0x8000001d says
+/// in `eax`, less one: none below the last level, every one at it.
+fn sharing(eax: u32, count: u32) -> u32 {
+    let level = (eax >> 5) & 0x7;
+    if level >= 3 { (count - 1) & 0xfff } else { 0 }
+}
+
+/// [`place`] for a processor added to a machine restored here, from the
+/// entries its processor 0 was saved with: leaf 0x8000001d is placed only
+/// when processor 0's already says what `place` says for the count the
+/// machine was started with, so that the processor added says what its
+/// siblings say of their caches.
+pub fn place_added(entries: &mut [kvm_cpuid_entry2], id: u32, count: u32) {
+    let kept: Vec<kvm_cpuid_entry2> = if caches_placed(entries) {
+        Vec::new()
+    } else {
+        entries
+            .iter()
+            .filter(|entry| entry.function == 0x8000_001d)
+            .copied()
+            .collect()
+    };
+    place(entries, id, count);
+    for entry in entries
+        .iter_mut()
+        .filter(|entry| entry.function == 0x8000_001d)
+    {
+        if let Some(saved) = kept.iter().find(|saved| saved.index == entry.index) {
+            *entry = *saved;
+        }
+    }
+}
+
+/// Whether the caches `entries` show in leaf 0x8000001d are as `place` says
+/// them for the processors in leaf 0xb's cores level: none shown counts.
+fn caches_placed(entries: &[kvm_cpuid_entry2]) -> bool {
+    let Some(started) = entries
+        .iter()
+        .find(|entry| entry.function == 0xb && entry.index == 1)
+        .map(|entry| entry.ebx)
+        .filter(|count| *count > 0)
+    else {
+        return !entries.iter().any(|entry| entry.function == 0x8000_001d);
+    };
+    entries
+        .iter()
+        .filter(|entry| entry.function == 0x8000_001d && entry.eax & 0x1f != 0)
+        .all(|entry| (entry.eax & SHARING) >> 14 == sharing(entry.eax, started))
 }
 
 pub fn msrs(vcpu: &VcpuFd) -> anyhow::Result<()> {
@@ -412,6 +469,102 @@ mod tests {
         for count in [65, 66, 128, 255] {
             assert_eq!(cores(count), (63, count - 1), "{count} processors");
         }
+    }
+
+    /// The caches a host lists in leaf 4 or AMD's 0x8000001d, as an SMT
+    /// host's KVM does: L1 data and instruction and L2 shared by a core's two
+    /// threads, L3 by sixteen, with every other bit of the leaf set to
+    /// something of its own (in 0x8000001d bits 31:26 too, which are AMD's).
+    fn caches(function: u32) -> Vec<kvm_cpuid_entry2> {
+        [(1, 1, 1), (2, 1, 1), (3, 2, 1), (3, 3, 15)]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (kind, level, shared))| {
+                let index = u32::try_from(index).expect("an index");
+                kvm_cpuid_entry2 {
+                    eax: kind | (level << 5) | (1 << 8) | (shared << 14) | (0x2a << 26),
+                    ebx: 0x01c0_003f + index,
+                    ecx: 0x3f + index,
+                    edx: 0x2 + index,
+                    ..leaf(function, index, 1)
+                }
+            })
+            .collect()
+    }
+
+    /// Bits 25:14 of each cache's EAX in `function`, by its index.
+    fn shared(entries: &[kvm_cpuid_entry2], function: u32) -> Vec<u32> {
+        entries
+            .iter()
+            .filter(|entry| entry.function == function)
+            .map(|entry| (entry.eax >> 14) & 0xfff)
+            .collect()
+    }
+
+    #[test]
+    fn amd_s_cache_leaf_says_what_leaf_four_says_each_processor_s_caches_its_own_but_the_last() {
+        for count in [1, 2, 4, 64] {
+            let mut entries = caches(4);
+            entries.extend(caches(0x8000_001d));
+            let before = entries.clone();
+            place(&mut entries, 1.min(count - 1), count);
+            let each = vec![0, 0, 0, count - 1];
+            assert_eq!(shared(&entries, 4), each, "leaf 4, {count} processors");
+            assert_eq!(
+                shared(&entries, 0x8000_001d),
+                each,
+                "leaf 0x8000001d, {count} processors"
+            );
+            for (placed, host) in entries.iter().zip(&before) {
+                if placed.function != 0x8000_001d {
+                    continue;
+                }
+                assert_eq!(
+                    (
+                        placed.eax & !SHARING,
+                        placed.ebx,
+                        placed.ecx,
+                        placed.edx,
+                        placed.flags
+                    ),
+                    (
+                        host.eax & !SHARING,
+                        host.ebx,
+                        host.ecx,
+                        host.edx,
+                        host.flags
+                    ),
+                    "nothing else of the leaf changes, {count} processors, index {}",
+                    placed.index
+                );
+            }
+        }
+    }
+
+    /// A processor added to a machine restored here says what its siblings
+    /// say of their caches: the host's sharing, kept, for a machine started
+    /// before its caches were placed; the sharing placed for every count, for
+    /// one started since.
+    #[test]
+    fn a_processor_added_after_a_restore_says_what_its_siblings_say_of_their_caches() {
+        let saved = |placed: bool| {
+            let mut entries = shown(&[leaf(0xb, 0, 1)], 0, 2);
+            entries.extend(caches(0x8000_001d));
+            if placed {
+                place(&mut entries, 0, 2);
+            }
+            entries
+        };
+        let mut before = saved(false);
+        place_added(&mut before, 2, 3);
+        assert_eq!(
+            shared(&before, 0x8000_001d),
+            vec![1, 1, 1, 15],
+            "kept as the machine was started with them"
+        );
+        let mut since = saved(true);
+        place_added(&mut since, 2, 3);
+        assert_eq!(shared(&since, 0x8000_001d), vec![0, 0, 0, 2]);
     }
 
     fn leaf(function: u32, index: u32, flags: u32) -> kvm_cpuid_entry2 {
