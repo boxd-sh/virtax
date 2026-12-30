@@ -1,4 +1,4 @@
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -617,7 +617,7 @@ fn plain_name(name: &[u8], system: System) -> Option<OsString> {
 #[cfg(unix)]
 fn local(name: &[u8]) -> Option<OsString> {
     use std::os::unix::ffi::OsStrExt;
-    Some(OsStr::from_bytes(name).to_os_string())
+    Some(std::ffi::OsStr::from_bytes(name).to_os_string())
 }
 
 #[cfg(not(unix))]
