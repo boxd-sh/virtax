@@ -20,16 +20,20 @@ const RUNNING: &str = "6.18.0-boxd5";
 /// its host is changed (in the worker's own words for it at its start, worker:network's hostThatCannotForget), with what a person can do; `up` names the worker before it.
 const UNFORGETTING: &str = "this worker's host cannot be asked to forget its tracking of a machine's connections: when an address goes to another machine, what the outside still sends to the machine that had it, and what the new one sends in a connection the old one opened, can pass for as long as the host still tracks that connection (a UDP flow while it keeps coming, an open TCP connection for up to five days). A kernel built with CONFIG_NF_CT_NETLINK, or with its module installed, ends this; the install goes on";
 
-/// A host whose worker has an endpoint in a fabric, or is a single node's.
+/// A host whose worker has an endpoint in a fabric, or is a single node's, and whether its machines have a way out
+/// (`outside`).
 #[derive(Clone, Copy, Default)]
 struct Has {
     fabric: bool,
     single: bool,
+    outside: bool,
 }
 
+/// A worker whose machines have a way out, as most have.
 const WORKER: Has = Has {
     fabric: false,
     single: false,
+    outside: true,
 };
 
 /// What `worker_drivers` says of a kernel whose configuration in /boot is
@@ -86,9 +90,10 @@ fn judged_with(
     let output = Command::new("sh")
         .arg("-c")
         .arg(format!(
-            "set -eu\n{function}worker_drivers {RUNNING} {} {}",
+            "set -eu\n{function}worker_drivers {RUNNING} {} {} {}",
             if has.fabric { "1" } else { "''" },
-            if has.single { "1" } else { "''" }
+            if has.single { "1" } else { "''" },
+            if has.outside { "1" } else { "''" }
         ))
         .output()
         .expect("sh runs");
@@ -130,6 +135,7 @@ fn a_kernel_with_everything_a_worker_uses_built_in_passes_without_a_word() {
         Has {
             fabric: true,
             single: true,
+            outside: true,
         },
     ] {
         let (passed, said, asked) = judged(Some(A_WORKER_S_KERNEL), &[], has);
@@ -205,6 +211,7 @@ fn what_only_an_endpoint_uses_is_asked_of_a_worker_with_one_alone() {
     let fabric = Has {
         fabric: true,
         single: false,
+        outside: true,
     };
     let (passed, said, _) = judged(Some(&config), &[], fabric);
     assert!(!passed);
@@ -249,6 +256,7 @@ fn with_no_configuration_to_read_nothing_is_said_here_as_the_module_s_check_refu
         Has {
             fabric: true,
             single: true,
+            outside: true,
         },
     );
     assert!(passed && said.is_empty() && asked.is_empty(), "{said}");
@@ -256,13 +264,18 @@ fn with_no_configuration_to_read_nothing_is_said_here_as_the_module_s_check_refu
 
 #[test]
 fn a_worker_s_preflight_asks_for_its_drivers_and_a_control_node_s_for_none() {
-    let worker = crate::up::kernel_check("r2", true, false, false);
+    let worker = crate::up::kernel_check("r2", true, false, false, false);
     assert!(worker.contains(
-        "worker_drivers \"$running\" \"\" \"\" || lacks=1\nmodule_buildable \"$running\" || lacks=1\n"
+        "worker_drivers \"$running\" \"\" \"\" \"\" || lacks=1\nmodule_buildable \"$running\" || lacks=1\n"
     ));
     assert!(
-        crate::up::kernel_check("r2", true, true, false)
-            .contains("worker_drivers \"$running\" \"1\" \"\" || lacks=1")
+        crate::up::kernel_check("r2", true, true, false, false)
+            .contains("worker_drivers \"$running\" \"1\" \"\" \"\" || lacks=1")
+    );
+    assert!(
+        crate::up::kernel_check("r2", true, false, false, true)
+            .contains("worker_drivers \"$running\" \"\" \"\" \"1\" || lacks=1"),
+        "a worker whose machines have a way out is asked for what forgets their flows"
     );
     let control = crate::up::host_check("r2", &[]) + &crate::up::packages_check("control");
     assert!(
@@ -420,6 +433,7 @@ fn nftables_ip_family_is_asked_of_every_worker_and_veth_of_a_single_node_s_host_
     let single = Has {
         fabric: false,
         single: true,
+        outside: true,
     };
     let (passed, said, _) = judged(Some(&config), &[], single);
     assert!(!passed);
@@ -591,5 +605,14 @@ fn a_worker_s_kernel_without_conntrack_s_netlink_is_said_and_the_worker_runs_on_
     assert!(
         refusal.contains("dummy") && !refusal.contains("nf_conntrack_netlink"),
         "the refusal names what is refused alone: {refusal}"
+    );
+    let inside = Has {
+        outside: false,
+        ..WORKER
+    };
+    let (passed, said, asked) = judged(Some(&without(&["NF_CT_NETLINK"])), &[], inside);
+    assert!(
+        passed && said.is_empty() && !asked.contains("nf_conntrack_netlink"),
+        "a worker whose machines have no way out tracks no flow of theirs to the outside: nothing is said, nor asked: {said}"
     );
 }

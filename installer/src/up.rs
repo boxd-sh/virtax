@@ -297,11 +297,19 @@ esac
 
 /// The worker's check that its kernel has what a worker uses of it
 /// (install-node.sh's own `worker_drivers`, with what an endpoint in a fabric
-/// adds when `fabric` and what a single node's host adds when `single`) and that the host module can be built on it from the
+/// adds when `fabric`, what a single node's host adds when `single`, and, when `outside` (its machines have a way
+/// out), the netlink way to the kernel's tracking of their connections, said when it lacks and never refused) and that
+/// the host module can be built on it from the
 /// release's package, the one way a worker gets its module (its own
 /// `module_buildable`), both said at once; or, for a release that carries no
 /// package, its refusal: this installer installs no module built ahead of time.
-pub(crate) fn kernel_check(version: &str, package: bool, fabric: bool, single: bool) -> String {
+pub(crate) fn kernel_check(
+    version: &str,
+    package: bool,
+    fabric: bool,
+    single: bool,
+    outside: bool,
+) -> String {
     let version = shell_quote(version);
     if !package {
         return format!(
@@ -331,11 +339,12 @@ exit 1
     .collect::<String>();
     let fabric = if fabric { "1" } else { "" };
     let single = if single { "1" } else { "" };
+    let outside = if outside { "1" } else { "" };
     format!(
         r#"running=$(uname -r)
 version={version}
 {functions}lacks=0
-worker_drivers "$running" {fabric:?} {single:?} || lacks=1
+worker_drivers "$running" {fabric:?} {single:?} {outside:?} || lacks=1
 module_buildable "$running" || lacks=1
 [ "$lacks" -eq 0 ] || exit 1
 "#
@@ -907,6 +916,7 @@ async fn preflight(
             manifest.host_module_deb.is_some(),
             endpoint.is_some(),
             spec.single_node.is_some(),
+            node.outside.is_some(),
         );
         if let Some(endpoint) = endpoint {
             check.push_str(&links_check(node.at, &endpoint));

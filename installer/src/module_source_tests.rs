@@ -151,7 +151,7 @@ fn preflight_package_reaching(
         )
         .expect("a list");
     }
-    let script = crate::up::kernel_check("r2", true, false, false)
+    let script = crate::up::kernel_check("r2", true, false, false, false)
         .replace(
             "/lib/modules/$running/build/include/config/auto.conf",
             &dir.path().join("no-headers").display().to_string(),
@@ -239,7 +239,7 @@ fn a_release_without_the_modules_package_is_refused_for_every_worker_in_words() 
         .arg("-c")
         .arg(format!(
             "set -eu\nuname() {{ echo 7.0.0-44-generic; }}\n{}",
-            crate::up::kernel_check("0.1.9", false, false, false)
+            crate::up::kernel_check("0.1.9", false, false, false, false)
         ))
         .output()
         .expect("sh runs");

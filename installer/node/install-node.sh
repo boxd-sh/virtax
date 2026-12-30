@@ -1243,15 +1243,16 @@ drivers_lacked() {
 # tunnel between the workers, a machine's tap and the kernel's side of its network card, nftables with the nat chain
 # and masquerade of the machines' way out, and, with $2 set (an endpoint in a fabric), the tunnel to the fabric and the
 # boundary's look at where a packet came from in a table of nftables' inet family, and with $3 set (a single node's
-# host) the veth between the host and its ingress node. The kernel's tracking of connections over netlink, which the
-# worker asks to forget a machine's connections when its address goes to another machine, is said when it lacks, and
-# never refused (worker:network's hostThatCannotForget). A driver is had when the kernel is built with it, or, as a module or not
+# host) the veth between the host and its ingress node. With $4 set (its machines have a way out), the kernel's
+# tracking of connections over netlink, which the worker asks to forget a machine's connections when its address goes
+# to another machine, is said when it lacks, and never refused (worker:network's hostThatCannotForget); a worker with
+# no way out tracks no flow of its machines to the outside, and nothing of it is asked. A driver is had when the kernel is built with it, or, as a module or not
 # at all, when modinfo finds a module of that name for this kernel (one DKMS built included); a module the kernel is
 # built to load whose file is not here is not had. The BPF programs of the worker's network, and the links of tc they
 # are attached by, are the kernel's own or not at all. With no configuration to read, module_buildable refuses the
 # host already, and nothing is said here. POSIX sh, as module_buildable.
 worker_drivers() {
-    running=$1 fabric=${2:-} single=${3:-}
+    running=$1 fabric=${2:-} single=${3:-} outside=${4:-}
     config=/lib/modules/$running/build/include/config/auto.conf
     [ -f "$config" ] || config=/boot/config-$running
     [ -f "$config" ] || return 0
@@ -1261,7 +1262,7 @@ dummy:DUMMY:the device its machines' gateway is on
 geneve:GENEVE:the tunnel between the workers
 tun:TUN:a machine's network card
 vhost_net:VHOST_NET:the kernel's side of a machine's network card
-nf_conntrack_netlink:NF_CT_NETLINK:forgetting the host's tracking of a machine's connections when its address goes to another machine:said
+$([ -z "$outside" ] || printf '%s\n' "nf_conntrack_netlink:NF_CT_NETLINK:forgetting the host's tracking of a machine's connections when its address goes to another machine:said")
 nf_tables:NF_TABLES:the machines' way out
 nft_chain_nat:NFT_NAT:the machines' way out
 nft_masq:NFT_MASQ:the machines' way out
