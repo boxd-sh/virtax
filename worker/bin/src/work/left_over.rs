@@ -156,11 +156,14 @@ enum Listed {
 }
 
 /// What became of one region left over when it was asked to go: removed,
-/// its layers given up or kept for its machine; still mapped; or not removed.
+/// its layers given up or kept for its machine; still mapped; left out of
+/// the listing once, so not yet taken as gone; or not known to be gone (the
+/// module cannot say whose it is, or its removal failed).
 enum Removal {
     Removed,
     StillMapped,
-    Kept,
+    Unlisted,
+    Unknown,
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
@@ -447,7 +450,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     }
 
     /// No longer keeps `regions` of machine `id` as left over: the machine
-    /// holds them now, having run on what came in them.
+    /// holds them now, having run on what came in them, or they are gone.
     pub(super) fn not_left_over(
         &self,
         id: &MachineId,
@@ -494,7 +497,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             }
             Listed::Unknown(why) => {
                 tracing::warn!(%id, region = %left.region, "a region left over is not removed while the host module does not say whose it is: tried again later: {why}");
-                return Removal::Kept;
+                return Removal::Unknown;
             }
             Listed::Not => {
                 // Never removed by a name the listing does not show: a paged
@@ -505,7 +508,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 let key = (id.clone(), left.region.clone());
                 if lock(&self.left_unlisted).insert(key.clone()) {
                     tracing::info!(%id, region = %left.region, "a region left over is not among those the host module listed: it is looked for again at the next sweep");
-                    return Removal::Kept;
+                    return Removal::Unlisted;
                 }
                 lock(&self.left_unlisted).remove(&key);
                 tracing::info!(%id, region = %left.region, "a region left over was not listed twice in a row: it is gone, and the layers the entry stood for are given up or kept");
@@ -531,7 +534,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             }
             Err(error) => {
                 tracing::warn!(%id, region = %left.region, "a region left over from an earlier attempt's pages is not removed: {error:#}");
-                Removal::Kept
+                Removal::Unknown
             }
         }
     }
@@ -585,20 +588,35 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         keeping: durable::Keeping,
     ) -> anyhow::Result<()> {
         let entries: Vec<LeftOver> = lock(&self.left_over).get(id).cloned().unwrap_or_default();
-        let mut still = Vec::new();
+        let (mut mapped, mut unlisted, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
         for entry in entries
             .into_iter()
             .filter(|entry| entry.kept.is_none() && !self.current(id, entry))
         {
+            let region = entry.region.0.clone();
             match self.remove_one(id, &entry) {
                 Removal::Removed => self.drop_entry(id, &entry, keeping),
-                Removal::StillMapped | Removal::Kept => still.push(entry.region.0.clone()),
+                Removal::StillMapped => mapped.push(region),
+                Removal::Unlisted => unlisted.push(region),
+                Removal::Unknown => unknown.push(region),
             }
         }
-        if !still.is_empty() {
+        let said: Vec<String> = [
+            (mapped, "are still in use"),
+            (
+                unlisted,
+                "were left out of the host module's listing, and are taken as gone only once a second listing leaves them out too",
+            ),
+            (unknown, "are not known to be gone, as the host module does not say"),
+        ]
+        .into_iter()
+        .filter(|(regions, _)| !regions.is_empty())
+        .map(|(regions, why)| format!("{why} ({})", regions.join(", ")))
+        .collect();
+        if !said.is_empty() {
             bail!(
-                "regions made for an earlier attempt's pages of machine {id} are still in use ({}): this attempt's are not made over them",
-                still.join(", ")
+                "regions made for an earlier attempt's pages of machine {id} {}: this attempt's are not made over them",
+                said.join("; ")
             );
         }
         Ok(())

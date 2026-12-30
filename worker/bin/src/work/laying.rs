@@ -107,6 +107,14 @@ impl Expecting {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+
+    /// Held as a chunk being laid under this attempt holds it.
+    #[cfg(test)]
+    pub(super) fn laying_a_chunk(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.laying
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 /// The attempt a coming machine's move is expected under, and how many

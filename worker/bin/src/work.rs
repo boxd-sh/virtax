@@ -8580,13 +8580,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if !lock(&self.expecting).contains_key(id) {
             bail!("no machine {id} is on its way here");
         }
+        // A chunk of an earlier attempt still being laid maps a region left
+        // over from it: waited for first, so that the region can go.
+        laying::drained(&self.attempt_of(id)).await?;
         {
             // A removal frees the region's pages: not on a thread of the
             // runtime every machine's work shares.
             let (shared, id) = (Arc::clone(self), id.clone());
             blocking(move || shared.remove_left_over(&id, keeping)).await?;
         }
-        laying::drained(&self.attempt_of(id)).await?;
         let started = Instant::now();
         let regions: Vec<Region> = self
             .parts
@@ -8952,6 +8954,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// nothing maps it, with the layers under it.
     async fn let_go_of(self: &Arc<Self>, id: &MachineId, regions: &[HeldRegion]) {
         let mut removed = Vec::new();
+        let mut gone = Vec::new();
         for region in regions {
             // Named before the region that holds them goes, so that no pass
             // forgets them before they are given up or kept for the machine.
@@ -8972,6 +8975,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     self.leave_over(id, region, durable::Keeping::Synced);
                 }
                 Ok(Outcome::Done | Outcome::Missing) => {
+                    gone.push(region.clone());
                     removed.push(left_over::LeftOver {
                         region: region.name.clone(),
                         own: region.own.clone(),
@@ -8994,6 +8998,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             for region in &removed {
                 shared.give_up_or_keep(&machine, region);
             }
+            // Gone, they are left over no more: the next attempt finds
+            // nothing of this one to wait for.
+            shared.not_left_over(&machine, &gone, durable::Keeping::Synced);
         })
         .await;
     }

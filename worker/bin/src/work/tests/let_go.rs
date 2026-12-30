@@ -250,6 +250,152 @@ async fn a_left_over_region_removed_gives_up_the_layers_it_lay_on() {
     );
 }
 
+/// A move undone lets go of the regions made for its pages, and the next
+/// attempt, asked at once, finds nothing of them left over: no sweep has to
+/// pass between them (worker/worker.ts: a move to it may be asked again at
+/// once, and is expected like any other).
+#[tokio::test]
+async fn a_move_undone_leaves_nothing_the_next_attempt_at_once_waits_for() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_u");
+    let under = alone.brought("mch_u.18ed0001");
+    let region = alone.made_over(&under, "mch_u.18ed0002");
+    // As a receive keeps each region it makes, until the machine holds it.
+    alone
+        .worker
+        .shared
+        .leave_over(&id, &region, durable::Keeping::Synced);
+    alone.worker.shared.let_go_of(&id, &[region]).await;
+    alone
+        .worker
+        .shared
+        .remove_left_over(&id, durable::Keeping::Synced)
+        .expect("the next attempt is not called off for the undone one's regions");
+    assert!(
+        alone.kept(&id).is_empty(),
+        "nothing of the undone move is left over"
+    );
+}
+
+/// A region left over that is only left out of a listing, or whose owner the
+/// module cannot say, is said as that when the next attempt is called off
+/// for it, never as in use.
+#[tokio::test]
+async fn a_left_over_region_not_listed_or_unknown_is_never_said_to_be_in_use() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_v");
+    let under = alone.brought("mch_v.18ed0001");
+    let region = alone.made_over(&under, "mch_v.18ed0002");
+    alone
+        .worker
+        .shared
+        .leave_over(&id, &region, durable::Keeping::Synced);
+    alone.memory.0.lock().unwrap().listing = super::Listing::Fails;
+    let unknown = alone
+        .worker
+        .shared
+        .remove_left_over(&id, durable::Keeping::Synced)
+        .expect_err("not removed while the module cannot say whose it is");
+    assert_eq!(
+        format!("{unknown:#}"),
+        format!(
+            "regions made for an earlier attempt's pages of machine mch_v are not known to be gone, as the host module does not say ({}): this attempt's are not made over them",
+            region.name
+        )
+    );
+    alone.memory.0.lock().unwrap().listing = super::Listing::Lists;
+    alone.memory.remove(&region.name).unwrap();
+    let unlisted = alone
+        .worker
+        .shared
+        .remove_left_over(&id, durable::Keeping::Synced)
+        .expect_err("left out once, not yet taken as gone");
+    assert_eq!(
+        format!("{unlisted:#}"),
+        format!(
+            "regions made for an earlier attempt's pages of machine mch_v were left out of the host module's listing, and are taken as gone only once a second listing leaves them out too ({}): this attempt's are not made over them",
+            region.name
+        )
+    );
+}
+
+/// A region left over that a chunk of the earlier attempt still being laid
+/// maps is waited for: the next attempt's receive goes on once that chunk
+/// is laid, and is not called off for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_receive_waits_for_an_earlier_attempt_s_chunk_still_being_laid_and_goes_on() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_w");
+    alone.place(&id, Some("worker-1"), Phase::Running);
+    alone
+        .local
+        .change(|state| {
+            if let Some(machine) = state.machines.get_mut(&id) {
+                machine.regions = vec![crate::state::Region {
+                    at: 0,
+                    size: 64 * MIB,
+                    layers: vec![MemoryLayerName::from("mch_w.18ed0009")],
+                }];
+            }
+        })
+        .unwrap();
+    let under = alone.brought("mch_w.18ed0001");
+    let earlier = alone.made_over(&under, "mch_w.18ed0002");
+    alone
+        .worker
+        .shared
+        .leave_over(&id, &earlier, durable::Keeping::Synced);
+    lock(&alone.worker.shared.expecting).insert(
+        id.clone(),
+        Expected {
+            from: "worker-1".into(),
+            attempt: String::from("second"),
+            built: None,
+            nets: Vec::new(),
+            tap_indexes: BTreeMap::new(),
+            vmm: None,
+            layers: BTreeSet::new(),
+            carried: None,
+            shows: false,
+        },
+    );
+    // The earlier attempt's chunk maps the region while it is laid.
+    let laid = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    alone.memory.0.lock().unwrap().in_use = Some({
+        let laid = Arc::clone(&laid);
+        Arc::new(move || !laid.load(std::sync::atomic::Ordering::SeqCst))
+    });
+    let attempt = alone.worker.shared.attempt_of(&id);
+    let (held, holding) = std::sync::mpsc::channel();
+    let laying = std::thread::spawn({
+        let laid = Arc::clone(&laid);
+        move || {
+            let _chunk = attempt.laying_a_chunk();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            laid.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    holding.recv().unwrap();
+    let received = alone
+        .worker
+        .shared
+        .receive(&id, &BTreeSet::new(), durable::Keeping::Synced)
+        .await;
+    laying.join().unwrap();
+    received.expect("the receive goes on once the earlier chunk is laid");
+    assert!(
+        !alone
+            .memory
+            .0
+            .lock()
+            .unwrap()
+            .regions
+            .contains_key(&earlier.name),
+        "the earlier attempt's region is removed"
+    );
+}
+
 /// The layers brought here ahead of a machine that is then not coming are
 /// given up when it is forgotten, though no region was made over them.
 #[tokio::test]
