@@ -1790,22 +1790,76 @@ mod tests {
         );
     }
 
-    /// The MSRs a processor KVM makes anew holds a value of its host's in:
-    /// what another host's new processor holds is not known, so a state
-    /// leaves them out only at 0.
-    const THE_HOST_S: [u32; 11] = [
-        TSC,
-        0x8b,        // the microcode's revision
-        0x10a,       // the processor's capabilities
-        0xce,        // the platform's information
-        0x1a0,       // the processor's enabled features
-        0x38f,       // Intel's counters, enabled
-        0xc000_0301, // AMD's counters, enabled
-        0x4000_0010, // Hyper-V's: the TSC's frequency
-        0x4000_0020, // Hyper-V's: the reference TSC's frequency
-        0x4000_0022, // Hyper-V's: the frequencies, again
-        0x4000_0023, // Hyper-V's: the APIC's frequency
-    ];
+    /// Whether MSR `index` is one a processor KVM makes anew holds a value of
+    /// its host's in: what another host's new processor holds is not known,
+    /// so a state leaves them out only at 0.
+    fn the_host_s(index: u32) -> bool {
+        VMX_CAPABILITIES.contains(&index)
+            || matches!(
+                index,
+                TSC
+                | 0x8b // the microcode's revision
+                | 0x10a // the processor's capabilities
+                | 0xce // the platform's information
+                | 0x1a0 // the processor's enabled features
+                | 0x345 // Intel's counters' capabilities
+                | 0x38f // Intel's counters, enabled
+                | 0xc000_0301 // AMD's counters, enabled
+                | 0x4000_0010 // Hyper-V's: the TSC's frequency
+                | 0x4000_0020 // Hyper-V's: the reference TSC's frequency
+                | 0x4000_0022 // Hyper-V's: the frequencies, again
+                | 0x4000_0023 // Hyper-V's: the APIC's frequency
+            )
+    }
+
+    /// Intel's VMX capabilities, which a host with nested VMX lists, each its
+    /// host's: BASIC to VMFUNC, and the tertiary and secondary exit controls a
+    /// newer one lists beside them.
+    const VMX_CAPABILITIES: std::ops::RangeInclusive<u32> = 0x480..=0x493;
+
+    /// What a new processor held on an Intel host with nested VMX (a Xeon
+    /// Platinum 8124M) that the table of reset values did not know: each
+    /// is its host's.
+    #[test]
+    fn what_a_new_processor_of_an_intel_host_with_nested_vmx_holds_is_its_host_s() {
+        let held: [(u32, u64); 13] = [
+            (0x345, 0x2005),
+            (0x480, 0xd8_1000_011e_57ed),
+            (0x48d, 0xff_0000_0016),
+            (0x48e, 0xfff9_fffe_0400_6172),
+            (0x48f, 0xff_ffff_0003_6dfb),
+            (0x490, 0x1_f3ff_0000_11fb),
+            (0x485, 0x2000_0165),
+            (0x486, 0x8000_0021),
+            (0x488, 0x2000),
+            (0x48a, 0x32),
+            (0x48b, 0x213_7bff_0000_0000),
+            (0x48c, 0xf01_0633_4041),
+            (0x491, 0x1),
+        ];
+        let unlike: Vec<String> = held
+            .iter()
+            .filter(|(index, data)| *data != reset_value(*index) && !the_host_s(*index))
+            .map(|(index, data)| format!("{index:#x} holds {data:#x}"))
+            .collect();
+        assert!(
+            unlike.is_empty(),
+            "not as the table says: {}",
+            unlike.join(", ")
+        );
+    }
+
+    /// The host's processor, as its kernel names it, for a failure to say.
+    fn processor() -> String {
+        std::fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|info| {
+                info.lines()
+                    .find_map(|line| line.strip_prefix("model name"))
+                    .map(|name| name.trim_start_matches([' ', '\t', ':']).to_owned())
+            })
+            .unwrap_or_else(|| String::from("a processor that does not say its name"))
+    }
 
     /// Keeps the table of reset values honest: every MSR a processor KVM
     /// makes anew here holds what the table says, or is one whose value is
@@ -1825,12 +1879,13 @@ mod tests {
         let unlike: Vec<String> = read_msrs(&vcpu, &host.msrs)
             .expect("its MSRs read")
             .into_iter()
-            .filter(|msr| msr.data != reset_value(msr.index) && !THE_HOST_S.contains(&msr.index))
+            .filter(|msr| msr.data != reset_value(msr.index) && !the_host_s(msr.index))
             .map(|msr| format!("{:#x} holds {:#x}", msr.index, msr.data))
             .collect();
         assert!(
             unlike.is_empty(),
-            "not as the table says: {}",
+            "not as the table says, on {}: {}",
+            processor(),
             unlike.join(", ")
         );
     }
@@ -1841,6 +1896,11 @@ mod tests {
         assert_eq!(reset_value(0x48), 0);
         assert_eq!(reset_value(TSC_RATIO), 1 << 32);
         assert_eq!(reset_value(PAT), 0x0007_0406_0007_0406);
+        // The host's own, on a new processor: 0 stands for them, so that a
+        // state holding a host's values there is refused where they are not.
+        for host_s in [0x345, 0x480, 0x48c, 0x491, 0x493] {
+            assert_eq!(reset_value(host_s), 0, "{host_s:#x}");
+        }
     }
 
     #[test]
