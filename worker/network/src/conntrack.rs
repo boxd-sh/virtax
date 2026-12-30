@@ -83,6 +83,14 @@ pub(crate) fn forget(of: impl Fn(Ipv4Addr) -> bool) -> Result<usize, Error> {
 
 #[cfg(test)]
 thread_local! {
+    /// Whether this thread's kernel is taken for one without
+    /// nf_conntrack_netlink, which cannot be asked at all: for tests of a
+    /// host that cannot forget.
+    pub(crate) static WITHOUT_DRIVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Whether this thread's forgets are refused, as a host's kernel may
     /// refuse them: for tests of what follows a failed forget.
     pub(crate) static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -103,6 +111,10 @@ pub(crate) fn tracked() -> Result<Vec<(Ipv4Addr, Ipv4Addr)>, Error> {
 /// one without ctnetlink (nf_conntrack_netlink) refuses every request to it
 /// as invalid, as nfnetlink does for a subsystem it does not have.
 pub(crate) fn answers() -> bool {
+    #[cfg(test)]
+    if WITHOUT_DRIVER.get() {
+        return false;
+    }
     Ctnetlink::open().is_ok_and(|mut link| link.dump(|_| false).is_ok())
 }
 

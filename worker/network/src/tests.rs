@@ -6504,6 +6504,9 @@ fn an_ingress_node_s_network_forgets_none_of_the_host_s_tracking() {
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn a_change_of_owner_whose_forget_failed_is_seen_again_after_a_restart() {
+    if cannot_track() {
+        return;
+    }
     let kept = tempfile::tempdir().expect("a directory");
     let owners = kept.path().join("owners");
     isolated("tracking-refused", |settings| {
@@ -6726,5 +6729,120 @@ fn a_kept_public_flow_s_answers_leave_under_its_port_only_while_it_points_at_it(
         network.apply(&routes).expect("applied");
         assert!(network.points(&flow, first), "still its own");
         assert!(!network.points(&flow, second), "pointed elsewhere");
+    });
+}
+
+/// What a test's own subscriber was told: each line's level, and its message
+/// and fields as written.
+#[derive(Clone, Default)]
+struct Told(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+
+impl Told {
+    fn lines(&self, level: tracing::Level) -> Vec<String> {
+        self.0
+            .lock()
+            .expect("the lines")
+            .iter()
+            .filter(|(at, _)| *at == level)
+            .map(|(_, line)| line.clone())
+            .collect()
+    }
+}
+
+impl tracing::Subscriber for Told {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Written(String);
+        impl tracing::field::Visit for Written {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!(" {}={value:?}", field.name()));
+            }
+        }
+        let mut written = Written(String::new());
+        event.record(&mut written);
+        self.0
+            .lock()
+            .expect("the lines")
+            .push((*event.metadata().level(), written.0));
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A worker on a host whose kernel cannot be asked to forget its tracking (it
+/// has no nf_conntrack_netlink) runs as before that was done: an address that
+/// goes to another machine is written to its new machine's net, never cut
+/// off, and it is said at the start and at the change.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn on_a_host_that_cannot_forget_an_address_goes_to_its_new_machine_and_is_said() {
+    isolated("tracking-cannot", |settings| {
+        let told = Told::default();
+        let dispatch = tracing::Dispatch::new(told.clone());
+        tracing::dispatcher::with_default(&dispatch, || {
+            crate::conntrack::WITHOUT_DRIVER.set(true);
+            let address = Ipv4Addr::new(10, 0, 5, 12);
+            let net_of = |network: &mut Network| {
+                read::<Address, maps::Net>(network, names::NETS)
+                    .into_iter()
+                    .find(|(at, _)| *at == address.octets())
+                    .map(|(_, net)| net)
+            };
+            let mut network = Network::open(as_a_worker(settings)).expect("the network opens");
+            network
+                .apply(&owned_by("machine-a", address))
+                .expect("applied");
+            assert!(net_of(&mut network).is_some(), "machine-a's net");
+            network
+                .apply(&owned_by("machine-b", address))
+                .expect("applied");
+            assert!(
+                net_of(&mut network).is_some(),
+                "machine-b's net is written, not cut off"
+            );
+            assert_eq!(
+                told.lines(tracing::Level::ERROR)
+                    .iter()
+                    .filter(|line| line.contains("cannot be asked to forget"))
+                    .count(),
+                1,
+                "said once at the start: {:?}",
+                told.lines(tracing::Level::ERROR)
+            );
+            let changes: Vec<String> = told
+                .lines(tracing::Level::WARN)
+                .into_iter()
+                .filter(|line| line.contains("cannot forget"))
+                .collect();
+            assert_eq!(changes.len(), 1, "said at the change: {changes:?}");
+            for said in [
+                format!("address={address}"),
+                String::from("was=\"machine-a\""),
+                String::from("now=\"machine-b\""),
+            ] {
+                assert!(changes[0].contains(&said), "{said} in {}", changes[0]);
+            }
+            crate::conntrack::WITHOUT_DRIVER.set(false);
+        });
     });
 }

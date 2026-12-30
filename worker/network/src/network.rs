@@ -233,6 +233,10 @@ pub struct Network {
     /// Whether the host's tracking of the machines this program does not
     /// name has been swept once, as the maps' own connections are.
     tracking_swept: bool,
+    /// Whether this host's kernel cannot be asked to forget its tracking at
+    /// all (it has no nf_conntrack_netlink): a change of owner is then said
+    /// and let through, as before such forgetting was done.
+    cannot_forget: bool,
     /// The addresses that left their machine, whose connections are still to
     /// be forgotten: walked by the worker outside the network's lock.
     to_forget: Arc<Mutex<Marks>>,
@@ -434,15 +438,17 @@ impl Network {
 
     pub(crate) fn open_with(settings: Settings, object: &[u8]) -> Result<Self, Error> {
         // An address that changes its machine has the host's tracking of its
-        // connections forgotten before its new machine's net is written, and
-        // its net is left out until that can be done: a host whose kernel
-        // cannot be asked (the kernel loads its module at the first request,
-        // where it has one) would cut off every such address, so it is said
-        // here, at the start, and not first at the change.
-        if settings.outside.is_some() && !crate::conntrack::answers() {
+        // connections forgotten before its new machine's net is written. A
+        // host whose kernel cannot be asked at all (it has no
+        // nf_conntrack_netlink; the kernel loads the module at the first
+        // request where it has one) runs as before that was done: the new
+        // machine's net is written, the old machine's tracking stays until it
+        // runs out, and it is said here, at the start, and at each change.
+        let cannot_forget = settings.outside.is_some() && !crate::conntrack::answers();
+        if cannot_forget {
             error!(
                 module = crate::conntrack::MODULE,
-                "the host's kernel answers no connection tracking over netlink: an address that another machine has from now on is cut off until it does (its kernel needs nf_conntrack_netlink, built in or as a module)"
+                "this host's kernel cannot be asked to forget its tracking of a machine's connections (it has no nf_conntrack_netlink): when an address goes to another machine, what the outside still sends to the machine that had it, and what the new one sends in a connection the old one opened, can pass for as long as the host still tracks that connection (a UDP flow while it keeps coming, an open TCP connection for up to five days)"
             );
         }
         if settings.name_servers.len() > MOST_NAME_SERVERS {
@@ -555,6 +561,7 @@ impl Network {
             last_owners,
             tracking_to_forget: BTreeSet::new(),
             tracking_swept: false,
+            cannot_forget,
             to_forget: Arc::default(),
             swept: false,
             may_sweep: false,
@@ -2102,6 +2109,17 @@ impl Network {
             {
                 self.tracking_to_forget.insert(*address);
             }
+        }
+        if self.cannot_forget {
+            for address in std::mem::take(&mut self.tracking_to_forget) {
+                warn!(
+                    %address,
+                    was = self.last_owners.get(&address).map_or("", String::as_str),
+                    now = owned.get(&address).copied().unwrap_or(""),
+                    "an address went to another machine, and this host cannot forget the connections of the machine that had it: what the outside still sends to that machine can reach the new one until the host's tracking of them runs out"
+                );
+            }
+            return;
         }
         let sweep = self.may_sweep && !self.tracking_swept;
         if self.tracking_to_forget.is_empty() && !sweep {
