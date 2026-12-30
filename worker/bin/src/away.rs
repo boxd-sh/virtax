@@ -1133,7 +1133,17 @@ struct Swapped(std::path::PathBuf);
 /// The file at `file` locked for its making anew, if no one else holds a
 /// lock on it now; else none, said: the new file is written without it.
 fn locked_now(file: &Path) -> Option<std::fs::File> {
-    let opened = OpenOptions::new().read(true).open(file).ok()?;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Opened without waiting and without following a link: a FIFO or a
+    // link at its path is never locked, and never holds the start.
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(file)
+        .ok()?;
+    if !opened.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
     // SAFETY: flock takes an open descriptor, and touches nothing else.
     if unsafe { libc::flock(opened.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
         return Some(opened);
@@ -2517,6 +2527,40 @@ mod abi_tests {
         assert_eq!(std::fs::read(&victim).expect("there"), b"another's");
         assert_eq!(&std::fs::read(&file).expect("read")[..4], b"kept");
         assert_eq!(strays_removed(&file), (0, 0), "none left");
+    }
+
+    /// What stands at the old file's path when it is locked for a making
+    /// anew is opened without waiting and without following a link: a FIFO
+    /// or a link there is never locked, and never holds the start.
+    #[test]
+    fn the_old_file_s_lock_never_waits_on_what_is_not_a_plain_file() {
+        let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .expect("a directory on the build's disk");
+        let fifo = directory.path().join("memory");
+        let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("a path");
+        // SAFETY: mkfifo takes a NUL-terminated path and a mode, and touches nothing else.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0, "a FIFO");
+        let target = directory.path().join("target");
+        std::fs::write(&target, b"").expect("a file");
+        let link = directory.path().join("linked");
+        std::os::unix::fs::symlink(&target, &link).expect("a link");
+        let (done, locked) = std::sync::mpsc::channel();
+        {
+            let (fifo, link) = (fifo.clone(), link.clone());
+            std::thread::spawn(move || {
+                let _ = done.send((locked_now(&fifo).is_some(), locked_now(&link).is_some()));
+            });
+        }
+        let answer = locked.recv_timeout(std::time::Duration::from_secs(5));
+        if answer.is_err() {
+            // Let the open that waits for a writer go.
+            let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+        }
+        assert_eq!(
+            answer.expect("it never waits on a FIFO"),
+            (false, false),
+            "neither a FIFO nor a link is locked"
+        );
     }
 
     /// A directory above the put-away file that another user may write in
