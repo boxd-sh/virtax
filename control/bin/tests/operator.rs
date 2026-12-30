@@ -179,19 +179,45 @@ async fn the_operator_makes_and_revokes_keys_on_any_control_node_of_three() {
             }
         };
         assert_eq!(me.person.unwrap().id, "operator");
+        // The keys named "everywhere" the node lists now.
+        let everywhere = |config: &std::path::Path| {
+            String::from_utf8(run(config, &["keys"]).stdout)
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains("everywhere"))
+                .count()
+        };
         for config in &configs {
+            let before = everywhere(config);
             let mut made = run(config, &["key", "--name", "everywhere"]);
             for _ in 0..50 {
-                let leaderless = String::from_utf8_lossy(&made.stderr)
-                    .contains("no control node is leading right now");
-                if made.status.success() || !leaderless {
+                let said = String::from_utf8_lossy(&made.stderr).into_owned();
+                if made.status.success() {
+                    break;
+                }
+                // A leader that changes while the change is put answers that
+                // it may or may not have been made: look, as a person would,
+                // and try again only once it is plainly not there.
+                if said.contains("may or may not have been made") {
+                    let mut there = false;
+                    for _ in 0..25 {
+                        if everywhere(config) > before {
+                            there = true;
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                    if there {
+                        break;
+                    }
+                } else if !said.contains("no control node is leading right now") {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 made = run(config, &["key", "--name", "everywhere"]);
             }
             assert!(
-                made.status.success(),
+                made.status.success() || everywhere(config) > before,
                 "{}",
                 String::from_utf8_lossy(&made.stderr)
             );
