@@ -171,10 +171,26 @@ impl Trial {
             .collect()
     }
 
+    /// The arguments of each copy started, once `times` have started and the
+    /// worker has written the pid of the newest: a copy runs, and says it was
+    /// started, a moment before the worker writes its pid.
     async fn until_started(&self, times: usize) -> Vec<String> {
+        self.until(times, true).await
+    }
+
+    /// The arguments of each copy started, once `times` have started, the
+    /// newest's pid written or not: for a copy that ends as it starts.
+    async fn until_ran(&self, times: usize) -> Vec<String> {
+        self.until(times, false).await
+    }
+
+    async fn until(&self, times: usize, recorded: bool) -> Vec<String> {
         for _ in 0..1000 {
             let started = self.started("args");
-            if started.len() >= times {
+            let written = self
+                .pid()
+                .is_some_and(|pid| self.out.join(format!("args.{pid}")).exists());
+            if started.len() >= times && (written || !recorded) {
                 return started;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -286,7 +302,7 @@ async fn a_host_service_that_ends_is_started_again() {
     trial
         .hosts()
         .keep(&[trial.service(r#", END = "yes""#)], &stop);
-    trial.until_started(2).await;
+    trial.until_ran(2).await;
     stop.cancel();
 }
 
