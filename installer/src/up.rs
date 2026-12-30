@@ -332,6 +332,7 @@ exit 1
         "side_upgrades",
         "version_at_least",
         "drivers_lacked",
+        "conntrack_netlink",
         "worker_drivers",
     ]
     .iter()
@@ -368,7 +369,7 @@ pub(crate) fn ingress_kernel_check(edge: bool) -> String {
 /// with the single node's flag): preflight asks each worker before it knows
 /// that every node is on one host, so it is asked again once it does.
 pub(crate) fn single_node_drivers_check() -> String {
-    let functions = ["drivers_lacked", "worker_drivers"]
+    let functions = ["drivers_lacked", "conntrack_netlink", "worker_drivers"]
         .iter()
         .map(|name| install_node_function(name).unwrap_or_default())
         .collect::<String>();

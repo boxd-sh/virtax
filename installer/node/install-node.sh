@@ -1204,9 +1204,8 @@ module_buildable_rpm() {
     no_side_upgrade $needed
 }
 
-# Of the drivers on stdin, one a line as driver:symbol:what it is for[:wanted|:said], those kernel $running (its
-# configuration $config) does not have, added to $without, those wanted only to $wanted, and those whose lack the node
-# runs with and the installer says (said) to $said_lacked. A driver is had when the kernel is built
+# Of the drivers on stdin, one a line as driver:symbol:what it is for[:wanted], those kernel $running (its configuration
+# $config) does not have, added to $without, and those wanted only to $wanted. A driver is had when the kernel is built
 # with it, or, as a module or not at all, when modinfo finds a module of that name for this kernel (one DKMS built
 # included); a module the kernel is built to load whose file is not here is not had. A driver of - is the kernel's own
 # or not at all. POSIX sh, as module_buildable.
@@ -1214,11 +1213,6 @@ drivers_lacked() {
     while IFS=: read -r driver symbol use only; do
         [ -n "$driver" ] || continue
         built=$(sed -n "s/^CONFIG_$symbol=//p" "$config")
-        if [ "$only" = said ]; then
-            # Not had, the node runs all the same, and what it does without is said before anything is changed.
-            [ "$built" = y ] || /sbin/modinfo -k "$running" "$driver" >/dev/null 2>&1 || said_lacked="${said_lacked:-}, $driver (CONFIG_$symbol)"
-            continue
-        fi
         if [ "$only" = wanted ]; then
             # Not had, the node runs all the same and says so: a warning, never a refusal.
             [ "$built" = y ] || /sbin/modinfo -k "$running" "$driver" >/dev/null 2>&1 || wanted="$wanted, $driver (CONFIG_$symbol)"
@@ -1238,6 +1232,39 @@ drivers_lacked() {
     done
 }
 
+# How the running kernel answers a worker's ask to forget its tracking of a machine's connections, in the worker's own rules
+# (worker:network's conntrack::lacking_at): "had" where it answers (a module of it loaded, the kernel built with it, or
+# a module of it loaded now, as the kernel would at the worker's first ask); "lacks: why" only where the kernel is proven to lack
+# it: it takes no modules (/proc/sys/kernel/osrelease reads, and neither /proc/modules nor /proc/sys/kernel/modprobe is
+# there: a /proc of pids alone is no proof), or /proc/config.gz or /boot/config-<release> leaves CONFIG_NF_CT_NETLINK
+# out and no nf_conntrack_netlink.ko* is under /lib/modules/<release>; "unloaded: why" in every other case, where the
+# worker fails closed. The release is /proc/sys/kernel/osrelease's, as the worker's; one empty, or with / or .., is
+# unread. POSIX sh, as module_buildable.
+conntrack_netlink() {
+    ct_root=""
+    ct_release=$(cat "$ct_root/proc/sys/kernel/osrelease" 2>/dev/null) || ct_release=""
+    case "$ct_release" in
+        "" | */* | *..*) ct_release="" ct_config="" ;;
+        *) ct_config=$(gzip -dc "$ct_root/proc/config.gz" 2>/dev/null) || ct_config=$(cat "$ct_root/boot/config-${ct_release}" 2>/dev/null) || ct_config="" ;;
+    esac
+    if [ -d "$ct_root/sys/module/nf_conntrack_netlink" ] || printf '%s\n' "$ct_config" | grep -qx 'CONFIG_NF_CT_NETLINK=y' ||
+        sudo -n /sbin/modprobe -q nf_conntrack_netlink >/dev/null 2>&1; then
+        echo had
+    elif [ -z "$ct_release" ]; then
+        echo "unloaded: the running kernel's release cannot be read, so it is not known to lack it"
+    elif [ ! -e "$ct_root/proc/modules" ] && [ ! -e "$ct_root/proc/sys/kernel/modprobe" ]; then
+        echo "lacks: the kernel takes no modules and has it not built in"
+    elif [ -z "$ct_config" ]; then
+        echo "unloaded: neither /proc/config.gz nor /boot/config-<release> can be read, so it is not known to lack it"
+    elif printf '%s\n' "$ct_config" | grep -qx 'CONFIG_NF_CT_NETLINK=m'; then
+        echo "unloaded: the kernel has it as a module, which is not loaded"
+    elif find "$ct_root/lib/modules/$ct_release" -name 'nf_conntrack_netlink.ko*' 2>/dev/null | grep -q .; then
+        echo "unloaded: a module for it is installed, which is not loaded"
+    else
+        echo "lacks: the kernel is built without CONFIG_NF_CT_NETLINK and has no module for it"
+    fi
+}
+
 # What a worker uses of kernel $1 that a kernel may be built without, found before anything on the host is changed,
 # each as driver, configuration symbol and what the worker does with it: the device its machines' gateway is on, the
 # tunnel between the workers, a machine's tap and the kernel's side of its network card, nftables with the nat chain
@@ -1245,8 +1272,9 @@ drivers_lacked() {
 # boundary's look at where a packet came from in a table of nftables' inet family, and with $3 set (a single node's
 # host) the veth between the host and its ingress node. With $4 set (its machines have a way out), the kernel's
 # tracking of connections over netlink, which the worker asks to forget a machine's connections when its address goes
-# to another machine, is said when it lacks, and never refused (worker:network's hostThatCannotForget); a worker with
-# no way out tracks no flow of its machines to the outside, and nothing of it is asked. A driver is had when the kernel is built with it, or, as a module or not
+# to another machine (conntrack_netlink): where the kernel is proven to lack it the worker runs without and says so, as
+# this does; in every other case it does not answer the worker fails closed, and this refuses. A worker with no way
+# out tracks no flow of its machines to the outside, and nothing of it is asked. A driver is had when the kernel is built with it, or, as a module or not
 # at all, when modinfo finds a module of that name for this kernel (one DKMS built included); a module the kernel is
 # built to load whose file is not here is not had. The BPF programs of the worker's network, and the links of tc they
 # are attached by, are the kernel's own or not at all. With no configuration to read, module_buildable refuses the
@@ -1262,7 +1290,6 @@ dummy:DUMMY:the device its machines' gateway is on
 geneve:GENEVE:the tunnel between the workers
 tun:TUN:a machine's network card
 vhost_net:VHOST_NET:the kernel's side of a machine's network card
-$([ -z "$outside" ] || printf '%s\n' "nf_conntrack_netlink:NF_CT_NETLINK:forgetting the host's tracking of a machine's connections when its address goes to another machine:said")
 nf_tables:NF_TABLES:the machines' way out
 nft_chain_nat:NFT_NAT:the machines' way out
 nft_masq:NFT_MASQ:the machines' way out
@@ -1274,11 +1301,31 @@ $([ -z "$single" ] || printf '%s\n' "veth:VETH:the single node's way between the
 -:BPF_SYSCALL:the BPF programs of the worker's network
 -:NET_XGRESS:tc's links (tcx) the worker's programs are attached by
 DRIVERS
+    if [ -n "$outside" ]; then
+        tracking=$(conntrack_netlink)
+        # Whether a worker whose kernel is proven to lack it takes the way through: by itself, as here. (Whether it does
+        # so only where the cluster's file says so for it is the owner's question; then this is that word, and a worker
+        # without it is refused in the "unloaded" words.)
+        through=itself
+        case "$tracking" in
+            had) ;;
+            lacks:*)
+                if [ "$through" = itself ]; then
+                    said_lacked=${tracking#lacks: }
+                else
+                    without="$without; the kernel's nf_conntrack_netlink driver, for forgetting the host's tracking of a machine's connections when its address goes to another machine: ${tracking#lacks: }"
+                fi
+                ;;
+            *)
+                without="$without; the kernel's nf_conntrack_netlink driver answering, for forgetting the host's tracking of a machine's connections when its address goes to another machine: ${tracking#unloaded: }: load it with \`modprobe nf_conntrack_netlink\`; where that fails, see whether kernel.modules_disabled is 1, the kernel is locked down or a security module refuses the load, or an upgrade removed the running kernel's modules (a reboot into the installed kernel brings them back)"
+                ;;
+        esac
+    fi
     if [ -n "$wanted" ]; then
         echo "warning: kernel $running has no ${wanted#, }: the worker runs without the rule that keeps its host from answering a machine's connection to the outside, so the host may answer one with a reset after a boot"
     fi
     if [ -n "$said_lacked" ]; then
-        echo "warning: kernel $running has no ${said_lacked#, }, built in or as a module installed for it: this worker's host cannot be asked to forget its tracking of a machine's connections: when an address goes to another machine, what the outside still sends to the machine that had it, and what the new one sends in a connection the old one opened, can pass for as long as the host still tracks that connection (a UDP flow while it keeps coming, an open TCP connection for up to five days), until the kernel is built with CONFIG_NF_CT_NETLINK or has its module installed; the install goes on"
+        echo "warning: kernel $running has no nf_conntrack_netlink (${said_lacked}): this worker's host cannot be asked to forget its tracking of a machine's connections: when an address goes to another machine, what the outside still sends to the machine that had it, and what the new one sends in a connection the old one opened, can pass for as long as the host still tracks that connection (a UDP flow while it keeps coming, an open TCP connection for up to five days), until the kernel is built with CONFIG_NF_CT_NETLINK or has its module installed; the install goes on"
     fi
     if [ -n "$without" ]; then
         echo "this host runs kernel $running, which a worker cannot run on: it lacks ${without#; } (a distribution's generic kernel has them all; a driver this kernel is built without may be added as a module DKMS builds for it)" >&2

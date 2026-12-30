@@ -44,6 +44,30 @@ fn judged(config: Option<&str>, found: &[&str], has: Has) -> (bool, String, Stri
     judged_with(None, config, found, has)
 }
 
+/// The host's own files the kernel's tracking over netlink is judged from (install-node.sh's `conntrack_netlink`, in
+/// the worker's `lacking_at` rules), beside the kernel's configuration `judged` is given.
+#[derive(Clone, Copy, Default)]
+struct Root {
+    /// A module of it is loaded already.
+    loaded: bool,
+    /// `modprobe nf_conntrack_netlink` loads it (or finds it built in).
+    loads: bool,
+    /// The kernel takes no modules: /proc is there without /proc/modules or /proc/sys/kernel/modprobe.
+    takes_no_modules: bool,
+    /// /proc shows pids alone (mounted with subset=pid): no modules, modprobe nor osrelease.
+    pids_alone: bool,
+    /// /proc/modules is gone and /proc/sys/kernel/modprobe is still there.
+    modprobe_only: bool,
+    /// /proc/sys/kernel/osrelease reads this, and not the running release.
+    release: Option<&'static str>,
+    /// Neither /proc/config.gz nor /boot/config-<release> is there.
+    config_unread: bool,
+    /// The configuration is /proc/config.gz, and /boot has none.
+    config_gz: bool,
+    /// A module file of it is under /lib/modules/<release>.
+    module_file: bool,
+}
+
 /// As [`judged`], with the kernel's build directory's configuration `built`.
 fn judged_with(
     built: Option<&str>,
@@ -51,7 +75,62 @@ fn judged_with(
     found: &[&str],
     has: Has,
 ) -> (bool, String, String) {
+    judged_at(built, config, found, has, Root::default())
+}
+
+/// As [`judged_with`], on a host whose own files are as `root` says.
+fn judged_at(
+    built: Option<&str>,
+    config: Option<&str>,
+    found: &[&str],
+    has: Has,
+    root: Root,
+) -> (bool, String, String) {
     let dir = TempDir::new().expect("a directory");
+    let host = dir.path().join("host");
+    std::fs::create_dir_all(host.join("proc/self")).expect("/proc");
+    if !root.pids_alone {
+        std::fs::create_dir_all(host.join("proc/sys/kernel")).expect("/proc/sys");
+        std::fs::write(
+            host.join("proc/sys/kernel/osrelease"),
+            format!("{}\n", root.release.unwrap_or(RUNNING)),
+        )
+        .expect("the release");
+        if !root.takes_no_modules && !root.modprobe_only {
+            std::fs::write(host.join("proc/modules"), "").expect("/proc/modules");
+        }
+        if !root.takes_no_modules {
+            std::fs::write(host.join("proc/sys/kernel/modprobe"), "/sbin/modprobe\n")
+                .expect("modprobe's path");
+        }
+    }
+    if root.loaded {
+        std::fs::create_dir_all(host.join("sys/module/nf_conntrack_netlink")).expect("/sys/module");
+    }
+    if root.module_file {
+        let at = host.join(format!("lib/modules/{RUNNING}/kernel/net/netfilter"));
+        std::fs::create_dir_all(&at).expect("/lib/modules");
+        std::fs::write(at.join("nf_conntrack_netlink.ko.zst"), "").expect("the module");
+    }
+    if let (Some(config), false) = (config, root.config_unread) {
+        if root.config_gz {
+            let plain = host.join("proc/config");
+            std::fs::write(&plain, config).expect("the configuration");
+            assert!(
+                Command::new("gzip")
+                    .arg(&plain)
+                    .status()
+                    .expect("gzip runs")
+                    .success(),
+                "/proc/config.gz"
+            );
+        } else {
+            std::fs::create_dir_all(host.join("boot")).expect("/boot");
+            std::fs::write(host.join(format!("boot/config-{RUNNING}")), config)
+                .expect("/boot's configuration");
+        }
+    }
+    let modprobe = dir.path().join("modprobe");
     let file = dir.path().join("config");
     if let Some(config) = config {
         std::fs::write(&file, config).expect("the kernel's configuration");
@@ -74,7 +153,15 @@ fn judged_with(
             }
         ),
     );
-    let function = ["drivers_lacked", "worker_drivers"]
+    crate::stubs::executable(
+        &modprobe,
+        &format!(
+            "#!/bin/sh\necho \"modprobe $*\" >> {}\nexit {}\n",
+            asked.display(),
+            if root.loads { 0 } else { 1 }
+        ),
+    );
+    let function = ["drivers_lacked", "conntrack_netlink", "worker_drivers"]
         .iter()
         .map(|name| {
             crate::up::install_node_function(name)
@@ -86,7 +173,9 @@ fn judged_with(
             &auto.display().to_string(),
         )
         .replace("/boot/config-$running", &file.display().to_string())
-        .replace("/sbin/modinfo", &modinfo.display().to_string());
+        .replace("/sbin/modinfo", &modinfo.display().to_string())
+        .replace("ct_root=\"\"", &format!("ct_root={}", host.display()))
+        .replace("sudo -n /sbin/modprobe", &modprobe.display().to_string());
     let output = Command::new("sh")
         .arg("-c")
         .arg(format!(
@@ -564,40 +653,108 @@ fn an_ingress_node_with_an_edge_card_is_warned_of_a_kernel_without_the_socket_ma
     );
 }
 
+/// What a worker whose kernel is in `config`, on a host as `root` says, is told of its kernel's tracking over netlink,
+/// whether it passes, and what was asked of modinfo and modprobe.
+fn tracking(config: &str, root: Root) -> (bool, String, String) {
+    judged_at(None, Some(config), &[], WORKER, root)
+}
+
+/// The line said of a worker whose kernel is proven to lack the way to forget, for the proof `why`.
+fn unforgetting(why: &str) -> String {
+    format!("warning: kernel {RUNNING} has no nf_conntrack_netlink ({why}): {UNFORGETTING}")
+}
+
+/// The refusal of a worker whose kernel is not proven to lack the way to forget and does not answer, in the case `why`.
+fn unanswering(why: &str) -> String {
+    format!(
+        "this host runs kernel {RUNNING}, which a worker cannot run on: it lacks the kernel's nf_conntrack_netlink driver answering, for forgetting the host's tracking of a machine's connections when its address goes to another machine: {why}: load it with `modprobe nf_conntrack_netlink`; where that fails, see whether kernel.modules_disabled is 1, the kernel is locked down or a security module refuses the load, or an upgrade removed the running kernel's modules (a reboot into the installed kernel brings them back) (a distribution's generic kernel has them all; a driver this kernel is built without may be added as a module DKMS builds for it)"
+    )
+}
+
+const BUILT_WITHOUT: &str =
+    "the kernel is built without CONFIG_NF_CT_NETLINK and has no module for it";
+
+fn modular() -> String {
+    A_WORKER_S_KERNEL.replace("CONFIG_NF_CT_NETLINK=y", "CONFIG_NF_CT_NETLINK=m")
+}
+
 #[cfg_attr(
     windows,
     ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
 )]
 #[test]
-fn a_worker_s_kernel_without_conntrack_s_netlink_is_said_and_the_worker_runs_on_it() {
-    let line = format!(
-        "warning: kernel {RUNNING} has no nf_conntrack_netlink (CONFIG_NF_CT_NETLINK), built in or as a module installed for it: {UNFORGETTING}"
-    );
-    let (passed, said, _) = judged(Some(&without(&["NF_CT_NETLINK"])), &[], WORKER);
-    assert!(passed, "an install or an upgrade goes on: {said}");
-    assert_eq!(said, line, "said once, in these words");
-    let modular = A_WORKER_S_KERNEL.replace("CONFIG_NF_CT_NETLINK=y", "CONFIG_NF_CT_NETLINK=m");
-    assert_eq!(
-        judged(Some(&modular), &["nf_conntrack_netlink"], WORKER),
+fn a_worker_s_kernel_whose_tracking_answers_is_had_and_nothing_is_said() {
+    for (config, root, what) in [
         (
-            true,
-            String::new(),
-            judged(Some(&modular), &["nf_conntrack_netlink"], WORKER).2
+            modular(),
+            Root {
+                loaded: true,
+                ..Root::default()
+            },
+            "a module of it loaded",
         ),
-        "a module of it is had: nothing is said"
+        (
+            modular(),
+            Root {
+                loads: true,
+                ..Root::default()
+            },
+            "a module of it loaded now",
+        ),
+        (
+            A_WORKER_S_KERNEL.to_owned(),
+            Root::default(),
+            "built in, though modprobe fails",
+        ),
+    ] {
+        let (passed, said, _) = tracking(&config, root);
+        assert!(passed && said.is_empty(), "{what}: {said}");
+    }
+    let (_, _, asked) = tracking(
+        &modular(),
+        Root {
+            loads: true,
+            ..Root::default()
+        },
     );
-    let (passed, said, _) = judged(Some(&modular), &[], WORKER);
-    assert!(passed, "{said}");
-    assert_eq!(
-        said, line,
-        "a module the kernel would load whose file is not there is not had"
+    assert!(
+        asked.contains("modprobe -q nf_conntrack_netlink"),
+        "{asked}"
     );
-    let (passed, said, _) = judged(Some(&without(&["NF_CT_NETLINK", "DUMMY"])), &[], WORKER);
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_worker_s_kernel_built_without_conntrack_s_netlink_and_no_module_of_it_is_said_and_the_worker_runs_on_it()
+ {
+    let out = without(&["NF_CT_NETLINK"]);
+    for root in [
+        Root::default(),
+        Root {
+            config_gz: true,
+            ..Root::default()
+        },
+    ] {
+        let (passed, said, _) = tracking(&out, root);
+        assert!(passed, "an install or an upgrade goes on: {said}");
+        assert_eq!(
+            said,
+            unforgetting(BUILT_WITHOUT),
+            "said once, in these words"
+        );
+    }
+    let (passed, said, _) = tracking(&without(&["NF_CT_NETLINK", "DUMMY"]), Root::default());
     assert!(
         !passed,
         "every other driver a worker uses is still refused: {said}"
     );
-    assert!(said.contains(&line), "and the line said beside it: {said}");
+    assert!(
+        said.contains(&unforgetting(BUILT_WITHOUT)),
+        "and the line said beside it: {said}"
+    );
     let refusal = said
         .lines()
         .find(|said| said.starts_with("this host runs kernel"))
@@ -610,9 +767,177 @@ fn a_worker_s_kernel_without_conntrack_s_netlink_is_said_and_the_worker_runs_on_
         outside: false,
         ..WORKER
     };
-    let (passed, said, asked) = judged(Some(&without(&["NF_CT_NETLINK"])), &[], inside);
+    let (passed, said, asked) = judged(Some(&out), &[], inside);
     assert!(
         passed && said.is_empty() && !asked.contains("nf_conntrack_netlink"),
         "a worker whose machines have no way out tracks no flow of theirs to the outside: nothing is said, nor asked: {said}"
     );
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_worker_s_kernel_that_takes_no_modules_is_said_and_the_worker_runs_on_it() {
+    let (passed, said, _) = tracking(
+        &modular(),
+        Root {
+            takes_no_modules: true,
+            ..Root::default()
+        },
+    );
+    assert!(passed, "{said}");
+    assert_eq!(
+        said,
+        unforgetting("the kernel takes no modules and has it not built in"),
+        "whatever its configuration says of a module"
+    );
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_worker_s_kernel_with_it_as_a_module_that_does_not_load_is_refused() {
+    for root in [
+        Root::default(),
+        Root {
+            module_file: true,
+            ..Root::default()
+        },
+    ] {
+        let (passed, said, _) = tracking(&modular(), root);
+        assert!(!passed, "{said}");
+        assert_eq!(
+            said,
+            unanswering("the kernel has it as a module, which is not loaded")
+        );
+    }
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_worker_s_kernel_built_without_it_with_a_module_of_it_that_does_not_load_is_refused() {
+    let (passed, said, _) = tracking(
+        &without(&["NF_CT_NETLINK"]),
+        Root {
+            module_file: true,
+            ..Root::default()
+        },
+    );
+    assert!(!passed, "{said}");
+    assert_eq!(
+        said,
+        unanswering("a module for it is installed, which is not loaded")
+    );
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_worker_s_kernel_whose_configuration_cannot_be_read_and_does_not_answer_is_refused() {
+    let (passed, said, _) = tracking(
+        &without(&["NF_CT_NETLINK"]),
+        Root {
+            config_unread: true,
+            ..Root::default()
+        },
+    );
+    assert!(!passed, "{said}");
+    assert_eq!(
+        said,
+        unanswering(
+            "neither /proc/config.gz nor /boot/config-<release> can be read, so it is not known to lack it"
+        )
+    );
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_proc_of_pids_alone_or_one_that_still_names_modprobe_is_no_proof_that_the_kernel_takes_no_modules()
+ {
+    let (passed, said, _) = tracking(
+        &modular(),
+        Root {
+            pids_alone: true,
+            ..Root::default()
+        },
+    );
+    assert!(!passed, "{said}");
+    assert_eq!(
+        said,
+        unanswering("the running kernel's release cannot be read, so it is not known to lack it"),
+        "a /proc mounted with subset=pid"
+    );
+    // /proc/modules gone, /proc/sys/kernel/modprobe still there: (b) is asked.
+    for (config, said_as) in [
+        (without(&["NF_CT_NETLINK"]), Ok(unforgetting(BUILT_WITHOUT))),
+        (
+            modular(),
+            Err(unanswering(
+                "the kernel has it as a module, which is not loaded",
+            )),
+        ),
+    ] {
+        let (passed, said, _) = tracking_without_modules_but_modprobe(&config);
+        match said_as {
+            Ok(line) => assert!(passed && said == line, "{said}"),
+            Err(line) => assert!(!passed && said == line, "{said}"),
+        }
+    }
+}
+
+/// As [`tracking`], on a host whose /proc has no /proc/modules and still has /proc/sys/kernel/modprobe.
+fn tracking_without_modules_but_modprobe(config: &str) -> (bool, String, String) {
+    judged_at(
+        None,
+        Some(config),
+        &[],
+        WORKER,
+        Root {
+            modprobe_only: true,
+            ..Root::default()
+        },
+    )
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn a_release_empty_or_with_a_slash_or_dots_is_unread_and_refused() {
+    for release in ["", "../6.18.0-boxd5", "6.18/x"] {
+        for root in [
+            Root {
+                release: Some(release),
+                ..Root::default()
+            },
+            Root {
+                release: Some(release),
+                takes_no_modules: true,
+                ..Root::default()
+            },
+        ] {
+            let (passed, said, _) = tracking(&without(&["NF_CT_NETLINK"]), root);
+            assert!(!passed, "{release:?}: {said}");
+            assert_eq!(
+                said,
+                unanswering(
+                    "the running kernel's release cannot be read, so it is not known to lack it"
+                ),
+                "{release:?}"
+            );
+        }
+    }
 }
