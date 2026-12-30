@@ -6816,10 +6816,11 @@ impl Drop for Refusing {
 
 /// What a worker's start says of a host whose kernel refuses its connection
 /// tracking with `errno`, its files `files`; and that an address that goes to
-/// another machine is cut off there, as ever.
-fn said_at_the_start(errno: i32, files: &[(&str, &str)]) -> Vec<String> {
+/// another machine is cut off there, as ever. `name` is the caller's own, so
+/// that two callers at once keep pins of their own.
+fn said_at_the_start(name: &str, errno: i32, files: &[(&str, &str)]) -> Vec<String> {
     let told = Told::default();
-    isolated("tracking-said", |settings| {
+    isolated(name, |settings| {
         let dispatch = tracing::Dispatch::new(told.clone());
         tracing::dispatcher::with_default(&dispatch, || {
             let _host = Refusing::with(errno, files);
@@ -6848,6 +6849,7 @@ fn said_at_the_start(errno: i32, files: &[(&str, &str)]) -> Vec<String> {
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn a_worker_on_a_kernel_that_refuses_the_way_says_which_case_and_what_would_give_it() {
     let said = said_at_the_start(
+        "tracking-said-refuses",
         libc::EINVAL,
         &[
             ("proc/modules", ""),
@@ -6870,7 +6872,7 @@ fn a_worker_on_a_kernel_that_refuses_the_way_says_which_case_and_what_would_give
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn a_worker_whose_read_fails_otherwise_says_why_and_not_that_the_kernel_lacks_it() {
-    let said = said_at_the_start(libc::ENOBUFS, &[]);
+    let said = said_at_the_start("tracking-said-failed", libc::ENOBUFS, &[]);
     let reason = std::io::Error::from_raw_os_error(libc::ENOBUFS).to_string();
     assert!(
         said.iter()
