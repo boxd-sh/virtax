@@ -6969,7 +6969,10 @@ impl Refusing {
 
     /// One that truly lacks it: its kernel takes no modules.
     fn lacking() -> Self {
-        Self::with(&[("proc/self/stat", "")])
+        Self::with(&[
+            ("proc/self/stat", ""),
+            ("proc/sys/kernel/osrelease", "6.18.0+\n"),
+        ])
     }
 }
 
@@ -7185,5 +7188,66 @@ fn an_address_moved_while_the_host_could_not_forget_is_forgotten_at_a_start_that
             "the file names machine-b now"
         );
         drop(host);
+    });
+}
+
+/// A pass on a host that cannot forget whose ask of the kernel fails
+/// otherwise (out of memory, say) fails closed for its own changes only: an
+/// address that moved before, and has carried its new machine's traffic
+/// since, keeps its net.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_failed_ask_on_a_host_that_cannot_forget_cuts_off_no_address_that_moved_before() {
+    isolated("tracking-late-failed", |settings| {
+        let _host = Refusing::lacking();
+        let x = Ipv4Addr::new(10, 0, 5, 18);
+        let y = Ipv4Addr::new(10, 0, 5, 19);
+        let written = |network: &mut Network, address: Ipv4Addr| {
+            read::<Address, maps::Net>(network, names::NETS)
+                .iter()
+                .any(|(at, _)| *at == address.octets())
+        };
+        let mut network = Network::open(as_a_worker(settings)).expect("the network opens");
+        network
+            .apply(&two_owned("machine-a", x, "machine-c", y))
+            .expect("applied");
+        network
+            .apply(&two_owned("machine-b", x, "machine-c", y))
+            .expect("applied");
+        assert!(written(&mut network, x), "let through: machine-b's net");
+        crate::conntrack::KERNEL.set(crate::conntrack::StandIn::Fails(libc::ENOMEM));
+        network
+            .apply(&two_owned("machine-b", x, "machine-d", y))
+            .expect("applied");
+        assert!(!written(&mut network, y), "y's own change fails closed");
+        assert!(written(&mut network, x), "x keeps machine-b's net");
+    });
+}
+
+/// An address that moves twice while the host cannot forget keeps the owner
+/// it had last in the file: after A, B and A again, a start sees the change
+/// from B and forgets B's connections.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_address_moved_twice_while_the_host_could_not_forget_keeps_its_last_owner_in_the_file() {
+    let kept = tempfile::tempdir().expect("a directory");
+    let owners = kept.path().join("owners");
+    isolated("tracking-late-twice", |settings| {
+        let settings = Settings {
+            owners: Some(owners.clone()),
+            ..as_a_worker(settings)
+        };
+        let _host = Refusing::lacking();
+        let address = Ipv4Addr::new(10, 0, 5, 20);
+        let mut network = Network::open(settings).expect("the network opens");
+        for owner in ["machine-a", "machine-b", "machine-a"] {
+            network.apply(&owned_by(owner, address)).expect("applied");
+        }
+        assert!(
+            std::fs::read_to_string(&owners)
+                .expect("the file")
+                .contains(&format!("{address} machine-b")),
+            "the file keeps machine-b, whose connections the host may still track"
+        );
     });
 }

@@ -2171,7 +2171,9 @@ impl Network {
                     let was = self.last_owners.get(&address).cloned().unwrap_or_default();
                     let now = owned.get(&address).copied().unwrap_or("");
                     // One already late, tried again after a failed forget,
-                    // has no new change to say.
+                    // has no new change to say. The file keeps the owner one
+                    // had last, never the one it has now: a start then sees
+                    // the change again.
                     if was != now {
                         warn!(
                             %address,
@@ -2179,11 +2181,7 @@ impl Network {
                             now,
                             "an address went to another machine, and this host cannot forget the connections of the machine that had it: what the outside still sends to that machine can reach the new one until the host's tracking of them runs out"
                         );
-                    }
-                    if let std::collections::btree_map::Entry::Vacant(entry) =
-                        self.late.entry(address)
-                    {
-                        entry.insert(was);
+                        self.late.insert(address, was);
                         self.late_unkept = true;
                     }
                 }
@@ -2195,7 +2193,12 @@ impl Network {
                     "this host's kernel answers its connection tracking now: an address that goes to another machine has it forgotten from now on"
                 );
             }
-            self.tracking_to_forget.extend(self.late.keys().copied());
+            // Only a kernel that answers forgets those that moved before:
+            // one whose ask failed otherwise fails closed for this pass's own
+            // changes, never cutting off what has carried traffic since.
+            if matches!(answer, crate::conntrack::Answering::Answers) {
+                self.tracking_to_forget.extend(self.late.keys().copied());
+            }
         } else if self.cannot_forget {
             return;
         }
@@ -2231,7 +2234,7 @@ impl Network {
                     .count();
                 self.late_unkept |= late > 0;
                 if forgotten > 0 || !self.tracking_to_forget.is_empty() {
-                    info!(addresses = ?self.tracking_to_forget, late, swept = sweep, forgotten, "the host's tracking of the connections of addresses another machine has now is forgotten, those of addresses that moved while it could not be (late) among them");
+                    info!(addresses = ?self.tracking_to_forget, late, swept = sweep, forgotten, "the host's tracking of the connections of addresses another machine has now is forgotten, those of addresses that moved while it could not be (late) among them, and with those the connections their machines opened since");
                 }
                 self.tracking_to_forget.clear();
                 if sweep {

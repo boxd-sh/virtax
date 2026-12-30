@@ -152,8 +152,10 @@ pub(crate) enum Unloaded {
     ModuleThere,
     /// Neither /proc/config.gz nor /boot/config-<release> can be read.
     ConfigUnread,
-    /// The running kernel's release cannot be read.
+    /// The running kernel's release cannot be read, or is no name of one.
     ReleaseUnread,
+    /// This worker's /proc does not show whether the kernel takes modules.
+    PartialProc,
 }
 
 impl std::fmt::Display for Answering {
@@ -173,6 +175,9 @@ impl std::fmt::Display for Answering {
                     Unloaded::ModuleThere => "a module for it is installed, which is not loaded",
                     Unloaded::ConfigUnread => {
                         "neither /proc/config.gz nor /boot/config-<release> can be read, so it is not known to lack it"
+                    }
+                    Unloaded::PartialProc => {
+                        "this worker's /proc does not show whether the kernel takes modules (mounted with subset=pid?)"
                     }
                     Unloaded::ReleaseUnread => {
                         "the running kernel's release cannot be read, so it is not known to lack it"
@@ -219,17 +224,21 @@ thread_local! {
 /// Whether the kernel whose /proc, /boot and /lib/modules are under `root`,
 /// and which refuses ctnetlink, truly lacks it.
 pub(crate) fn lacking_at(root: &std::path::Path) -> Result<Lacking, Unloaded> {
-    // /proc/modules is there exactly where the kernel takes modules.
-    if root.join("proc/self").exists() && !root.join("proc/modules").exists() {
+    // A /proc that shows /proc/sys is whole (one mounted with subset=pid
+    // shows neither it nor /proc/modules), and there /proc/modules and
+    // /proc/sys/kernel/modprobe are both missing exactly where the kernel
+    // takes no modules.
+    let release =
+        read_at_most(&root.join("proc/sys/kernel/osrelease")).ok_or(Unloaded::PartialProc)?;
+    if !root.join("proc/modules").exists() && !root.join("proc/sys/kernel/modprobe").exists() {
         return Ok(Lacking::TakesNoModules);
     }
-    let release = std::fs::read_to_string(root.join("proc/sys/kernel/osrelease"))
-        .map_err(|_| Unloaded::ReleaseUnread)?;
     let release = release.trim();
+    if release.is_empty() || release.contains('/') || release == "." || release == ".." {
+        return Err(Unloaded::ReleaseUnread);
+    }
     let config = config_gz(&root.join("proc/config.gz"))
-        .or_else(|| {
-            std::fs::read_to_string(root.join("boot").join(format!("config-{release}"))).ok()
-        })
+        .or_else(|| read_at_most(&root.join("boot").join(format!("config-{release}"))))
         .ok_or(Unloaded::ConfigUnread)?;
     for line in config.lines() {
         match line.trim() {
@@ -244,10 +253,26 @@ pub(crate) fn lacking_at(root: &std::path::Path) -> Result<Lacking, Unloaded> {
     Ok(Lacking::BuiltWithout)
 }
 
+/// The most of a kernel's file that is read: a configuration is some
+/// hundreds of KiB.
+const MOST_READ: u64 = 16 << 20;
+
+fn read_at_most(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MOST_READ)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
 fn config_gz(path: &std::path::Path) -> Option<String> {
     use std::io::Read;
     let mut text = String::new();
-    flate2::read::GzDecoder::new(std::fs::File::open(path).ok()?)
+    flate2::read::GzDecoder::new(std::fs::File::open(path).ok()?.take(MOST_READ))
+        .take(MOST_READ)
         .read_to_string(&mut text)
         .ok()?;
     Some(text)

@@ -128,7 +128,24 @@ fn a_kernel_lacks_ctnetlink_only_where_no_module_for_it_can_be_loaded() {
         "boot/config-6.1.0-test",
         b"# CONFIG_NF_CT_NETLINK is not set\n",
     );
-    assert_eq!(at(&[("proc/self/stat", b"")]), Ok(Lacking::TakesNoModules));
+    assert_eq!(
+        at(&[("proc/self/stat", b"")]),
+        Err(Unloaded::PartialProc),
+        "a /proc mounted with subset=pid shows neither /proc/modules nor /proc/sys: no proof"
+    );
+    assert_eq!(at(&[release]), Ok(Lacking::TakesNoModules));
+    assert_eq!(
+        at(&[release, ("proc/sys/kernel/modprobe", b"/sbin/modprobe\n")]),
+        Err(Unloaded::ConfigUnread),
+        "a kernel that names its modprobe takes modules"
+    );
+    for bad in [&b"../6.1.0-test\n"[..], b"6.1/0\n", b"\n", b".."] {
+        assert_eq!(
+            at(&[modules, ("proc/sys/kernel/osrelease", bad)]),
+            Err(Unloaded::ReleaseUnread),
+            "{bad:?}"
+        );
+    }
     assert_eq!(at(&[modules, release, without]), Ok(Lacking::BuiltWithout));
     let config_gz = gz("CONFIG_NF_CONNTRACK=y\n# CONFIG_NF_CT_NETLINK is not set\n");
     assert_eq!(
@@ -162,6 +179,6 @@ fn a_kernel_lacks_ctnetlink_only_where_no_module_for_it_can_be_loaded() {
         Err(Unloaded::BuiltIn)
     );
     assert_eq!(at(&[modules, release]), Err(Unloaded::ConfigUnread));
-    assert_eq!(at(&[modules]), Err(Unloaded::ReleaseUnread));
-    assert_eq!(at(&[]), Err(Unloaded::ReleaseUnread), "no /proc to tell by");
+    assert_eq!(at(&[modules]), Err(Unloaded::PartialProc));
+    assert_eq!(at(&[]), Err(Unloaded::PartialProc), "no /proc to tell by");
 }
