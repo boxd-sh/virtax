@@ -122,11 +122,67 @@ pub(crate) fn tracked() -> Result<Vec<(Ipv4Addr, Ipv4Addr)>, Error> {
 #[derive(Debug)]
 pub(crate) enum Answering {
     Answers,
-    /// It has no ctnetlink (nf_conntrack_netlink): it refuses every request
-    /// to it as invalid, as nfnetlink does for a subsystem it does not have.
-    Absent,
+    /// It refuses it as a kernel without ctnetlink does, and truly lacks it:
+    /// no module for it can ever be loaded.
+    Lacks(Lacking),
+    /// It refuses it as a kernel without ctnetlink does, yet may have it as
+    /// a module that cannot be loaded now, or is not known to lack it.
+    Unloaded(Unloaded),
     /// The read failed otherwise: the kernel may well have it.
     Failed(Error),
+}
+
+/// How a kernel is known to lack ctnetlink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lacking {
+    /// It takes no modules at all, and has it not built in.
+    TakesNoModules,
+    /// Its configuration leaves it out, and no module for it is installed.
+    BuiltWithout,
+}
+
+/// Why a kernel that refuses ctnetlink is not known to lack it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unloaded {
+    /// Its configuration has it as a module.
+    BuiltAsModule,
+    /// Its configuration has it built in, and it still refuses.
+    BuiltIn,
+    /// A module for it is installed, though the configuration leaves it out.
+    ModuleThere,
+    /// Neither /proc/config.gz nor /boot/config-<release> can be read.
+    ConfigUnread,
+    /// The running kernel's release cannot be read.
+    ReleaseUnread,
+}
+
+impl std::fmt::Display for Answering {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Answers => f.write_str("it answers"),
+            Self::Lacks(Lacking::TakesNoModules) => {
+                f.write_str("the kernel takes no modules and has it not built in")
+            }
+            Self::Lacks(Lacking::BuiltWithout) => f.write_str(
+                "the kernel is built without CONFIG_NF_CT_NETLINK and has no module for it",
+            ),
+            Self::Unloaded(unloaded) => {
+                f.write_str(match unloaded {
+                    Unloaded::BuiltAsModule => "the kernel has it as a module, which is not loaded",
+                    Unloaded::BuiltIn => "the kernel's configuration has it built in, yet it refuses",
+                    Unloaded::ModuleThere => "a module for it is installed, which is not loaded",
+                    Unloaded::ConfigUnread => {
+                        "neither /proc/config.gz nor /boot/config-<release> can be read, so it is not known to lack it"
+                    }
+                    Unloaded::ReleaseUnread => {
+                        "the running kernel's release cannot be read, so it is not known to lack it"
+                    }
+                })?;
+                f.write_str(": load it with `modprobe nf_conntrack_netlink`; where that fails, see whether kernel.modules_disabled is 1, the kernel is locked down or a security module refuses the load, or an upgrade removed the running kernel's modules (a reboot into the installed kernel brings them back)")
+            }
+            Self::Failed(error) => write!(f, "{error}"),
+        }
+    }
 }
 
 /// How the host's kernel answers a read of its connection tracking that
@@ -136,10 +192,82 @@ pub(crate) fn answering() -> Answering {
     match read {
         Ok(_) => Answering::Answers,
         Err(Error::Netlink { source, .. }) if source.raw_os_error() == Some(libc::EINVAL) => {
-            Answering::Absent
+            match lacking_at(&host_root()) {
+                Ok(lacking) => Answering::Lacks(lacking),
+                Err(unloaded) => Answering::Unloaded(unloaded),
+            }
         }
         Err(error) => Answering::Failed(error),
     }
+}
+
+/// Where the host's /proc, /boot and /lib/modules are found: `/`.
+fn host_root() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(root) = HOST.with_borrow(Clone::clone) {
+        return root;
+    }
+    std::path::PathBuf::from("/")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Where this thread's host's files are taken from, when not `/`.
+    pub(crate) static HOST: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the kernel whose /proc, /boot and /lib/modules are under `root`,
+/// and which refuses ctnetlink, truly lacks it.
+pub(crate) fn lacking_at(root: &std::path::Path) -> Result<Lacking, Unloaded> {
+    // /proc/modules is there exactly where the kernel takes modules.
+    if root.join("proc/self").exists() && !root.join("proc/modules").exists() {
+        return Ok(Lacking::TakesNoModules);
+    }
+    let release = std::fs::read_to_string(root.join("proc/sys/kernel/osrelease"))
+        .map_err(|_| Unloaded::ReleaseUnread)?;
+    let release = release.trim();
+    let config = config_gz(&root.join("proc/config.gz"))
+        .or_else(|| {
+            std::fs::read_to_string(root.join("boot").join(format!("config-{release}"))).ok()
+        })
+        .ok_or(Unloaded::ConfigUnread)?;
+    for line in config.lines() {
+        match line.trim() {
+            "CONFIG_NF_CT_NETLINK=m" => return Err(Unloaded::BuiltAsModule),
+            "CONFIG_NF_CT_NETLINK=y" => return Err(Unloaded::BuiltIn),
+            _ => {}
+        }
+    }
+    if module_under(&root.join("lib/modules").join(release)) {
+        return Err(Unloaded::ModuleThere);
+    }
+    Ok(Lacking::BuiltWithout)
+}
+
+fn config_gz(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(path).ok()?)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+/// Whether a module for ctnetlink is under `directory`, compressed or not.
+fn module_under(directory: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => module_under(&path),
+            _ => entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("nf_conntrack_netlink.ko")),
+        }
+    })
 }
 
 /// Whether the host's kernel answers its connection tracking over netlink.

@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 aya.workspace = true
+flate2.workspace = true
 libc.workspace = true
 netlink-packet-core.workspace = true
 netlink-packet-route.workspace = true

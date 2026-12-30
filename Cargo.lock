@@ -5999,6 +5999,7 @@ name = "virtax-network"
 version = "0.0.0"
 dependencies = [
  "aya",
+ "flate2",
  "libc",
  "netlink-packet-core",
  "netlink-packet-route",

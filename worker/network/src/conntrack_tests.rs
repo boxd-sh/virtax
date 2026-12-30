@@ -100,3 +100,68 @@ fn a_read_holds_messages_one_after_another_and_none_is_read_past_its_end() {
     assert_eq!(messages(&both).expect("they read").len(), 2);
     assert!(messages(&one[..one.len() - 1]).is_err());
 }
+
+/// A kernel that refuses ctnetlink is taken to lack it only when it takes no
+/// modules, or its configuration leaves it out and no module for it is
+/// installed; in every other case it is not known to.
+#[test]
+fn a_kernel_lacks_ctnetlink_only_where_no_module_for_it_can_be_loaded() {
+    let module = "lib/modules/6.1.0-test/kernel/net/netfilter/nf_conntrack_netlink.ko.xz";
+    let at = |files: &[(&str, &[u8])]| {
+        let root = tempfile::tempdir().expect("a directory");
+        for (path, bytes) in files {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("a directory")).expect("made");
+            std::fs::write(path, bytes).expect("written");
+        }
+        lacking_at(root.path())
+    };
+    let gz = |text: &str| {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(text.as_bytes()).expect("compressed");
+        encoder.finish().expect("compressed")
+    };
+    let modules: (&str, &[u8]) = ("proc/modules", b"");
+    let release: (&str, &[u8]) = ("proc/sys/kernel/osrelease", b"6.1.0-test\n");
+    let without: (&str, &[u8]) = (
+        "boot/config-6.1.0-test",
+        b"# CONFIG_NF_CT_NETLINK is not set\n",
+    );
+    assert_eq!(at(&[("proc/self/stat", b"")]), Ok(Lacking::TakesNoModules));
+    assert_eq!(at(&[modules, release, without]), Ok(Lacking::BuiltWithout));
+    let config_gz = gz("CONFIG_NF_CONNTRACK=y\n# CONFIG_NF_CT_NETLINK is not set\n");
+    assert_eq!(
+        at(&[modules, release, ("proc/config.gz", &config_gz)]),
+        Ok(Lacking::BuiltWithout),
+        "/proc/config.gz read"
+    );
+    assert_eq!(
+        at(&[modules, release, without, (module, b"")]),
+        Err(Unloaded::ModuleThere)
+    );
+    assert_eq!(
+        at(&[
+            modules,
+            release,
+            ("boot/config-6.1.0-test", b"CONFIG_NF_CT_NETLINK=m\n")
+        ]),
+        Err(Unloaded::BuiltAsModule)
+    );
+    let module_gz = gz("CONFIG_NF_CT_NETLINK=m\n");
+    assert_eq!(
+        at(&[modules, release, ("proc/config.gz", &module_gz)]),
+        Err(Unloaded::BuiltAsModule)
+    );
+    assert_eq!(
+        at(&[
+            modules,
+            release,
+            ("boot/config-6.1.0-test", b"CONFIG_NF_CT_NETLINK=y\n")
+        ]),
+        Err(Unloaded::BuiltIn)
+    );
+    assert_eq!(at(&[modules, release]), Err(Unloaded::ConfigUnread));
+    assert_eq!(at(&[modules]), Err(Unloaded::ReleaseUnread));
+    assert_eq!(at(&[]), Err(Unloaded::ReleaseUnread), "no /proc to tell by");
+}

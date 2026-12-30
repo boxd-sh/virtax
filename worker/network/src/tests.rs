@@ -6800,7 +6800,7 @@ fn on_a_host_that_cannot_forget_an_address_goes_to_its_new_machine_and_is_said()
         let told = Told::default();
         let dispatch = tracing::Dispatch::new(told.clone());
         tracing::dispatcher::with_default(&dispatch, || {
-            crate::conntrack::KERNEL.set(crate::conntrack::StandIn::Fails(libc::EINVAL));
+            let _host = Refusing::lacking();
             let address = Ipv4Addr::new(10, 0, 5, 12);
             let net_of = |network: &mut Network| {
                 read::<Address, maps::Net>(network, names::NETS)
@@ -6900,7 +6900,7 @@ fn a_kernel_that_begins_to_answer_is_taken_up_at_the_next_change_and_said() {
         let told = Told::default();
         let dispatch = tracing::Dispatch::new(told.clone());
         tracing::dispatcher::with_default(&dispatch, || {
-            crate::conntrack::KERNEL.set(crate::conntrack::StandIn::Fails(libc::EINVAL));
+            let _host = Refusing::lacking();
             let address = Ipv4Addr::new(10, 0, 5, 14);
             let written = |network: &mut Network| {
                 read::<Address, maps::Net>(network, names::NETS)
@@ -6943,5 +6943,247 @@ fn a_kernel_that_begins_to_answer_is_taken_up_at_the_next_change_and_said() {
             assert!(written(&mut network), "forgotten: machine-b's net");
             crate::conntrack::KERNEL.set(crate::conntrack::StandIn::Real);
         });
+    });
+}
+
+/// A stand-in host whose kernel refuses its connection tracking as one
+/// without ctnetlink does, with `files` (a path under its root, and what it
+/// holds) for its /proc, /boot and /lib/modules; this thread's stand-ins are
+/// put back when it is dropped.
+struct Refusing {
+    _root: tempfile::TempDir,
+}
+
+impl Refusing {
+    fn with(files: &[(&str, &str)]) -> Self {
+        let root = tempfile::tempdir().expect("a directory");
+        for (path, text) in files {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("a directory")).expect("its directory");
+            std::fs::write(path, text).expect("written");
+        }
+        crate::conntrack::KERNEL.set(crate::conntrack::StandIn::Fails(libc::EINVAL));
+        crate::conntrack::HOST.set(Some(root.path().to_owned()));
+        Self { _root: root }
+    }
+
+    /// One that truly lacks it: its kernel takes no modules.
+    fn lacking() -> Self {
+        Self::with(&[("proc/self/stat", "")])
+    }
+}
+
+impl Drop for Refusing {
+    fn drop(&mut self) {
+        crate::conntrack::KERNEL.set(crate::conntrack::StandIn::Real);
+        crate::conntrack::HOST.set(None);
+        crate::conntrack::REFUSED.set(false);
+    }
+}
+
+/// A kernel that refuses its connection tracking as one without ctnetlink
+/// does, but is not known to lack it (it has it as a module that cannot be
+/// loaded now, a module for it is installed, or its configuration cannot be
+/// read), is no host that cannot forget: forgetting stays on, the new
+/// owner's net is left out as since 0.1.27, and the start says which case it
+/// is and how to load the module.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_kernel_not_known_to_lack_the_way_to_forget_is_no_host_that_cannot_forget() {
+    const RELEASE: &str = "6.1.0-test";
+    let module = "lib/modules/6.1.0-test/kernel/net/netfilter/nf_conntrack_netlink.ko.zst";
+    let cases: [(&[(&str, &str)], &str); 3] = [
+        (
+            &[
+                ("proc/modules", ""),
+                ("proc/sys/kernel/osrelease", RELEASE),
+                ("boot/config-6.1.0-test", "CONFIG_NF_CT_NETLINK=m\n"),
+                (module, ""),
+            ],
+            "has it as a module",
+        ),
+        (
+            &[
+                ("proc/modules", ""),
+                ("proc/sys/kernel/osrelease", RELEASE),
+                (
+                    "boot/config-6.1.0-test",
+                    "# CONFIG_NF_CT_NETLINK is not set\n",
+                ),
+                (module, ""),
+            ],
+            "a module for it is installed",
+        ),
+        (
+            &[("proc/modules", ""), ("proc/sys/kernel/osrelease", RELEASE)],
+            "neither /proc/config.gz nor /boot/config",
+        ),
+    ];
+    isolated("tracking-unloaded", |settings| {
+        for (at, (files, case)) in cases.iter().enumerate() {
+            let told = Told::default();
+            let dispatch = tracing::Dispatch::new(told.clone());
+            tracing::dispatcher::with_default(&dispatch, || {
+                let _host = Refusing::with(files);
+                let address = Ipv4Addr::new(10, 0, 6, u8::try_from(at).expect("few") + 1);
+                let written = |network: &mut Network| {
+                    read::<Address, maps::Net>(network, names::NETS)
+                        .iter()
+                        .any(|(at, _)| *at == address.octets())
+                };
+                let mut network =
+                    Network::open(as_a_worker(settings.clone())).expect("the network opens");
+                network
+                    .apply(&owned_by("machine-a", address))
+                    .expect("applied");
+                assert!(written(&mut network), "{case}: machine-a's net");
+                network
+                    .apply(&owned_by("machine-b", address))
+                    .expect("applied");
+                assert!(
+                    !written(&mut network),
+                    "{case}: forgetting stays on and fails: machine-b's net is left out"
+                );
+                let errors = told.lines(tracing::Level::ERROR);
+                assert!(
+                    errors.iter().any(|line| line.contains(case)
+                        && line.contains("modprobe nf_conntrack_netlink")),
+                    "{case}: said at the start: {errors:?}"
+                );
+                assert!(
+                    told.lines(tracing::Level::WARN)
+                        .iter()
+                        .all(|line| !line.contains("cannot forget")),
+                    "{case}: never let through"
+                );
+            });
+        }
+    });
+}
+
+/// Two nets, `x` machine `one`'s and `y` machine `two`'s.
+fn two_owned(one: &str, x: Ipv4Addr, two: &str, y: Ipv4Addr) -> Routes {
+    let mut routes = owned_by(one, x);
+    routes.nets.extend(owned_by(two, y).nets);
+    routes
+}
+
+/// An address that went to another machine while the host could not forget
+/// has the old machine's connections forgotten at the first change where the
+/// kernel answers: its net is left out with the change's own until that
+/// forget goes through, and how many were forgotten late is said.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_address_moved_while_the_host_could_not_forget_is_forgotten_once_it_can() {
+    isolated("tracking-late", |settings| {
+        let told = Told::default();
+        let dispatch = tracing::Dispatch::new(told.clone());
+        tracing::dispatcher::with_default(&dispatch, || {
+            let _host = Refusing::lacking();
+            let x = Ipv4Addr::new(10, 0, 5, 15);
+            let y = Ipv4Addr::new(10, 0, 5, 16);
+            let written = |network: &mut Network, address: Ipv4Addr| {
+                read::<Address, maps::Net>(network, names::NETS)
+                    .iter()
+                    .any(|(at, _)| *at == address.octets())
+            };
+            let mut network = Network::open(as_a_worker(settings)).expect("the network opens");
+            network
+                .apply(&two_owned("machine-a", x, "machine-c", y))
+                .expect("applied");
+            network
+                .apply(&two_owned("machine-b", x, "machine-c", y))
+                .expect("applied");
+            assert!(written(&mut network, x), "let through: machine-b's net");
+            // The kernel answers now; y changes its machine, and the forget
+            // is refused.
+            crate::conntrack::KERNEL.set(crate::conntrack::StandIn::Empty);
+            crate::conntrack::REFUSED.set(true);
+            let now = two_owned("machine-b", x, "machine-d", y);
+            network.apply(&now).expect("applied");
+            assert!(!written(&mut network, y), "y's change is not yet forgotten");
+            assert!(
+                !written(&mut network, x),
+                "x's tracking of machine-a is forgotten with it, and its net left out till then"
+            );
+            crate::conntrack::REFUSED.set(false);
+            network.apply(&now).expect("applied");
+            assert!(
+                written(&mut network, x) && written(&mut network, y),
+                "both forgotten"
+            );
+            let forgotten: Vec<String> = told
+                .lines(tracing::Level::INFO)
+                .into_iter()
+                .filter(|line| line.contains("is forgotten"))
+                .collect();
+            assert!(
+                forgotten.iter().any(|line| line.contains("late=1")),
+                "how many were forgotten late is said: {forgotten:?}"
+            );
+        });
+    });
+}
+
+/// An address that went to another machine while the host could not forget
+/// keeps its old owner in the file: a start where the kernel answers sees the
+/// change again, and forgets the old machine's connections before its new
+/// machine's net is written.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_address_moved_while_the_host_could_not_forget_is_forgotten_at_a_start_that_can() {
+    let kept = tempfile::tempdir().expect("a directory");
+    let owners = kept.path().join("owners");
+    isolated("tracking-late-start", |settings| {
+        let settings = Settings {
+            owners: Some(owners.clone()),
+            ..as_a_worker(settings)
+        };
+        let address = Ipv4Addr::new(10, 0, 5, 17);
+        let written = |network: &mut Network| {
+            read::<Address, maps::Net>(network, names::NETS)
+                .iter()
+                .any(|(at, _)| *at == address.octets())
+        };
+        let host = Refusing::lacking();
+        {
+            let mut network = Network::open(settings.clone()).expect("the network opens");
+            network
+                .apply(&owned_by("machine-a", address))
+                .expect("applied");
+            network
+                .apply(&owned_by("machine-b", address))
+                .expect("applied");
+            assert!(written(&mut network), "let through: machine-b's net");
+            assert!(
+                std::fs::read_to_string(&owners)
+                    .expect("the file")
+                    .contains(&format!("{address} machine-a")),
+                "the file keeps machine-a, whose connections the host may still track"
+            );
+        }
+        // Started again on a kernel that answers, whose forget is refused.
+        crate::conntrack::KERNEL.set(crate::conntrack::StandIn::Empty);
+        crate::conntrack::REFUSED.set(true);
+        let mut network = Network::open(settings).expect("the network opens again");
+        network
+            .apply(&owned_by("machine-b", address))
+            .expect("applied");
+        assert!(
+            !written(&mut network),
+            "the change is seen again: machine-b's net waits for the forget"
+        );
+        crate::conntrack::REFUSED.set(false);
+        network
+            .apply(&owned_by("machine-b", address))
+            .expect("applied");
+        assert!(written(&mut network), "forgotten: machine-b's net");
+        assert!(
+            std::fs::read_to_string(&owners)
+                .expect("the file")
+                .contains(&format!("{address} machine-b")),
+            "the file names machine-b now"
+        );
+        drop(host);
     });
 }

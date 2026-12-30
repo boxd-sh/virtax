@@ -237,6 +237,13 @@ pub struct Network {
     /// all (it has no nf_conntrack_netlink): a change of owner is then said
     /// and let through, as before such forgetting was done.
     cannot_forget: bool,
+    /// The addresses that went to another machine while this host could not
+    /// forget, with the owner whose connections the host may still track:
+    /// forgotten at the first pass where the kernel answers, and kept as that
+    /// owner's in the file till then, so a start sees their change again.
+    late: BTreeMap<Ipv4Addr, String>,
+    /// Whether `late` changed since the file was last written.
+    late_unkept: bool,
     /// The addresses that left their machine, whose connections are still to
     /// be forgotten: walked by the worker outside the network's lock.
     to_forget: Arc<Mutex<Marks>>,
@@ -373,6 +380,31 @@ fn owners_kept(path: &std::path::Path) -> HashMap<Ipv4Addr, String> {
         .collect()
 }
 
+impl Network {
+    /// The owner of each address as the file keeps it: one that moved while
+    /// the host could not forget keeps the owner whose connections the host
+    /// may still track.
+    fn owners_to_keep(&self) -> HashMap<Ipv4Addr, String> {
+        let mut owners = self.last_owners.clone();
+        owners.extend(
+            self.late
+                .iter()
+                .map(|(address, owner)| (*address, owner.clone())),
+        );
+        owners
+    }
+}
+
+/// Whether this worker lets an address that goes to another machine through
+/// without forgetting the host's tracking of the old machine's connections,
+/// as `answer` tells of its host's kernel: only where the kernel truly lacks
+/// the way to forget them. (Whether it does so by itself, or only where the
+/// cluster's file says so for it, is a question for the owner:
+/// worker/network.ts `hostThatCannotForget`.)
+fn may_go_through(answer: &crate::conntrack::Answering) -> bool {
+    matches!(answer, crate::conntrack::Answering::Lacks(_))
+}
+
 /// Keeps `owners` at `path` whole: written aside, then put in its place.
 fn keep_owners(path: &std::path::Path, owners: &HashMap<Ipv4Addr, String>) -> std::io::Result<()> {
     let mut lines: Vec<String> = owners
@@ -447,21 +479,23 @@ impl Network {
         // Any other failure is no such sign: forgetting stays on, and fails
         // closed.
         let cannot_forget = settings.outside.is_some()
-            && match crate::conntrack::answering() {
-                crate::conntrack::Answering::Answers => false,
-                crate::conntrack::Answering::Absent => {
+            && {
+                let answer = crate::conntrack::answering();
+                if may_go_through(&answer) {
                     error!(
                         module = crate::conntrack::MODULE,
+                        why = %answer,
                         "this host's kernel cannot be asked to forget its tracking of a machine's connections (it has no nf_conntrack_netlink): when an address goes to another machine, what the outside still sends to the machine that had it, and what the new one sends in a connection the old one opened, can pass for as long as the host still tracks that connection (a UDP flow while it keeps coming, an open TCP connection for up to five days), until the kernel is built with CONFIG_NF_CT_NETLINK or has its module installed"
                     );
                     true
-                }
-                crate::conntrack::Answering::Failed(failure) => {
-                    error!(
-                        module = crate::conntrack::MODULE,
-                        %failure,
-                        "the host's kernel answers no connection tracking over netlink: an address that another machine has from now on is cut off until it does (its kernel needs nf_conntrack_netlink, built in or as a module)"
-                    );
+                } else {
+                    if !matches!(answer, crate::conntrack::Answering::Answers) {
+                        error!(
+                            module = crate::conntrack::MODULE,
+                            why = %answer,
+                            "the host's kernel answers no connection tracking over netlink: an address that another machine has from now on is cut off until it does (its kernel needs nf_conntrack_netlink, built in or as a module)"
+                        );
+                    }
                     false
                 }
             };
@@ -576,6 +610,8 @@ impl Network {
             tracking_to_forget: BTreeSet::new(),
             tracking_swept: false,
             cannot_forget,
+            late: BTreeMap::new(),
+            late_unkept: false,
             to_forget: Arc::default(),
             swept: false,
             may_sweep: false,
@@ -1818,7 +1854,7 @@ impl Network {
                 info!(addresses = ?anew, gone, "the own openings of machines whose addresses another machine has now are forgotten");
             }
         }
-        let mut changed = false;
+        let mut changed = std::mem::take(&mut self.late_unkept);
         for (address, owner) in &self.owners {
             // An address whose host's tracking is still to be forgotten
             // keeps its old owner here, and so in the file, until the forget
@@ -1834,7 +1870,7 @@ impl Network {
         }
         if changed
             && let Some(path) = &self.settings.owners
-            && let Err(error) = keep_owners(path, &self.last_owners)
+            && let Err(error) = keep_owners(path, &self.owners_to_keep())
         {
             warn!(path = %path.display(), error = %error, "the last owner of each address is not kept for the next start: a change of owner while the program is not running would not be seen then");
         }
@@ -2125,29 +2161,41 @@ impl Network {
             }
         }
         // A host that could not be asked is asked again at each change: one
-        // whose module came meanwhile forgets from this change on. One that
-        // fails otherwise takes the way that forgets, and fails closed.
+        // whose module came meanwhile forgets from this change on, and
+        // forgets those that moved before it came. One that fails otherwise
+        // takes the way that forgets, and fails closed.
         if self.cannot_forget && !self.tracking_to_forget.is_empty() {
-            match crate::conntrack::answering() {
-                crate::conntrack::Answering::Absent => {
-                    for address in std::mem::take(&mut self.tracking_to_forget) {
+            let answer = crate::conntrack::answering();
+            if may_go_through(&answer) {
+                for address in std::mem::take(&mut self.tracking_to_forget) {
+                    let was = self.last_owners.get(&address).cloned().unwrap_or_default();
+                    let now = owned.get(&address).copied().unwrap_or("");
+                    // One already late, tried again after a failed forget,
+                    // has no new change to say.
+                    if was != now {
                         warn!(
                             %address,
-                            was = self.last_owners.get(&address).map_or("", String::as_str),
-                            now = owned.get(&address).copied().unwrap_or(""),
+                            was = was.as_str(),
+                            now,
                             "an address went to another machine, and this host cannot forget the connections of the machine that had it: what the outside still sends to that machine can reach the new one until the host's tracking of them runs out"
                         );
                     }
-                    return;
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        self.late.entry(address)
+                    {
+                        entry.insert(was);
+                        self.late_unkept = true;
+                    }
                 }
-                crate::conntrack::Answering::Answers => {
-                    self.cannot_forget = false;
-                    info!(
-                        "this host's kernel answers its connection tracking now: an address that goes to another machine has it forgotten from now on"
-                    );
-                }
-                crate::conntrack::Answering::Failed(_) => {}
+                return;
             }
+            if matches!(answer, crate::conntrack::Answering::Answers) {
+                self.cannot_forget = false;
+                info!(
+                    "this host's kernel answers its connection tracking now: an address that goes to another machine has it forgotten from now on"
+                );
+            }
+            self.tracking_to_forget.extend(self.late.keys().copied());
         } else if self.cannot_forget {
             return;
         }
@@ -2176,8 +2224,14 @@ impl Network {
         });
         match forgotten {
             Ok(forgotten) => {
+                let late = self
+                    .tracking_to_forget
+                    .iter()
+                    .filter(|address| self.late.remove(address).is_some())
+                    .count();
+                self.late_unkept |= late > 0;
                 if forgotten > 0 || !self.tracking_to_forget.is_empty() {
-                    info!(addresses = ?self.tracking_to_forget, swept = sweep, forgotten, "the host's tracking of the connections of addresses another machine has now is forgotten");
+                    info!(addresses = ?self.tracking_to_forget, late, swept = sweep, forgotten, "the host's tracking of the connections of addresses another machine has now is forgotten, those of addresses that moved while it could not be (late) among them");
                 }
                 self.tracking_to_forget.clear();
                 if sweep {
