@@ -198,7 +198,7 @@ fn layout_in(bytes: &[u8]) -> Option<SkbLayout> {
     let (start, _, start_type) = btf.member(skb, b"csum_start")?;
     let (head, _, head_type) = btf.member(skb, b"head")?;
     let (data, _, data_type) = btf.member(skb, b"data")?;
-    let whole = |bits: u32| bits % 8 == 0;
+    let whole = |bits: u32| bits.is_multiple_of(8);
     if summed_size != 2
         || summed % 8 > 6
         || !(whole(start) && whole(head) && whole(data))
