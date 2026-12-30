@@ -711,72 +711,94 @@ async fn a_pause_before_a_capture_is_left_out_of_the_point_and_of_the_machine_re
 async fn a_machine_captured_while_paused_and_resumed_later_counts_none_of_the_pause() {
     virtax_program::logs();
     let asleep = Duration::from_secs(wanted("VIRTAX_TRY_ASLEEP").parse().unwrap());
-    let sources: &[(&str, &str)] = if cfg!(target_arch = "x86_64") {
-        &[("kvm-clock", ""), ("tsc", "clocksource=tsc")]
+    if cfg!(target_arch = "x86_64") {
+        // Its kernel's own choice first: kvm-clock, or the TSC where the TSC
+        // it is shown is invariant, which ranks above kvm-clock then. Then
+        // the other, asked for.
+        let chosen = paused_and_resumed(asleep, "", None).await;
+        assert!(
+            ["kvm-clock", "tsc"].contains(&chosen.as_str()),
+            "the machine keeps time by {chosen:?}"
+        );
+        let other = if chosen == "tsc" { "kvm-clock" } else { "tsc" };
+        paused_and_resumed(asleep, &format!("clocksource={other}"), Some(other)).await;
     } else {
-        &[("arch_sys_counter", "")]
-    };
-    for &(source, more) in sources {
-        let machine = Try::with_arguments(more);
-        let (vm, mut console) = machine.start(None, false).await;
-        loaded(&vm, &mut console).await;
-        let current = console
-            .run(
-                &vm,
-                "cat /sys/devices/system/clocksource/clocksource0/current_clocksource",
-                &format!("{source}-source"),
-            )
-            .await;
-        assert!(
-            current.ends_with(source),
-            "the machine keeps time by {current:?}"
-        );
-        let before = uptime(
-            &console
-                .run(
-                    &vm,
-                    "cut -d' ' -f1 /proc/uptime",
-                    &format!("{source}-before"),
-                )
-                .await,
-        );
-        let logged = console
-            .run(&vm, "dmesg | wc -l", &format!("{source}-logged"))
-            .await;
-        let logged: usize = logged
-            .split_whitespace()
-            .nth(2)
-            .and_then(|lines| lines.parse().ok())
-            .unwrap_or_else(|| panic!("no count in {logged:?}"));
-        let _ = vm.pause();
-        tokio::time::sleep(asleep).await;
-        let _state = saved(&vm);
-        tokio::time::sleep(asleep).await;
-        vm.resume().expect("the machine resumes");
-        left_out(
-            &format!("on {source}, paused, captured and resumed {asleep:?} later"),
-            before,
-            counted(&vm, &mut console, &format!("{source}-resumed")).await,
-        );
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let said = console
-            .run(
-                &vm,
-                &format!(
-                    "dmesg | tail -n +{} | grep -iE 'clocksource|tsc|unstable|skew|sched_clock' | tr '\\n' '|'",
-                    logged + 1
-                ),
-                &format!("{source}-watchdog"),
-            )
-            .await;
-        let said = said.splitn(3, ' ').nth(2).unwrap_or_default();
-        println!("virtax-try: on {source}, the kernel said after the pause: {said:?}");
-        assert!(
-            said.is_empty(),
-            "on {source}, the guest saw its clocks disagree after the pause: {said}"
-        );
-        tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+        paused_and_resumed(asleep, "", Some("arch_sys_counter")).await;
     }
+}
+
+/// A machine started with the kernel's arguments `more`, keeping time by
+/// `wanted` where it is named, else by its kernel's own choice, paused,
+/// captured and resumed `asleep` later, counting none of it, and its
+/// clocksource watchdog saying nothing: the clocksource it kept time by.
+async fn paused_and_resumed(asleep: Duration, more: &str, wanted: Option<&str>) -> String {
+    let machine = Try::with_arguments(more);
+    let (vm, mut console) = machine.start(None, false).await;
+    loaded(&vm, &mut console).await;
+    let current = console
+        .run(
+            &vm,
+            "cat /sys/devices/system/clocksource/clocksource0/current_clocksource",
+            &format!("{}-source", wanted.unwrap_or("default")),
+        )
+        .await;
+    let current = current
+        .split_whitespace()
+        .last()
+        .unwrap_or_default()
+        .to_owned();
+    if let Some(wanted) = wanted {
+        assert_eq!(current, wanted, "the machine keeps time by {current:?}");
+    }
+    let source = current.as_str();
+    let before = uptime(
+        &console
+            .run(
+                &vm,
+                "cut -d' ' -f1 /proc/uptime",
+                &format!("{source}-before"),
+            )
+            .await,
+    );
+    let logged = console
+        .run(&vm, "dmesg | wc -l", &format!("{source}-logged"))
+        .await;
+    let logged: usize = logged
+        .split_whitespace()
+        .nth(2)
+        .and_then(|lines| lines.parse().ok())
+        .unwrap_or_else(|| panic!("no count in {logged:?}"));
+    let _ = vm.pause();
+    tokio::time::sleep(asleep).await;
+    let _state = saved(&vm);
+    tokio::time::sleep(asleep).await;
+    vm.resume().expect("the machine resumes");
+    left_out(
+        &format!("on {source}, paused, captured and resumed {asleep:?} later"),
+        before,
+        counted(&vm, &mut console, &format!("{source}-resumed")).await,
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let said = console
+        .run(
+            &vm,
+            &format!(
+                "dmesg | tail -n +{} | grep -iE 'clocksource|tsc|unstable|skew|sched_clock' | tr '\\n' '|'",
+                logged + 1
+            ),
+            &format!("{source}-watchdog"),
+        )
+        .await;
+    let said = said.splitn(3, ' ').nth(2).unwrap_or_default();
+    println!("virtax-try: on {source}, the kernel said after the pause: {said:?}");
+    assert!(
+        said.is_empty(),
+        "on {source}, the guest saw its clocks disagree after the pause: {said}"
+    );
+    tokio::task::spawn_blocking(move || drop(vm))
+        .await
+        .expect("the machine is let go of");
+    current
 }
 
 /// What each drawer in a machine drew first after its generation id changed,
