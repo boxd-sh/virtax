@@ -219,12 +219,17 @@ fn beside_a_give_up(
         .iter()
         .map(|(what, _)| ((*what).to_owned(), Duration::ZERO, 0))
         .collect();
-    let (go, gone) = mpsc::channel::<()>();
     std::thread::scope(|scope| {
+        // Made here, so that a panic of the operations below drops `go` as it
+        // unwinds: the give-up's thread is then told the test is over, never
+        // left waiting while the scope waits for it.
+        let (go, gone) = mpsc::channel::<()>();
         let (control, forgot, took, slowing) = (&control, &forgot, &mut took, &slowing);
         scope.spawn(move || {
             slowing.slow(tid());
-            gone.recv().expect("the test goes on");
+            if gone.recv().is_err() {
+                return;
+            }
             let started = Instant::now();
             given_up(control);
             *took = started.elapsed();
@@ -347,11 +352,13 @@ fn holds_up_no_other_machines_work(away: bool) {
     let mut into = vec![0u8; (PAGES * PAGE) as usize];
     let page = base_page(7);
     let mut read_and_write = || {
+        let wrote = control
+            .write(&writable.name, Bytes(3 * PAGE), &page)
+            .expect("the test machine can do this");
         assert!(
-            control
-                .write(&writable.name, Bytes(3 * PAGE), &page)
-                .expect("the test machine can do this")
-                .is_ok()
+            wrote.is_ok(),
+            "a page written beside the give-up: {wrote:?}, the module holding {:?}",
+            control.held()
         );
         assert!(
             control

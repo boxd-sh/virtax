@@ -241,7 +241,7 @@ fn the_control_node_and_the_worker_beside_it_at_one_address_are_refused_naming_b
     );
 }
 
-/// What vf-roll's mixed cluster met: an ingress node beside the control node at the host's one address; and a node that
+/// A cluster of mixed architectures: an ingress node beside the control node at the host's one address; and a node that
 /// listens on every address meets any other of its host.
 #[test]
 fn an_ingress_node_beside_the_control_node_at_one_address_is_refused_and_every_address_meets_each()

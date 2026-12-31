@@ -989,6 +989,12 @@ impl State {
             .enumerate()
     }
 
+    /// Whether `on`:`at` is a place of `node`'s pieces.
+    pub fn places_of_node(&self, node: &NodeName, on: &PoolVolumeName, at: u64) -> bool {
+        self.places_of(node)
+            .any(|(_, (pool, place))| pool == on && place == at)
+    }
+
     /// How many places of `node`'s pieces `taken` does not hold.
     pub fn free_places(
         &self,

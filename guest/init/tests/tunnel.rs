@@ -661,6 +661,46 @@ with open(counted, "w") as out:
     out.write(str(swapped))
 "#;
 
+/// The attacker below, stopped however its test ends: told to stop, and
+/// killed if it has not within a second, so that a test that fails before
+/// its end leaves no process of it looping on.
+struct Attacker {
+    child: std::process::Child,
+    stop: std::path::PathBuf,
+}
+
+impl Attacker {
+    /// Tells the attacker to stop and waits for it to end, killed if it
+    /// does not within ten seconds.
+    fn stopped(&mut self) -> std::process::ExitStatus {
+        std::fs::write(&self.stop, b"").expect("the attacker is told to stop");
+        for _ in 0..1000 {
+            if let Some(ended) = self.child.try_wait().expect("the attacker is waited for") {
+                return ended;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(self.child.kill());
+        self.child.wait().expect("the attacker ends")
+    }
+}
+
+impl Drop for Attacker {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            drop(std::fs::write(&self.stop, b""));
+            for _ in 0..100 {
+                if !matches!(self.child.try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            drop(self.child.kill());
+            drop(self.child.wait());
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs root: ./check runs it with sudo"]
 async fn as_root_a_user_racing_the_socket_made_for_them_never_changes_a_file_outside_it() {
@@ -678,20 +718,26 @@ async fn as_root_a_user_racing_the_socket_made_for_them_never_changes_a_file_out
     let counted = tmp.path().join("counted");
     std::fs::write(&counted, b"").expect("a place for the count");
     std::os::unix::fs::chown(&counted, Some(uid), Some(gid)).expect("the attacker's to write");
-    let mut attacker = std::os::unix::process::CommandExt::gid(
-        std::os::unix::process::CommandExt::uid(&mut std::process::Command::new("python3"), uid),
-        gid,
-    )
-    .args([
-        "-c".as_ref(),
-        ATTACKER.as_ref(),
-        tmp.path().as_os_str(),
-        victim.as_os_str(),
-        stop.as_os_str(),
-        counted.as_os_str(),
-    ])
-    .spawn()
-    .expect("the attacker starts");
+    let mut attacker = Attacker {
+        child: std::os::unix::process::CommandExt::gid(
+            std::os::unix::process::CommandExt::uid(
+                &mut std::process::Command::new("python3"),
+                uid,
+            ),
+            gid,
+        )
+        .args([
+            "-c".as_ref(),
+            ATTACKER.as_ref(),
+            tmp.path().as_os_str(),
+            victim.as_os_str(),
+            stop.as_os_str(),
+            counted.as_os_str(),
+        ])
+        .spawn()
+        .expect("the attacker starts"),
+        stop: stop.clone(),
+    };
     let assets = assets();
     let (running, channel) = start(&assets).await;
     let mut refused = 0;
@@ -708,8 +754,7 @@ async fn as_root_a_user_racing_the_socket_made_for_them_never_changes_a_file_out
             Err(_) => refused += 1,
         }
     }
-    std::fs::write(&stop, b"").expect("the attacker is told to stop");
-    let ended = attacker.wait().expect("the attacker ends");
+    let ended = attacker.stopped();
     assert!(ended.success(), "the attacker ran to its end");
     let swapped = std::fs::read_to_string(&counted).expect("the count");
     eprintln!("{RACE_ROUNDS} rounds, {refused} refused, the attacker swapped {swapped} sockets");

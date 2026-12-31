@@ -26,12 +26,16 @@ pub(crate) const HOST_END: &str = "vx-ing";
 /// What virtax-single-node.service reads: the arguments of the single node's network, written by `up`.
 pub(crate) const SINGLE_NODE_ENV: &str = "/etc/virtax/single-node.env";
 
+/// What virtax-single-node.service reads beside [`SINGLE_NODE_ENV`] where the ingress node answers DNS on the host's
+/// address, and finds missing where it does not: a file of its own, so that a single node that answers DNS has the
+/// same [`SINGLE_NODE_ENV`] as before, and its network is never taken off under its nodes for it.
+pub(crate) const SINGLE_NODE_DNS_ENV: &str = "/etc/virtax/single-node-dns.env";
+
 /// The pair's far end, in the ingress node's namespace: the card its edge carries the public ports on.
 pub(crate) const FAR_END: &str = "vx-ing0";
 
 /// The flags the ingress node of a single node is given beside its edge: its own pins, and the pins of the two
-/// programs on the host that hand the public ports across. The second flag's name is the ingress program's (vf-int's
-/// pull request B).
+/// programs on the host that hand the public ports across. The second flag's name is the ingress program's own.
 pub(crate) const INGRESS_FLAGS: [&str; 4] = [
     "--pins",
     "/sys/fs/bpf/virtax-ingress",
@@ -50,6 +54,8 @@ pub(crate) struct SingleNode {
     pub(crate) one: OneHost,
     pub(crate) card: String,
     pub(crate) spans: Vec<(u16, u16)>,
+    /// Whether the file gives the ingress node the host's address to answer DNS on: 53 is then the ingress node's.
+    pub(crate) dns: bool,
 }
 
 impl SingleNode {
@@ -74,6 +80,13 @@ impl SingleNode {
             args.push(span);
         }
         format!("VIRTAX_SINGLE_NODE_ARGS=\"{}\"\n", args.join(" "))
+    }
+
+    /// /etc/virtax/single-node-dns.env, where the ingress node answers DNS on the host's address: what tells
+    /// `virtax-ingress single-node up` that 53 is the ingress node's. None where it does not answer there.
+    pub(crate) fn dns_env(&self) -> Option<String> {
+        self.dns
+            .then(|| "VIRTAX_SINGLE_NODE_DNS=\"--dns\"\n".to_owned())
     }
 }
 
@@ -149,12 +162,103 @@ pub(crate) fn unbounded_ports(spec: &ClusterSpec, host: Ipv4Addr) -> Option<Stri
     })
 }
 
+/// The transport a socket listens on, or a port is taken on: said as `ss` and the firewalls say it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Protocol {
+    Tcp,
+    Udp,
+}
+
+impl std::fmt::Display for Protocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        })
+    }
+}
+
+/// Why the ingress node takes a port of the host's address for itself: on a single node 80 and 443 always, whatever
+/// the file says; and where the file gives them, the hosts of a range (80 and 443) and the DNS listener (53).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Takes {
+    Always,
+    Hosts,
+    Dns,
+}
+
+impl std::fmt::Display for Takes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Always => "always",
+            Self::Hosts => "hosts",
+            Self::Dns => "DNS",
+        })
+    }
+}
+
+/// Where a socket `ss` shows is bound: one address, or every address of both families (`*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Bound {
+    Every,
+    At(IpAddr),
+}
+
+impl Bound {
+    /// The address part of a socket as `ss` shows it: `*`, `0.0.0.0`, `127.0.0.53%lo`, `[::]` or
+    /// `[::ffff:192.0.2.10]`. Nothing when it is none of them.
+    fn parse(text: &str) -> Option<Self> {
+        if text == "*" {
+            return Some(Self::Every);
+        }
+        let address = text
+            .trim_start_matches('[')
+            .split(['%', ']'])
+            .next()
+            .unwrap_or("");
+        address.parse().ok().map(Self::At)
+    }
+
+    /// Whether a socket bound here holds the host's IPv4 address `host`: one bound to it, or to it mapped into IPv6,
+    /// to 0.0.0.0, or to every address of both families. One bound to `[::]` alone is IPv6's only, and holds no IPv4
+    /// port.
+    fn holds(self, host: Ipv4Addr) -> bool {
+        match self {
+            Self::Every => true,
+            Self::At(IpAddr::V4(address)) => address.is_unspecified() || address == host,
+            Self::At(IpAddr::V6(address)) => address.to_ipv4_mapped() == Some(host),
+        }
+    }
+
+    /// Whether the single node's own program, `virtax-ingress single-node up`, counts a socket bound here as on the
+    /// host's IPv4 address `host`: as [`Bound::holds`], and one bound to `[::]` too, whether or not it is IPv6's only,
+    /// which the kernel's lists of sockets the program reads do not say.
+    fn the_program_counts(self, host: Ipv4Addr) -> bool {
+        self.holds(host)
+            || matches!(self, Self::At(IpAddr::V6(address)) if address.is_unspecified())
+    }
+}
+
+/// As `ss` shows it: an IPv6 address in brackets, so that the port after it reads as one.
+impl std::fmt::Display for Bound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Every => f.write_str("*"),
+            Self::At(IpAddr::V4(address)) => write!(f, "{address}"),
+            Self::At(IpAddr::V6(address)) => write!(f, "[{address}]"),
+        }
+    }
+}
+
+/// A socket the host listens on: where it is bound, its port, its protocol and its program.
+pub(crate) type Socket = (Bound, u16, Protocol, String);
+
 /// What the host listens on, as `ss -Hlnp` says for tcp (`---` before udp): each socket's address, port, protocol
-/// and program.
-pub(crate) fn listening(said: &str) -> Vec<(String, u16, &'static str, String)> {
+/// and program. A socket whose address `ss` shows as none is passed over: it holds no address of the host's.
+pub(crate) fn listening(said: &str) -> Vec<Socket> {
     let (tcp, udp) = said.split_once("\n---\n").unwrap_or((said, ""));
     let mut sockets = Vec::new();
-    for (protocol, text) in [("tcp", tcp), ("udp", udp)] {
+    for (protocol, text) in [(Protocol::Tcp, tcp), (Protocol::Udp, udp)] {
         for line in text.lines() {
             let words: Vec<&str> = line.split_whitespace().collect();
             let Some(local) = words.get(3) else {
@@ -166,57 +270,96 @@ pub(crate) fn listening(said: &str) -> Vec<(String, u16, &'static str, String)> 
             let Ok(port) = port.parse::<u16>() else {
                 continue;
             };
-            let address = address
-                .trim_start_matches('[')
-                .split(['%', ']'])
-                .next()
-                .unwrap_or("")
-                .to_owned();
+            let Some(bound) = Bound::parse(address) else {
+                continue;
+            };
             let program = words
                 .iter()
                 .find_map(|word| word.strip_prefix("users:((\""))
                 .and_then(|rest| rest.split('"').next())
                 .unwrap_or("the kernel")
                 .to_owned();
-            sockets.push((address, port, protocol, program));
+            sockets.push((bound, port, protocol, program));
         }
     }
     sockets
 }
 
-/// Whether a socket ss shows at `address` holds the host's IPv4 address `host`: one bound to it, to 0.0.0.0, or to
-/// every address of both families (`*`). One bound to `[::]` alone is IPv6's only, and holds no IPv4 port.
-fn holds_the_address(address: &str, host: &str) -> bool {
-    [host, "0.0.0.0", "*"].contains(&address)
-}
-
 /// The host's own sockets that a span would take: listening on the host's address, or on every address, at a port
 /// the spans give out. A single node's own programs listen at addresses of their own and are never among them.
-pub(crate) fn taken_ports(
-    sockets: &[(String, u16, &'static str, String)],
-    spans: &[(u16, u16)],
-    host: Ipv4Addr,
-) -> Vec<String> {
-    let host = host.to_string();
+pub(crate) fn taken_ports(sockets: &[Socket], spans: &[(u16, u16)], host: Ipv4Addr) -> Vec<String> {
     sockets
         .iter()
-        .filter(|(address, port, _, _)| {
-            holds_the_address(address, &host)
-                && spans.iter().any(|(from, to)| (*from..=*to).contains(port))
+        .filter(|(bound, port, _, _)| {
+            bound.holds(host) && spans.iter().any(|(from, to)| (*from..=*to).contains(port))
         })
-        .map(|(address, port, protocol, program)| {
-            format!("{program} on {address}:{port}/{protocol}")
-        })
+        .map(|(bound, port, protocol, program)| format!("{program} on {bound}:{port}/{protocol}"))
         .collect()
+}
+
+/// Why the host's own `sockets` keep a single node's ingress node from what it takes for itself, `own`, of the host's
+/// address `host`, in words: what it always takes, with what a person can do about the program on it, and what a range
+/// or the DNS listener gives it, which can be left out of the file. Nothing when nothing listens there.
+pub(crate) fn own_ports_refused(
+    sockets: &[Socket],
+    own: &[(u16, Protocol, Takes)],
+    host: Ipv4Addr,
+) -> Option<String> {
+    let (always, given): (Vec<_>, Vec<_>) = own
+        .iter()
+        .partition(|(_, _, takes)| matches!(takes, Takes::Always));
+    let mut said = Vec::new();
+    let taken = taken_own_ports(sockets, &always, host);
+    if !taken.is_empty() {
+        said.push(format!(
+            "a single node's ingress node always takes {} of the host's address, where the host itself listens: {}; stop that program listening there, or give it another port",
+            always
+                .iter()
+                .map(|(port, protocol, _)| format!("{port}/{protocol}"))
+                .collect::<Vec<_>>()
+                .join(" and "),
+            taken.join(", ")
+        ));
+    }
+    let taken = taken_own_ports(sockets, &given, host);
+    if !taken.is_empty() {
+        said.push(format!(
+            "the ingress node is to take {} of the host's address, where the host itself listens: {}; stop that program listening there, or leave out what gives the ingress node the port",
+            given
+                .iter()
+                .map(|(port, protocol, what)| format!("{port}/{protocol} ({what})"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            taken.join(", ")
+        ));
+    }
+    (!said.is_empty()).then(|| said.join("; and "))
+}
+
+/// What a single node's host must not listen on at its own address, beside the spans: what its ingress node takes
+/// for itself there. 80 and 443 whatever the ranges say, as the single node's own set-up hands them across and refuses
+/// a listener of the host's own on them; 53 (TCP and UDP) when the file gives the ingress node the address to answer
+/// DNS on.
+pub(crate) fn single_node_own_ports(
+    spec: &ClusterSpec,
+    host: Ipv4Addr,
+) -> Vec<(u16, Protocol, Takes)> {
+    let mut own = vec![
+        (80, Protocol::Tcp, Takes::Always),
+        (443, Protocol::Tcp, Takes::Always),
+    ];
+    own.extend(
+        ingress_own_ports(spec, host)
+            .into_iter()
+            .filter(|(_, _, takes)| matches!(takes, Takes::Dns)),
+    );
+    own
 }
 
 /// The ports of the host's address the ingress node of a single node takes for itself, beside the spans: 80 and 443
 /// when a range for hosts holds the address, and 53 (TCP and UDP) when the file gives the ingress node the address to
 /// answer DNS on. Each with its protocol and what it is for.
-pub(crate) fn ingress_own_ports(
-    spec: &ClusterSpec,
-    host: Ipv4Addr,
-) -> Vec<(u16, &'static str, &'static str)> {
+pub(crate) fn ingress_own_ports(spec: &ClusterSpec, host: Ipv4Addr) -> Vec<(u16, Protocol, Takes)> {
     let mut own = Vec::new();
     let hosts = spec.cluster.ranges.iter().any(|range| {
         range.get("use").and_then(toml::Value::as_str) == Some("hosts")
@@ -232,7 +375,10 @@ pub(crate) fn ingress_own_ports(
                 })
     });
     if hosts {
-        own.extend([(80, "tcp", "hosts"), (443, "tcp", "hosts")]);
+        own.extend([
+            (80, Protocol::Tcp, Takes::Hosts),
+            (443, Protocol::Tcp, Takes::Hosts),
+        ]);
     }
     let dns = spec
         .ingress
@@ -244,19 +390,22 @@ pub(crate) fn ingress_own_ports(
                 .is_ok_and(|address| address == host)
         });
     if dns {
-        own.extend([(53, "tcp", "DNS"), (53, "udp", "DNS")]);
+        own.extend([
+            (53, Protocol::Tcp, Takes::Dns),
+            (53, Protocol::Udp, Takes::Dns),
+        ]);
     }
     own
 }
 
 /// Why a single node's control node, as the file gives it, would listen where its ingress node takes what arrives:
-/// its console or its API at a port the ingress node takes for itself ([`ingress_own_ports`]), of the host's address
+/// its console or its API at a port the ingress node takes for itself ([`single_node_own_ports`]), of the host's address
 /// `host` or of every address. The file alone decides it, before any host is changed.
 pub(crate) fn listens_where_the_ingress_takes(
     spec: &ClusterSpec,
     host: Ipv4Addr,
 ) -> Option<String> {
-    let own = ingress_own_ports(spec, host);
+    let own = single_node_own_ports(spec, host);
     let control = spec.control.first()?;
     [
         ("the console", "console_listen", control.console_listen),
@@ -268,9 +417,15 @@ pub(crate) fn listens_where_the_ingress_takes(
         let here = at.ip().is_unspecified() || at.ip() == IpAddr::V4(host);
         let (port, protocol, whose) = own
             .iter()
-            .find(|(port, protocol, _)| here && *port == at.port() && *protocol == "tcp")?;
+            .find(|(port, protocol, _)| here && *port == at.port() && *protocol == Protocol::Tcp)?;
+        let takes = match whose {
+            Takes::Always => format!("which a single node's ingress node always takes ({port}/{protocol}):"),
+            whose => format!(
+                "which the ingress node takes for itself ({port}/{protocol}, {whose}): on a single node"
+            ),
+        };
         Some(format!(
-            "{what} would listen at {at}, on port {port} of the host's address, which the ingress node takes for itself ({port}/{protocol}, {whose}): on a single node what arrives there is handed to the ingress node, so {what} would never be reached there; give {key} another port, or 127.0.0.1"
+            "{what} would listen at {at}, on port {port} of the host's address, {takes} what arrives there is handed to the ingress node, so {what} would never be reached there; give {key} another port, or 127.0.0.1"
         ))
     })
 }
@@ -278,22 +433,19 @@ pub(crate) fn listens_where_the_ingress_takes(
 /// The host's own sockets on the host's address, or on every address, at a port and protocol the ingress node is to
 /// take for itself.
 pub(crate) fn taken_own_ports(
-    sockets: &[(String, u16, &'static str, String)],
-    own: &[(u16, &'static str, &'static str)],
+    sockets: &[Socket],
+    own: &[(u16, Protocol, Takes)],
     host: Ipv4Addr,
 ) -> Vec<String> {
-    let host = host.to_string();
     sockets
         .iter()
-        .filter(|(address, port, protocol, _)| {
-            holds_the_address(address, &host)
+        .filter(|(bound, port, protocol, _)| {
+            bound.the_program_counts(host)
                 && own.iter().any(|(wanted, wanted_protocol, _)| {
                     wanted == port && wanted_protocol == protocol
                 })
         })
-        .map(|(address, port, protocol, program)| {
-            format!("{program} on {address}:{port}/{protocol}")
-        })
+        .map(|(bound, port, protocol, program)| format!("{program} on {bound}:{port}/{protocol}"))
         .collect()
 }
 
@@ -574,7 +726,15 @@ pub(crate) fn place(spec: &mut ClusterSpec, one: OneHost) -> Result<()> {
         node.set_apart = true;
     }
     crate::spec::check_carried(&card, "the single node's host card")?;
-    spec.single_node = Some(SingleNode { one, card, spans });
+    let dns = ingress_own_ports(spec, one.host)
+        .iter()
+        .any(|(_, _, takes)| matches!(takes, Takes::Dns));
+    spec.single_node = Some(SingleNode {
+        one,
+        card,
+        spans,
+        dns,
+    });
     Ok(())
 }
 
@@ -754,20 +914,24 @@ pub(crate) fn local_port_range(said: &str) -> Option<(u16, u16)> {
     }
 }
 
-/// What each host of the file is given of a single node's network, once per host as ssh reaches it: on a single node
-/// its host the set-up's arguments, on any other cluster every host none (the file removed).
 /// The network namespace a single node's ingress node runs in, as
 /// install-node.sh's drop-in for virtax-ingress.service names it.
 pub(crate) const INGRESS_NAMESPACE: &str = "vx-ingress";
 
-pub(crate) fn single_node_files(spec: &ClusterSpec) -> Vec<(String, Option<String>)> {
+/// What a single node's host is given of its network: the set-up's arguments ([`SINGLE_NODE_ENV`]), and where the
+/// ingress node answers DNS on the host's address, what says so ([`SINGLE_NODE_DNS_ENV`]; removed where it does not).
+pub(crate) type SingleNodeFiles = (String, Option<String>);
+
+/// What each host of the file is given of a single node's network, once per host as ssh reaches it: on a single node
+/// its host the set-up's files, on any other cluster every host none (the files removed).
+pub(crate) fn single_node_files(spec: &ClusterSpec) -> Vec<(String, Option<SingleNodeFiles>)> {
     let mut targets: Vec<&str> = nodes(spec).into_iter().map(|(_, _, ssh)| ssh).collect();
     targets.sort_unstable();
     targets.dedup();
     match &spec.single_node {
         Some(single) => targets
             .into_iter()
-            .map(|target| (target.to_owned(), Some(single.env())))
+            .map(|target| (target.to_owned(), Some((single.env(), single.dns_env()))))
             .collect(),
         None => targets
             .into_iter()
@@ -845,17 +1009,9 @@ pub(crate) async fn look(
         .await
         .with_context(|| format!("failed to read what the host at {ssh} listens on"))?;
     let sockets = listening(&said_sockets.stdout);
-    let own = ingress_own_ports(spec, host);
-    let taken = taken_own_ports(&sockets, &own, host);
-    if !taken.is_empty() {
-        bail!(
-            "the ingress node is to take {} of the host's address, where the host itself listens: {}; stop that program listening there, or leave out what gives the ingress node the port",
-            own.iter()
-                .map(|(port, protocol, what)| format!("{port}/{protocol} ({what})"))
-                .collect::<Vec<_>>()
-                .join(", "),
-            taken.join(", ")
-        );
+    let own = single_node_own_ports(spec, host);
+    if let Some(refused) = own_ports_refused(&sockets, &own, host) {
+        bail!("{refused}");
     }
     let taken = taken_ports(&sockets, &spans, host);
     if !taken.is_empty() {

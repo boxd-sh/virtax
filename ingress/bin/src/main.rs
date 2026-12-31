@@ -30,8 +30,8 @@ enum Command {
 enum SingleNodeAction {
     /// Make the ingress node's namespace, its veth, the nodes' addresses and the host's programs; what is there is kept.
     ///
-    /// The host hands across only ports in the --public-ports spans, and 53, 80 and 443, which the ingress node serves itself:
-    /// nothing of the host's may listen on those three on the address, or nothing is made. A port the cluster gives out
+    /// The host hands across only ports in the --public-ports spans, and 80 and 443, and 53 with --dns, which the ingress node
+    /// serves itself: nothing of the host's may listen on those on the address, or nothing is made. A port the cluster gives out
     /// anywhere else stays the host's. A fragment after the first carries no port and stays the host's: such a datagram
     /// to a port in the set is lost, as it is at an ingress node of its own.
     Up(SingleNodeFlags),
@@ -68,6 +68,10 @@ struct SingleNodeFlags {
     /// Where the single node's programs pin their links and maps
     #[arg(long, default_value = virtax_network::SINGLE_NODE_PIN_DIRECTORY)]
     pins: PathBuf,
+    /// The ingress node answers DNS on the address: 53 (TCP and UDP) is then
+    /// its own, and nothing of the host's may listen there
+    #[arg(long)]
+    dns: bool,
 }
 
 #[derive(clap::Args)]
@@ -121,6 +125,7 @@ fn single_node(action: SingleNodeAction) -> ExitCode {
                 prefix: flags.prefix,
                 public_ports,
                 pins: flags.pins,
+                dns: flags.dns,
             };
             match up {
                 true => single_node.up(),

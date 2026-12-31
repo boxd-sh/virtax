@@ -22,6 +22,86 @@ trap 'rm -rf "$tree"' EXIT
 tar -xzf "$cache/alpine.tar.gz" -C "$tree" 2>/dev/null || true
 rm -f "$cache/boot.ext4"
 mkfs.ext4 -q -F -L virtax-boot -d "$tree" "$cache/boot.ext4" 512M
+# What the image has in /run, which the machine is to have at every boot with its owner and mode
+# (worker/vmm/tests/inside.rs what_the_image_has_in_run_is_in_its_machine_at_every_boot).
+printf 'mkdir /run\nmkdir /run/x\nset_inode_field /run/x uid 1001\nset_inode_field /run/x gid 1001\nset_inode_field /run/x mode 040711\n' |
+    debugfs -w -f - "$cache/boot.ext4" >"$cache/debugfs.log" 2>&1
+made=$(debugfs -R 'stat /run/x' "$cache/boot.ext4" 2>/dev/null | sed -n 's/.*Mode: *\([0-7]*\).*/\1/p; s/^User: *\([0-9]*\) *Group: *\([0-9]*\).*/\1:\2/p' | tr '\n' ' ')
+if [ "$made" != "0711 1001:1001 " ]; then
+    echo "virtax-try: the boot disk's /run/x was not made 1001:1001 0711 (debugfs made: ${made:-nothing}); what debugfs said:" >&2
+    cat "$cache/debugfs.log" >&2
+    exit 1
+fi
+# /run and /tmp as the image has them, root's with 755 and 1777: a tree unpacked by another user than
+# root gives them that user and its umask's modes, and a machine has its places as its boot disk has them.
+printf 'set_inode_field /run uid 0\nset_inode_field /run gid 0\nset_inode_field /run mode 040755\nset_inode_field /tmp uid 0\nset_inode_field /tmp gid 0\nset_inode_field /tmp mode 041777\n' |
+    debugfs -w -f - "$cache/boot.ext4" >"$cache/debugfs.log" 2>&1
+made=$(for place in /run /tmp; do
+    debugfs -R "stat $place" "$cache/boot.ext4" 2>/dev/null |
+        awk '/Mode:/ { for (i = 1; i < NF; i++) if ($i == "Mode:") mode = $(i + 1) + 0 } /^User:/ { owner = $2 ":" $4 } END { if (owner != "") printf "%s %04d ", owner, mode }'
+done)
+if [ "${made% }" != "0:0 0755 0:0 1777" ]; then
+    echo "virtax-try: the boot disk's /run and /tmp are not root's with 755 and 1777 (debugfs made: ${made:-nothing}); what debugfs said:" >&2
+    cat "$cache/debugfs.log" >&2
+    exit 1
+fi
+# Three boot disks whose /tmp is a link: to a directory on the disk, out of the root, and nowhere
+# (worker/vmm/tests/inside.rs tmp_linked and the three tests that call it).
+for kind in on-the-disk:/var/tmp out-of-the-root:../../../../srv/kept nowhere:/nowhere; do
+    disk="$cache/boot-tmp-${kind%%:*}.ext4"
+    cp --sparse=always "$cache/boot.ext4" "$disk"
+    printf 'rmdir /tmp\nmkdir /srv/kept\nsymlink /tmp %s\n' "${kind#*:}" | debugfs -w -f - "$disk" >"$cache/debugfs.log" 2>&1
+    linked=$(debugfs -R 'stat /tmp' "$disk" 2>/dev/null | sed -n 's/^Fast link dest: "\(.*\)"$/\1/p')
+    if [ "$linked" != "${kind#*:}" ]; then
+        echo "virtax-try: $disk's /tmp is not a link to ${kind#*:} (debugfs made: ${linked:-nothing}); what debugfs said:" >&2
+        cat "$cache/debugfs.log" >&2
+        exit 1
+    fi
+done
+# Three boot disks for the places' own owner and mode: /run root's with 755 and /tmp root's with 1777,
+# /run the image's daemon's with 750, and no /run at all
+# (worker/vmm/tests/inside.rs places_owned and the three tests that call it).
+for kind in usual odd none; do
+    disk="$cache/boot-mode-$kind.ext4"
+    cp --sparse=always "$cache/boot.ext4" "$disk"
+    case $kind in
+    usual) steps='set_inode_field /run uid 0\nset_inode_field /run gid 0\nset_inode_field /run mode 040755\nset_inode_field /tmp uid 0\nset_inode_field /tmp gid 0\nset_inode_field /tmp mode 041777\n' want='0:0 0755 0:0 1777' ;;
+    odd) steps='set_inode_field /run uid 2\nset_inode_field /run gid 2\nset_inode_field /run mode 040750\n' want='2:2 0750' ;;
+    none) steps='rmdir /run/x\nrmdir /run/lock\nrmdir /run\n' want='' ;;
+    esac
+    printf "$steps" | debugfs -w -f - "$disk" >"$cache/debugfs.log" 2>&1
+    made=$(for place in /run /tmp; do
+        [ $kind = usual ] || [ $place = /run ] || continue
+        debugfs -R "stat $place" "$disk" 2>/dev/null |
+            awk '/Mode:/ { for (i = 1; i < NF; i++) if ($i == "Mode:") mode = $(i + 1) + 0 } /^User:/ { owner = $2 ":" $4 } END { if (owner != "") printf "%s %04d ", owner, mode }'
+    done)
+    made=${made% }
+    if [ "$made" != "$want" ]; then
+        echo "virtax-try: $disk's places are not made as asked (want: ${want:-no /run}; debugfs made: ${made:-nothing}); what debugfs said:" >&2
+        cat "$cache/debugfs.log" >&2
+        exit 1
+    fi
+done
+# Three boot disks for a /tmp the image does not give: none at all, one as a start of an earlier
+# release left it (root's, empty, 755), and a root 755 /tmp that holds something
+# (worker/vmm/tests/inside.rs the tests that name VIRTAX_TRY_BOOT_TMP_*).
+for kind in none left kept; do
+    disk="$cache/boot-tmp-$kind.ext4"
+    cp --sparse=always "$cache/boot.ext4" "$disk"
+    case $kind in
+    none) steps='rmdir /tmp\n' want='' ;;
+    left) steps='set_inode_field /tmp mode 040755\n' want='0:0 0755' ;;
+    kept) steps='set_inode_field /tmp mode 040755\nmkdir /tmp/kept\n' want='0:0 0755' ;;
+    esac
+    printf "$steps" | debugfs -w -f - "$disk" >"$cache/debugfs.log" 2>&1
+    made=$(debugfs -R "stat /tmp" "$disk" 2>/dev/null |
+        awk '/Mode:/ { for (i = 1; i < NF; i++) if ($i == "Mode:") mode = $(i + 1) + 0 } /^User:/ { owner = $2 ":" $4 } END { if (owner != "") printf "%s %04d", owner, mode }')
+    if [ "$made" != "$want" ] || { [ $kind = kept ] && ! debugfs -R "stat /tmp/kept" "$disk" 2>/dev/null | grep -q directory; }; then
+        echo "virtax-try: $disk's /tmp is not made as asked (want: ${want:-no /tmp}; debugfs made: ${made:-nothing}); what debugfs said:" >&2
+        cat "$cache/debugfs.log" >&2
+        exit 1
+    fi
+done
 rm -f "$cache/data.ext4"
 mkfs.ext4 -q -F -L virtax-data "$cache/data.ext4" 64M
 
@@ -49,7 +129,7 @@ test=$(cargo test --release --package virtax-vmm --test inside --no-run --messag
 
 ssh "$host" "test -f $kernel || { echo 'no guest kernel at $kernel on $host' >&2; exit 1; }; rm -rf $work && mkdir -p $work"
 tar -C "$cache" -czf - assets | ssh "$host" "tar -C $work -xzf -"
-scp -q "$built/virtax-vmm" "$test" "$cache/boot.ext4" "$cache/data.ext4" "$cache/gained.so" "$host:$work/"
+scp -q "$built/virtax-vmm" "$test" "$cache/boot.ext4" "$cache"/boot-tmp-*.ext4 "$cache"/boot-mode-*.ext4 "$cache/data.ext4" "$cache/gained.so" "$host:$work/"
 ssh "$host" sudo bash -s -- "$(basename "$test")" <<REMOTE
 set -euo pipefail
 cleanup() {
@@ -61,6 +141,15 @@ VIRTAX_LOG=\${VIRTAX_LOG:-info} \
 VIRTAX_TRY_VMM=$work/virtax-vmm \
 VIRTAX_TRY_KERNEL=$kernel \
 VIRTAX_TRY_BOOT=$work/boot.ext4 \
+VIRTAX_TRY_BOOT_TMP_ON_THE_DISK=$work/boot-tmp-on-the-disk.ext4 \
+VIRTAX_TRY_BOOT_TMP_OUT_OF_THE_ROOT=$work/boot-tmp-out-of-the-root.ext4 \
+VIRTAX_TRY_BOOT_TMP_NOWHERE=$work/boot-tmp-nowhere.ext4 \
+VIRTAX_TRY_BOOT_MODE_USUAL=$work/boot-mode-usual.ext4 \
+VIRTAX_TRY_BOOT_MODE_ODD=$work/boot-mode-odd.ext4 \
+VIRTAX_TRY_BOOT_MODE_NONE=$work/boot-mode-none.ext4 \
+VIRTAX_TRY_BOOT_TMP_NONE=$work/boot-tmp-none.ext4 \
+VIRTAX_TRY_BOOT_TMP_LEFT=$work/boot-tmp-left.ext4 \
+VIRTAX_TRY_BOOT_TMP_KEPT=$work/boot-tmp-kept.ext4 \
 VIRTAX_TRY_DATA=$work/data.ext4 \
 VIRTAX_TRY_ASSETS=$work/assets \
 VIRTAX_TRY_ASSETS_CACHE=$work/assets-cache \
@@ -70,5 +159,5 @@ VIRTAX_TRY_GAINED=$work/gained.so \
 VIRTAX_TRY_GAINED_LIBRARY=$gained \
 VIRTAX_TRY_WORK=$work \
 VIRTAX_TRY_GUEST_LOG=${VIRTAX_TRY_GUEST_LOG:-} \
-    ./"\$1" --ignored --nocapture
+    ./"\$1" --ignored --nocapture --test-threads 1
 REMOTE

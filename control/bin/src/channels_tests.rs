@@ -1,5 +1,28 @@
 use super::*;
 
+/// A call the vmm let go before it was made, waiting on a connection it let
+/// go, is told to a person as the calls open on that connection are when it
+/// breaks: the machine's worker or init does not answer, never the vmm's own
+/// words.
+#[test]
+fn a_call_the_vmm_let_go_is_told_as_the_calls_on_its_connection_are() {
+    let let_go = crate::reach::translated(
+        tonic::Status::unavailable("init in the machine does not answer"),
+        "m",
+    );
+    let broken = crate::reach::translated(
+        tonic::Status::unavailable("error trying to connect: broken pipe"),
+        "m",
+    );
+    assert_eq!(let_go.code(), tonic::Code::Unavailable);
+    assert_eq!(let_go.code(), broken.code());
+    assert_eq!(let_go.message(), broken.message());
+    assert_eq!(
+        let_go.message(),
+        "the machine's worker, or init in the machine, does not answer"
+    );
+}
+
 #[tokio::test]
 async fn one_channel_is_kept_for_each_worker_until_it_is_forgotten() {
     let channels = Channels::default();

@@ -39,3 +39,13 @@
 6.18 from_the_names 324
 6.18 from_this_host 1052
 6.18 to_the_ingress 304
+7.4 at_the_connected_machine 79745
+7.4 at_the_edge 317970
+7.4 at_the_machine 101860
+7.4 back_out 1573
+7.4 from_other_hosts 10621
+7.4 from_the_fabric 1033
+7.4 from_the_ingress 91
+7.4 from_the_names 324
+7.4 from_this_host 869
+7.4 to_the_ingress 304

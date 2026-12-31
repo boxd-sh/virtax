@@ -5,7 +5,7 @@ fn apply(state: &mut State, change: proto::Change) -> Outcome {
     apply_to(state, change)
 }
 
-const SHARED: &str = "109.94.97.83";
+const SHARED: &str = "192.0.2.83";
 
 fn run(state: &mut State, change: Change) -> Outcome {
     apply(

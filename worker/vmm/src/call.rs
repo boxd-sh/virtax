@@ -18,6 +18,23 @@ const MOST_MESSAGE: usize = virtax_program::LARGEST_CALL_MESSAGE;
 
 pub const PORT: u32 = 7410;
 const FRAME: u32 = 256 * 1024;
+/// The vmm's windows of a connection to init: what one stream may leave
+/// unread at the vmm, and the whole connection as every stream's share at
+/// once (init takes at most virtax_init_proto::windows::STREAMS, held by a
+/// test), so that what a caller leaves unread of one call's answers never
+/// holds another call's (public 3186). Smaller than init's own: what the vmm
+/// holds is the host's memory, in no cgroup of the machine's, so a guest that
+/// writes fast into every call while their readers are slow puts at most
+/// 256 MiB in one vmm. As fast out of a call as before it (bulk out of one
+/// exec), where 128 KiB was slower.
+const STREAM_WINDOW: u32 = 256 << 10;
+const CONNECTION_WINDOW: u32 = STREAM_WINDOW * (CALLS as u32 + 1);
+/// The most calls open on one connection to init at once: one more waits
+/// until one of them ends ([`call_held`]). Init takes one stream more than
+/// this, for the watch's ask whether it is there, which so always has a
+/// stream however many calls are open (init's virtax_init_proto::windows,
+/// held equal by a test).
+const CALLS: usize = 1024;
 
 pub type Answers = Pin<Box<dyn Stream<Item = Result<Characters, Status>> + Send>>;
 
@@ -80,53 +97,95 @@ const ALIVE: &str = "/virtax.init.Init/Alive";
 /// The ask of how the machine's command ends ([`ENDED`]).
 pub const ENDED: &str = "/virtax.init.Init/Ended";
 
-/// Whether a call is made on a connection of its own: the ask of how the
-/// machine's command ends waits up to half a minute and is answered then,
-/// whatever became of the machine meanwhile. After a carry-on (a point's
-/// copy, a wake, a move) the connection a call had is reset at init's first
-/// byte on it, and every call on it with it; so that ask's answer is
-/// written on no connection another call holds, and the calls on the other
-/// see only what they themselves write.
-pub fn on_its_own(method: &str) -> bool {
-    method == ENDED
+/// The machine's own beginning, stop and hooks, and the check and replace of
+/// its init library: short calls with no input, on which the machine's start,
+/// its clean end and its upgrade hang.
+const OWN: [&str; 5] = [
+    "/virtax.init.Init/Begin",
+    "/virtax.init.Init/Stop",
+    "/virtax.init.Init/Told",
+    "/virtax.init.Root/Which",
+    "/virtax.init.Root/Replace",
+];
+
+/// Which connection to init a call is made on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The ask of how the machine's command ends, on a connection of its
+    /// own: it waits up to half a minute and is answered then, whatever
+    /// became of the machine meanwhile. After a carry-on (a point's copy, a
+    /// wake, a move) the connection a call had is reset at init's first
+    /// byte on it, and every call on it with it; so that ask's answer is
+    /// written on no connection another call holds, and the calls on the
+    /// other see only what they themselves write.
+    Ended,
+    /// The machine's beginning, stop, hooks and library check ([`OWN`]), on
+    /// a connection no other call shares, so that what another call leaves
+    /// on its connection, or how many calls are open on it, never keeps them
+    /// from init: a stop always reaches it, and an upgrade's check never
+    /// waits behind open calls (public 3186).
+    Own,
+    /// Every other call, on one connection they share.
+    Calls,
 }
 
-/// The connections to init a run's calls are made on: one for the ask of
-/// how the machine's command ends ([`on_its_own`]), one every other call
-/// shares; each opened when first needed, and again after it broke.
+/// The connection `method` is called on.
+pub fn kind(method: &str) -> Kind {
+    match method {
+        ENDED => Kind::Ended,
+        method if OWN.contains(&method) => Kind::Own,
+        _ => Kind::Calls,
+    }
+}
+
+/// The connections to init a run's calls are made on, one of each [`Kind`];
+/// each opened when first needed, and again after it broke.
 #[derive(Default)]
 pub struct Connections {
     calls: Option<(u64, Watched)>,
+    own: Option<(u64, Watched)>,
     ended: Option<(u64, Watched)>,
 }
 
 impl Connections {
-    fn kept(&mut self, own: bool) -> &mut Option<(u64, Watched)> {
-        match own {
-            true => &mut self.ended,
-            false => &mut self.calls,
+    fn kept(&mut self, kind: Kind) -> &mut Option<(u64, Watched)> {
+        match kind {
+            Kind::Ended => &mut self.ended,
+            Kind::Own => &mut self.own,
+            Kind::Calls => &mut self.calls,
         }
     }
 
     /// The connection a call of run `run` is made on, opened by `open` when
     /// there is none for this run.
-    pub fn of(&mut self, own: bool, run: u64, open: impl FnOnce() -> Watched) -> Channel {
-        let kept = self.kept(own);
+    pub fn of(&mut self, kind: Kind, run: u64, open: impl FnOnce() -> Watched) -> Channel {
+        self.held(kind, run, open).0
+    }
+
+    /// [`Connections::of`], with the calls the connection may still carry,
+    /// for [`call_held`].
+    pub fn held(
+        &mut self,
+        kind: Kind,
+        run: u64,
+        open: impl FnOnce() -> Watched,
+    ) -> (Channel, std::sync::Arc<tokio::sync::Semaphore>) {
+        let kept = self.kept(kind);
         match kept {
-            Some((of, watched)) if *of == run => watched.channel.clone(),
+            Some((of, watched)) if *of == run => (watched.channel.clone(), watched.permits()),
             _ => {
                 let watched = open();
-                let channel = watched.channel.clone();
+                let held = (watched.channel.clone(), watched.permits());
                 *kept = Some((run, watched));
-                channel
+                held
             }
         }
     }
 
     /// A call of run `run` found its connection broken: the next is made on
     /// a new one. Whether it was this run's to let go.
-    pub fn broke(&mut self, own: bool, run: u64) -> bool {
-        let kept = self.kept(own);
+    pub fn broke(&mut self, kind: Kind, run: u64) -> bool {
+        let kept = self.kept(kind);
         let ours = kept.as_ref().is_some_and(|(of, _)| *of == run);
         if ours {
             *kept = None;
@@ -139,7 +198,17 @@ impl Connections {
 /// let go.
 pub struct Watched {
     channel: Channel,
+    /// The calls the connection may still carry ([`CALLS`]).
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
     _watch: tokio_util::sync::DropGuard,
+}
+
+/// A connection let go closes its permits: a call waiting for one fails at
+/// once, never left to go on over a connection with no watch.
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.permits.close();
+    }
 }
 
 impl Watched {
@@ -147,10 +216,16 @@ impl Watched {
         self.channel.clone()
     }
 
+    /// The calls the connection may still carry, for [`call_held`].
+    pub fn permits(&self) -> std::sync::Arc<tokio::sync::Semaphore> {
+        std::sync::Arc::clone(&self.permits)
+    }
+
     /// A connection kept with no watch, as a test's own to an init it runs.
     pub fn unwatched(channel: Channel) -> Self {
         Self {
             channel,
+            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(CALLS)),
             _watch: tokio_util::sync::CancellationToken::new().drop_guard(),
         }
     }
@@ -190,28 +265,45 @@ fn watched<T>(
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let endpoint = Endpoint::from_static("http://machine")
+        .max_frame_size(FRAME)
+        // What a caller leaves unread of a call's answers holds only that
+        // call's share of the connection, never another call's.
+        .initial_stream_window_size(STREAM_WINDOW)
+        .initial_connection_window_size(CONNECTION_WINDOW);
+    watched_with(connect, paused, endpoint)
+}
+
+/// [`watched`] over `endpoint`: a test's, to see what the windows do.
+fn watched_with<T>(
+    connect: impl Fn() -> Opened<T> + Clone + Send + 'static,
+    paused: tokio::sync::watch::Receiver<bool>,
+    endpoint: Endpoint,
+) -> Watched
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let current = std::sync::Arc::new(std::sync::Mutex::new(Current::default()));
     let opening = std::sync::Arc::clone(&current);
-    let channel = Endpoint::from_static("http://machine")
-        .max_frame_size(FRAME)
-        .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
-            let connect = connect.clone();
-            let opening = std::sync::Arc::clone(&opening);
-            async move {
-                let stream = connect().await?;
-                let cut = tokio_util::sync::CancellationToken::new();
-                let heard = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-                *lock(&opening) = Current {
-                    cut: Some(cut.clone()),
-                    heard: std::sync::Arc::clone(&heard),
-                };
-                Ok::<_, std::io::Error>(TokioIo::new(Cuttable::new(stream, cut, heard)))
-            }
-        }));
+    let channel = endpoint.connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
+        let connect = connect.clone();
+        let opening = std::sync::Arc::clone(&opening);
+        async move {
+            let stream = connect().await?;
+            let cut = tokio_util::sync::CancellationToken::new();
+            let heard = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            *lock(&opening) = Current {
+                cut: Some(cut.clone()),
+                heard: std::sync::Arc::clone(&heard),
+            };
+            Ok::<_, std::io::Error>(TokioIo::new(Cuttable::new(stream, cut, heard)))
+        }
+    }));
     let retired = tokio_util::sync::CancellationToken::new();
     tokio::spawn(watch(channel.clone(), paused, current, retired.clone()));
     Watched {
         channel,
+        permits: std::sync::Arc::new(tokio::sync::Semaphore::new(CALLS)),
         _watch: retired.drop_guard(),
     }
 }
@@ -302,11 +394,10 @@ async fn watch(
 }
 
 /// Asks init a method none has: any answer is a sign that it is there. The
-/// ask is a stream of its own on the connection, so this relies on init
-/// setting no limit on the streams it takes at once (it sets none, nor does
-/// tonic's server by default): were one set, a machine with that many calls
-/// open would have its ask wait behind them, and its connection cut for a
-/// silence that is only its being busy.
+/// ask is a stream of its own on the connection, so it relies on init taking
+/// one stream more than the vmm ever opens for calls ([`CALLS`], held by
+/// [`call_held`]): however many calls are open, the ask has a stream, and a
+/// connection is never cut for a silence that is only its being busy.
 async fn alive(channel: Channel) {
     let mut grpc = tonic::client::Grpc::new(channel);
     if grpc.ready().await.is_err() {
@@ -430,6 +521,72 @@ pub async fn call(
     call_with_parent(channel, said, None).await
 }
 
+/// Why a call waiting for a connection's permit failed: the connection was
+/// let go before the call was made.
+#[derive(Debug)]
+struct LetGo;
+
+impl std::fmt::Display for LetGo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the connection to init this call waited for was let go before it was made")
+    }
+}
+
+impl std::error::Error for LetGo {}
+
+/// Whether `status` is [`call_held`]'s failure of a call that waited for a
+/// connection let go: no break of the connection the next call opens.
+pub fn let_go(status: &Status) -> bool {
+    std::error::Error::source(status).is_some_and(|source| source.is::<LetGo>())
+}
+
+/// Whether a call failed because its connection to init did, not because
+/// init answered it so: only then is the connection let go, for the next
+/// call to open a new one. A failure of the connection itself carries its
+/// cause, the transport's own error, as its source. A status init answered
+/// (the machine not begun, a write cut short, the machine stopping) carries
+/// none, whatever its code, and holds no other call; nor is a call that
+/// waited for a connection let go ([`let_go`]) a failure of the next one.
+pub fn failed_connection(status: &Status) -> bool {
+    !let_go(status)
+        && std::error::Error::source(status).is_some()
+        && matches!(
+            status.code(),
+            tonic::Code::Unavailable | tonic::Code::Cancelled | tonic::Code::Unknown
+        )
+}
+
+/// [`call_with_parent`] on a connection that carries at most [`CALLS`] at
+/// once: the call waits, holding nothing but its own task, until one of
+/// `permits` is free, and holds it until its answers end or are let go.
+pub async fn call_held(
+    channel: Channel,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    said: impl Stream<Item = Result<CallRequest, Status>> + Send + 'static,
+    parent: Option<opentelemetry::Context>,
+) -> Result<Response<Answers>, Status> {
+    // The permits are closed once the connection is let go (a break, a new
+    // run): a call that waited for one fails then rather than going on over a
+    // connection nothing watches, answered as the calls open on it are when
+    // it breaks. It was never made, so it is no break of the connection the
+    // next call opens ([`let_go`]); the vmm's own words go to its log.
+    let permit = permits.acquire_owned().await.map_err(|_| {
+        tracing::info!(
+            "a call waited for the connection to init, which was let go before it was made"
+        );
+        let mut status = Status::unavailable("init in the machine does not answer");
+        status.set_source(std::sync::Arc::new(LetGo));
+        status
+    })?;
+    let (metadata, answers, extensions) =
+        call_with_parent(channel, said, parent).await?.into_parts();
+    let answers: Answers = Box::pin(answers.map(move |answer| {
+        let _held = &permit;
+        answer
+    }));
+    Ok(Response::from_parts(metadata, answers, extensions))
+}
+
 pub async fn call_with_parent(
     channel: Channel,
     said: impl Stream<Item = Result<CallRequest, Status>> + Send + 'static,
@@ -486,7 +643,9 @@ pub async fn call_with_parent(
             .max_decoding_message_size(MOST_MESSAGE)
             .max_encoding_message_size(MOST_MESSAGE);
         client.ready().await.map_err(|error| {
-            Status::unavailable(format!("the machine cannot be reached: {error}"))
+            let mut status = Status::unavailable(format!("the machine cannot be reached: {error}"));
+            status.set_source(std::sync::Arc::new(error));
+            status
         })?;
         let (metadata, answers, _) = client
             .streaming(tonic::Request::new(messages), path, FailingCodec(Raw))
@@ -534,20 +693,29 @@ pub async fn call_with_parent(
 mod tests {
     use super::*;
 
-    /// The ask of how the machine's command ends is made on a connection of
-    /// its own, every other call on one they share; each is kept for its
-    /// run, and the ended ask's, once it broke, is opened again for the next
-    /// ask while the other calls keep theirs.
+    /// The ask of how the machine's command ends, and the machine's own
+    /// beginning, stop and hooks, are each made on a connection of their
+    /// own, every other call on one they share; each is kept for its run,
+    /// and one that broke is opened again for its next call while the
+    /// others keep theirs (public 3186: a stop never waits behind an exec).
     #[tokio::test]
-    async fn the_ended_ask_has_a_connection_of_its_own_opened_again_once_it_broke() {
-        assert!(on_its_own(ENDED));
+    async fn the_ended_ask_and_the_machine_s_own_calls_have_connections_of_their_own() {
+        assert_eq!(kind(ENDED), Kind::Ended);
+        for own in [
+            "/virtax.init.Init/Begin",
+            "/virtax.init.Init/Stop",
+            "/virtax.init.Init/Told",
+            "/virtax.init.Root/Which",
+            "/virtax.init.Root/Replace",
+        ] {
+            assert_eq!(kind(own), Kind::Own, "{own}");
+        }
         for other in [
             "/virtax.init.Init/Exec",
-            "/virtax.init.Init/Begin",
             "/virtax.init.Init/Tunnel",
             "/virtax.files.Files/Write",
         ] {
-            assert!(!on_its_own(other), "{other}");
+            assert_eq!(kind(other), Kind::Calls, "{other}");
         }
         let opened = std::cell::Cell::new(0);
         let open = || {
@@ -555,31 +723,55 @@ mod tests {
             Watched::unwatched(Endpoint::from_static("http://machine").connect_lazy())
         };
         let mut connections = Connections::default();
-        connections.of(on_its_own("/virtax.init.Init/Exec"), 1, open);
-        connections.of(on_its_own(ENDED), 1, open);
+        connections.of(kind("/virtax.init.Init/Exec"), 1, open);
+        connections.of(kind(ENDED), 1, open);
+        connections.of(kind("/virtax.init.Init/Stop"), 1, open);
         assert_eq!(
             opened.get(),
-            2,
-            "two connections: the ended ask's and the others'"
+            3,
+            "three connections: the ended ask's, the machine's own, the others'"
         );
-        connections.of(on_its_own("/virtax.files.Files/Write"), 1, open);
-        connections.of(on_its_own(ENDED), 1, open);
-        assert_eq!(opened.get(), 2, "each kept for its run");
+        connections.of(kind("/virtax.files.Files/Write"), 1, open);
+        connections.of(kind(ENDED), 1, open);
+        connections.of(kind("/virtax.init.Init/Begin"), 1, open);
+        assert_eq!(opened.get(), 3, "each kept for its run");
         assert!(
-            !connections.broke(true, 0),
+            !connections.broke(Kind::Ended, 0),
             "another run's breaking lets nothing go"
         );
         assert!(
-            connections.broke(true, 1),
+            connections.broke(Kind::Ended, 1),
             "the ended ask's connection broke"
         );
-        connections.of(on_its_own(ENDED), 1, open);
-        assert_eq!(opened.get(), 3, "opened again for the next ask");
-        connections.of(on_its_own("/virtax.init.Init/Exec"), 1, open);
-        assert_eq!(opened.get(), 3, "the other calls keep theirs");
-        connections.of(false, 2, open);
-        connections.of(true, 2, open);
-        assert_eq!(opened.get(), 5, "a new run opens both again");
+        connections.of(kind(ENDED), 1, open);
+        assert_eq!(opened.get(), 4, "opened again for the next ask");
+        connections.of(kind("/virtax.init.Init/Exec"), 1, open);
+        connections.of(kind("/virtax.init.Init/Told"), 1, open);
+        assert_eq!(opened.get(), 4, "the other calls keep theirs");
+        connections.of(Kind::Calls, 2, open);
+        connections.of(Kind::Own, 2, open);
+        connections.of(Kind::Ended, 2, open);
+        assert_eq!(opened.get(), 7, "a new run opens each again");
+    }
+
+    /// At each end the connection's window holds every stream's share at
+    /// once, for as many streams as init takes: so no stream left unread
+    /// holds another's, at the vmm or in init.
+    #[test]
+    fn each_end_s_connection_window_holds_every_stream_s_share() {
+        use virtax_init_proto::windows;
+        assert_eq!(
+            CALLS + 1,
+            windows::STREAMS as usize,
+            "init takes the vmm's calls and its ask"
+        );
+        assert!(
+            u64::from(CONNECTION_WINDOW) >= u64::from(windows::STREAMS) * u64::from(STREAM_WINDOW)
+        );
+        assert!(
+            u64::from(windows::CONNECTION)
+                >= u64::from(windows::STREAMS) * u64::from(windows::STREAM)
+        );
     }
 
     #[test]
@@ -834,7 +1026,7 @@ mod paused_tests {
 
     /// Init in memory, behind an IO that stands still, neither reading nor
     /// writing, while `frozen` says so: as a paused machine's init does.
-    struct Frozen {
+    pub(super) struct Frozen {
         inner: tokio::io::DuplexStream,
         frozen: tokio::sync::watch::Receiver<bool>,
         thawed: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
@@ -908,6 +1100,19 @@ mod paused_tests {
             cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<std::io::Result<()>> {
             Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// `inner` as init's end of a connection, standing still while `frozen`
+    /// says so.
+    pub(super) fn still(
+        inner: tokio::io::DuplexStream,
+        frozen: tokio::sync::watch::Receiver<bool>,
+    ) -> Frozen {
+        Frozen {
+            inner,
+            frozen,
+            thawed: None,
         }
     }
 
@@ -1113,5 +1318,404 @@ mod paused_tests {
             "cut within the silence and two asks of running time"
         );
         assert!(open.await.expect("the call ends").is_err());
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    //! Public 3186: a connection to init carries at most [`CALLS`] calls, and
+    //! the watch's ask always has a stream beside them; what one call leaves
+    //! unread of its answers holds no other call.
+
+    use std::convert::Infallible;
+    use std::future::Ready;
+    use std::task::{Context, Poll};
+
+    use tonic::codegen::http;
+
+    use super::*;
+
+    /// A call whose answer never ends: it stays open.
+    const HOLD: &str = "/virtax.init.Init/Hold";
+    /// A call answered 2 MiB in messages of 256 KiB: more than a stream's
+    /// window at the vmm.
+    const MUCH: &str = "/virtax.init.Init/Much";
+    /// A call init refuses as unavailable, as it refuses a file's call into a
+    /// machine that has not begun.
+    const REFUSED: &str = "/virtax.init.Init/Refused";
+
+    /// An answer's body: nothing, for good, or `left` messages of 256 KiB.
+    struct Answer {
+        left: Option<usize>,
+    }
+
+    impl http_body::Body for Answer {
+        type Data = Bytes;
+        type Error = Status;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Bytes>, Status>>> {
+            match self.left {
+                None => Poll::Pending,
+                Some(0) => {
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                    self.left = Some(usize::MAX);
+                    Poll::Ready(Some(Ok(http_body::Frame::trailers(trailers))))
+                }
+                Some(usize::MAX) => Poll::Ready(None),
+                Some(left) => {
+                    self.left = Some(left - 1);
+                    let length = 256 * 1024;
+                    let mut message = vec![0u8; 5 + length];
+                    message[1..5]
+                        .copy_from_slice(&u32::try_from(length).unwrap_or(0).to_be_bytes());
+                    Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from(message)))))
+                }
+            }
+        }
+    }
+
+    /// Init in memory as these tests have it: [`HOLD`], [`MUCH`], and
+    /// unimplemented for anything else, as the watch's ask is answered.
+    #[derive(Clone)]
+    struct Init;
+
+    impl tonic::server::NamedService for Init {
+        const NAME: &'static str = "virtax.init.Init";
+    }
+
+    impl tower::Service<http::Request<tonic::body::Body>> for Init {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = Infallible;
+        type Future = Ready<Result<Self::Response, Infallible>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
+            let left = match request.uri().path() {
+                HOLD => Some(None),
+                MUCH => Some(Some(8)),
+                _ => None,
+            };
+            if request.uri().path() == REFUSED {
+                let refused = http::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .header("grpc-status", "14")
+                    .header("grpc-message", "the machine has not begun")
+                    .body(tonic::body::Body::empty());
+                return std::future::ready(Ok(refused.unwrap_or_default()));
+            }
+            let answer = match left {
+                Some(left) => http::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .body(tonic::body::Body::new(Answer { left })),
+                None => http::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .header("grpc-status", "12")
+                    .body(tonic::body::Body::empty()),
+            };
+            std::future::ready(Ok(answer.unwrap_or_default()))
+        }
+    }
+
+    /// A machine running this init, served as init serves: its stream bound
+    /// and windows. `windowed`: the vmm's own windows on its connection, as
+    /// built, or none, the client's defaults.
+    fn machine(windowed: bool) -> Watched {
+        use virtax_init_proto::windows;
+        let (ours, theirs) = tokio::io::duplex(8 << 20);
+        let never = tokio::sync::watch::Sender::new(false);
+        let theirs = paused_tests::still(theirs, never.subscribe());
+        std::mem::forget(never);
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .initial_stream_window_size(windows::STREAM)
+                .initial_connection_window_size(windows::CONNECTION)
+                .max_concurrent_streams(windows::STREAMS)
+                .add_service(Init)
+                .add_service(virtax_init_proto::init::root_server::RootServer::new(
+                    tests::Long(3),
+                ))
+                .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(theirs))),
+        );
+        let ours = std::sync::Arc::new(std::sync::Mutex::new(Some(ours)));
+        let connect = move || {
+            let taken = lock(&ours).take();
+            let opened: Opened<tokio::io::DuplexStream> = Box::pin(async move {
+                taken.ok_or_else(|| std::io::Error::other("one connection only"))
+            });
+            opened
+        };
+        match windowed {
+            true => watched(connect, running()),
+            false => watched_with(connect, running(), Endpoint::from_static("http://machine")),
+        }
+    }
+
+    fn asked(method: &str) -> impl Stream<Item = Result<CallRequest, Status>> + Send + 'static {
+        tokio_stream::once(Ok(CallRequest {
+            method: method.into(),
+            said: None,
+        }))
+    }
+
+    /// 1,024 calls open for 90 s, longer than a silent init is given, are all
+    /// kept, and a 1,025th waits, and is answered once one of them ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_s_most_calls_are_kept_and_one_more_waits_for_one_to_end() {
+        let watched = machine(true);
+        let mut open = Vec::new();
+        for _ in 0..CALLS {
+            let answers = call_held(watched.channel(), watched.permits(), asked(HOLD), None)
+                .await
+                .expect("the call opens")
+                .into_inner();
+            open.push(answers);
+        }
+        // Longer than the minute after which a silent init's connection is
+        // cut: the watch's ask is answered all along, beside the calls.
+        tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+        let next = tokio::spawn(call_held(
+            watched.channel(),
+            watched.permits(),
+            asked(MUCH),
+            None,
+        ));
+        tokio::time::sleep(PING).await;
+        assert!(
+            !next.is_finished(),
+            "one more waits while the most are open"
+        );
+        drop(open.pop());
+        let mut answers = tokio::time::timeout(PING, next)
+            .await
+            .expect("answered once one ends")
+            .expect("the call's task")
+            .expect("one more is answered once one ends")
+            .into_inner();
+        let mut came = 0;
+        while let Some(answer) = answers.next().await {
+            came += answer.expect("an answer").bytes.len();
+        }
+        assert_eq!(came, 8 * 256 * 1024);
+        for kept in &mut open {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(1), kept.next())
+                    .await
+                    .is_err(),
+                "a call open across the asks ended"
+            );
+        }
+    }
+
+    /// A machine with every call of its shared connection open still has
+    /// its init library checked: the check goes on the machine's own.
+    #[tokio::test]
+    async fn the_library_is_checked_with_every_call_of_the_shared_connection_open() {
+        use prost::Message;
+        let mut connections = Connections::default();
+        let (calls, permits) = connections.held(kind(HOLD), 1, || machine(true));
+        let taken = std::sync::Arc::clone(&permits)
+            .acquire_many_owned(u32::try_from(CALLS).unwrap_or(u32::MAX))
+            .await
+            .expect("every call of the shared connection");
+        let which = "/virtax.init.Root/Which";
+        let (own, own_permits) = connections.held(kind(which), 1, || machine(true));
+        let said = tokio_stream::once(Ok(CallRequest {
+            method: which.into(),
+            said: Some(Characters {
+                bytes: virtax_init_proto::init::WhichRequest {}.encode_to_vec(),
+            }),
+        }));
+        let mut answers = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            call_held(own, own_permits, said, None),
+        )
+        .await
+        .expect("the check does not wait behind the shared connection's calls")
+        .expect("init answers which library it runs")
+        .into_inner();
+        let mut bytes = Vec::new();
+        while let Some(answer) = answers.next().await {
+            bytes.extend(answer.expect("an answer").bytes);
+        }
+        let answered =
+            virtax_init_proto::init::WhichAnswer::decode(bytes.as_slice()).expect("an answer");
+        assert_eq!(answered.library, "lll");
+        drop((taken, calls));
+    }
+
+    /// A call waiting for a permit of a connection that is let go fails at
+    /// once, in words that are no break, and the next connection is new and
+    /// whole: nothing goes on over the old one outside its watch.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_waiting_on_a_connection_let_go_fails_and_the_next_is_whole() {
+        let mut connections = Connections::default();
+        let (channel, permits) = connections.held(Kind::Calls, 1, || machine(true));
+        let mut open = Vec::new();
+        for _ in 0..CALLS {
+            open.push(
+                call_held(
+                    channel.clone(),
+                    std::sync::Arc::clone(&permits),
+                    asked(HOLD),
+                    None,
+                )
+                .await
+                .expect("the call opens")
+                .into_inner(),
+            );
+        }
+        let waiting = tokio::spawn(call_held(
+            channel.clone(),
+            std::sync::Arc::clone(&permits),
+            asked(MUCH),
+            None,
+        ));
+        tokio::time::sleep(PING).await;
+        assert!(!waiting.is_finished(), "it waits for a permit");
+        assert!(
+            connections.broke(Kind::Calls, 1),
+            "the connection is let go"
+        );
+        let Err(failed) = tokio::time::timeout(PING, waiting)
+            .await
+            .expect("the waiter ends at once")
+            .expect("its task")
+        else {
+            panic!("the waiter's call is made on a connection let go");
+        };
+        assert_eq!(
+            failed.code(),
+            tonic::Code::Unavailable,
+            "answered as the calls open on that connection are when it breaks: {failed}"
+        );
+        assert_eq!(failed.message(), "init in the machine does not answer");
+        assert!(let_go(&failed), "known for what it is");
+        assert!(
+            !failed_connection(&failed),
+            "so the connection the next call opens is kept, not let go for it"
+        );
+        let (next, next_permits) = connections.held(Kind::Calls, 1, || machine(true));
+        assert_eq!(
+            next_permits.available_permits(),
+            CALLS,
+            "the next connection is whole"
+        );
+        let mut answers = call_held(next, next_permits, asked(MUCH), None)
+            .await
+            .expect("a call on the next connection")
+            .into_inner();
+        let mut came = 0;
+        while let Some(answer) = answers.next().await {
+            came += answer.expect("an answer").bytes.len();
+        }
+        assert_eq!(came, 8 * 256 * 1024);
+        drop(open);
+    }
+
+    /// A call init answers unavailable is no failure of its connection: the
+    /// connection and the calls open on it go on as they were. A connection
+    /// that cannot be made is one.
+    #[tokio::test]
+    async fn a_status_init_answers_is_no_failure_of_the_connection() {
+        let watched = machine(true);
+        let mut open = call_held(watched.channel(), watched.permits(), asked(HOLD), None)
+            .await
+            .expect("a call opens")
+            .into_inner();
+        let Err(refused) =
+            call_held(watched.channel(), watched.permits(), asked(REFUSED), None).await
+        else {
+            panic!("init refuses the call");
+        };
+        assert_eq!(refused.code(), tonic::Code::Unavailable);
+        assert!(
+            !failed_connection(&refused),
+            "init's own answer: {refused:?}"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), open.next())
+                .await
+                .is_err(),
+            "the call open beside it goes on"
+        );
+        let mut answers = call_held(watched.channel(), watched.permits(), asked(MUCH), None)
+            .await
+            .expect("the connection still carries calls")
+            .into_inner();
+        let mut came = 0;
+        while let Some(answer) = answers.next().await {
+            came += answer.expect("an answer").bytes.len();
+        }
+        assert_eq!(came, 8 * 256 * 1024);
+
+        let unreachable = watched_with(
+            || {
+                let opened: Opened<tokio::io::DuplexStream> =
+                    Box::pin(async { Err(std::io::Error::other("nothing listens")) });
+                opened
+            },
+            running(),
+            Endpoint::from_static("http://machine"),
+        );
+        let Err(failed) = call_held(
+            unreachable.channel(),
+            unreachable.permits(),
+            asked(HOLD),
+            None,
+        )
+        .await
+        else {
+            panic!("a call on a connection that cannot be made fails");
+        };
+        assert!(
+            failed_connection(&failed),
+            "the connection's own failure: {failed:?}"
+        );
+    }
+
+    /// Calls whose answers nobody reads, more of them than a stream's window
+    /// each, hold no other call: another on the same connection is answered.
+    #[tokio::test]
+    async fn answers_nobody_reads_hold_no_other_call_on_the_connection() {
+        answers_nobody_reads(true).await;
+    }
+
+    async fn answers_nobody_reads(windowed: bool) {
+        let watched = machine(windowed);
+        let mut unread = Vec::new();
+        for _ in 0..8 {
+            unread.push(
+                call_held(watched.channel(), watched.permits(), asked(MUCH), None)
+                    .await
+                    .expect("the call opens"),
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let mut answers = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            call_held(watched.channel(), watched.permits(), asked(MUCH), None),
+        )
+        .await
+        .expect("another call opens")
+        .expect("another call is answered")
+        .into_inner();
+        let came = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut came = 0;
+            while let Some(answer) = answers.next().await {
+                came += answer.expect("an answer").bytes.len();
+            }
+            came
+        })
+        .await
+        .expect("another call's answers come though the others' are unread");
+        assert_eq!(came, 8 * 256 * 1024);
+        drop(unread);
     }
 }

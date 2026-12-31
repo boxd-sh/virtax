@@ -44,8 +44,11 @@ pub fn send(ctx: &TcContext, frame: Frame, config: &Config, vni: u32, destinatio
     let Some(ethernet) = frame.ethernet() else {
         return Decision::Drop(Reason::Short).conclude(ctx, config);
     };
-    ethernet.destination = way.router;
-    ethernet.source = fabric.router;
+    // Copied as two places that never overlap: an assignment from a map's
+    // value into the packet is a memmove to LLVM, whose backward copy from
+    // one byte before the packet's start a verifier from 7.4 refuses.
+    ethernet.destination.copy_from_slice(&way.router);
+    ethernet.source.copy_from_slice(&fabric.router);
     let endpoint = way.endpoint;
     // Under the number the route came under: a joined routed network's own.
     let wrapped_under = match way.vni {

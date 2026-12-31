@@ -105,7 +105,7 @@ fn zone(state: &mut State) {
         state,
         Change::CreateZone(proto::CreateZone {
             id: String::from("z-1"),
-            domain: String::from("staging.virtax.dev"),
+            domain: String::from("cluster.example.com"),
             ..Default::default()
         }),
     );
@@ -159,27 +159,27 @@ fn own_names_set_before_their_zone_get_their_records_when_it_is_made() {
     let mut state = cluster();
     own_names(
         &mut state,
-        "api.staging.virtax.dev",
-        "app.staging.virtax.dev",
+        "api.cluster.example.com",
+        "app.cluster.example.com",
     );
-    assert!(records(&state, "api.staging.virtax.dev").is_empty());
+    assert!(records(&state, "api.cluster.example.com").is_empty());
     zone(&mut state);
-    pointed(&state, "api.staging.virtax.dev");
-    pointed(&state, "app.staging.virtax.dev");
+    pointed(&state, "api.cluster.example.com");
+    pointed(&state, "app.cluster.example.com");
     delegated(&mut state);
     own_names(
         &mut state,
-        "api.staging.virtax.dev",
-        "app.staging.virtax.dev",
+        "api.cluster.example.com",
+        "app.cluster.example.com",
     );
-    pointed(&state, "api.staging.virtax.dev");
-    pointed(&state, "app.staging.virtax.dev");
+    pointed(&state, "api.cluster.example.com");
+    pointed(&state, "app.cluster.example.com");
 }
 
 #[test]
 fn a_host_made_before_its_zone_is_taken_into_it_when_it_is_made() {
     let mut state = cluster();
-    host(&mut state, "h-1", "www.staging.virtax.dev");
+    host(&mut state, "h-1", "www.cluster.example.com");
     assert!(matches!(first_host(&state).dns, Some(Dns::Owner(_))));
     zone(&mut state);
     assert_eq!(
@@ -188,20 +188,20 @@ fn a_host_made_before_its_zone_is_taken_into_it_when_it_is_made() {
             zone: String::from("z-1")
         }))
     );
-    pointed(&state, "www.staging.virtax.dev");
+    pointed(&state, "www.cluster.example.com");
     assert!(
         !first_host(&state).resolves,
         "the zone is not handed over yet"
     );
     delegated(&mut state);
-    pointed(&state, "www.staging.virtax.dev");
+    pointed(&state, "www.cluster.example.com");
     assert!(first_host(&state).resolves);
 }
 
 #[test]
 fn names_outside_a_zone_made_later_are_left_as_they_were() {
     let mut state = cluster();
-    own_names(&mut state, "api.other.dev", "app.staging.virtax.dev");
+    own_names(&mut state, "api.other.dev", "app.cluster.example.com");
     host(&mut state, "h-1", "www.other.dev");
     let before = first_host(&state).dns.clone();
     zone(&mut state);
@@ -209,7 +209,7 @@ fn names_outside_a_zone_made_later_are_left_as_they_were() {
     assert!(records(&state, "api.other.dev").is_empty());
     assert!(records(&state, "www.other.dev").is_empty());
     assert_eq!(first_host(&state).dns, before);
-    pointed(&state, "app.staging.virtax.dev");
+    pointed(&state, "app.cluster.example.com");
     assert_eq!(first_zone(&state).records.len(), 1);
 }
 

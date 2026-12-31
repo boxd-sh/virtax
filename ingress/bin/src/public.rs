@@ -574,16 +574,16 @@ mod tests {
         [[ranges]]
         name = "ports"
         use = "ports"
-        blocks = ["10.20.63.100/32", "10.20.63.102/32"]
-        held = [{ address = "10.20.63.100", by = "ingress-0" }, { address = "10.20.63.102", by = "ingress-1" }]
+        blocks = ["10.0.63.100/32", "10.0.63.102/32"]
+        held = [{ address = "10.0.63.100", by = "ingress-0" }, { address = "10.0.63.102", by = "ingress-1" }]
 
         [[workers]]
         name = "worker-1"
-        at = "10.20.63.21"
+        at = "10.0.63.21"
 
         [[ingresses]]
         name = "ingress-0"
-        at = "10.20.63.11"
+        at = "10.0.63.11"
 
         [[machines]]
         id = "mch_1"
@@ -592,19 +592,19 @@ mod tests {
         nets = [{ name = "eth0", network = "net_1", address = "10.0.0.2" }]
 
         [[ports]]
-        address = "10.20.63.100"
+        address = "10.0.63.100"
         port = 8080
         protocol = "tcp"
         to = { machine = "mch_1", net = "eth0", port = 80 }
         from = ["192.0.2.0/24"]
 
         [[ports]]
-        address = "10.20.63.100"
+        address = "10.0.63.100"
         port = 8081
         protocol = "udp"
 
         [[ports]]
-        address = "10.20.63.102"
+        address = "10.0.63.102"
         port = 8080
         protocol = "tcp"
         to = { machine = "mch_1", net = "eth0", port = 81 }
@@ -617,7 +617,7 @@ mod tests {
         assert_eq!(
             routes.public,
             vec![PublicRoute {
-                address: Ipv4Addr::new(10, 20, 63, 100),
+                address: Ipv4Addr::new(10, 0, 63, 100),
                 port: 8080,
                 protocol: Transport::Tcp,
                 to: Target {
@@ -636,7 +636,7 @@ mod tests {
                 address: Ipv4Addr::new(10, 0, 0, 2),
                 network: NetworkId::new("net_1"),
                 place: Place::On {
-                    worker: Ipv4Addr::new(10, 20, 63, 21)
+                    worker: Ipv4Addr::new(10, 0, 63, 21)
                 },
                 egress: Egress::Everything,
                 at: Position(12),
@@ -651,8 +651,8 @@ mod tests {
         [[ranges]]
         name = "hosts"
         use = "hosts"
-        blocks = ["203.0.113.7/32", "10.20.63.101/32"]
-        held = [{ address = "203.0.113.7", by = "ingress-0" }, { address = "10.20.63.101", by = "ingress-0" }]
+        blocks = ["203.0.113.7/32", "10.0.63.101/32"]
+        held = [{ address = "203.0.113.7", by = "ingress-0" }, { address = "10.0.63.101", by = "ingress-0" }]
 
         [[ranges]]
         name = "public"
@@ -663,7 +663,7 @@ mod tests {
 
         [[workers]]
         name = "worker-1"
-        at = "10.20.63.21"
+        at = "10.0.63.21"
 
         [[machines]]
         id = "mch_1"
@@ -733,7 +733,7 @@ mod tests {
         to = { machine = "mch_1", net = "eth0", port = 8080 }
 
         [[ports]]
-        address = "10.20.63.101"
+        address = "10.0.63.101"
         port = 20002
         protocol = "tcp"
         to = { machine = "mch_1", net = "eth0", port = 8080 }
@@ -763,7 +763,7 @@ mod tests {
             .map(|card| card.parse().unwrap())
             .collect();
         let settings = settings(
-            "10.20.63.11",
+            "10.0.63.11",
             "10.64.0.0/10",
             cards.clone(),
             PathBuf::from(virtax_network::PIN_DIRECTORY),

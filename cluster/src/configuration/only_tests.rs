@@ -16,10 +16,10 @@ node_key = "node"
     ))
 }
 
-const HOSTS: &str = r#"{ name = "web", use = "hosts", blocks = ["109.94.97.83/32"] },"#;
-const STAGING: &str = r#"{ name = "public", use = "ports", blocks = ["109.94.97.83/32"], only = [{ from = 20000, to = 29999 }, { from = 61000, to = 65535 }] },"#;
-const UNBOUNDED: &str = r#"{ name = "public", use = "ports", blocks = ["109.94.97.0/24"] },"#;
-const DNS: &str = r#"dns = { address = "109.94.97.83", name = "ns1.example.com" }"#;
+const HOSTS: &str = r#"{ name = "web", use = "hosts", blocks = ["192.0.2.83/32"] },"#;
+const STAGING: &str = r#"{ name = "public", use = "ports", blocks = ["192.0.2.83/32"], only = [{ from = 20000, to = 29999 }, { from = 61000, to = 65535 }] },"#;
+const UNBOUNDED: &str = r#"{ name = "public", use = "ports", blocks = ["192.0.2.0/24"] },"#;
+const DNS: &str = r#"dns = { address = "192.0.2.83", name = "ns1.example.com" }"#;
 
 #[test]
 fn the_staging_range_reads_and_starts_beside_hosts_and_dns() {
@@ -67,7 +67,7 @@ fn a_ports_range_on_the_address_of_this_nodes_dns_listener_must_name_its_ports()
         configuration.check(),
         Err(OnlyMissing {
             range: RangeName::from(String::from("public")),
-            sharer: Sharer::Dns(OutsideAddress::from(String::from("109.94.97.83"))),
+            sharer: Sharer::Dns(OutsideAddress::from(String::from("192.0.2.83"))),
         })
     );
 }

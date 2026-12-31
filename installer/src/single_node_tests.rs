@@ -79,9 +79,11 @@ fn the_single_node_s_network_runs_its_set_up_after_the_host_s_network_and_takes_
         "Type=oneshot",
         "RemainAfterExit=yes",
         "EnvironmentFile=/etc/virtax/single-node.env",
-        "ExecStart=/usr/local/bin/virtax-ingress single-node up $VIRTAX_SINGLE_NODE_ARGS",
-        "ExecReload=/usr/local/bin/virtax-ingress single-node up $VIRTAX_SINGLE_NODE_ARGS",
-        "ExecStop=/usr/local/bin/virtax-ingress single-node down $VIRTAX_SINGLE_NODE_ARGS",
+        "Environment=VIRTAX_SINGLE_NODE_DNS=",
+        "EnvironmentFile=-/etc/virtax/single-node-dns.env",
+        "ExecStart=/usr/local/bin/virtax-ingress single-node up $VIRTAX_SINGLE_NODE_ARGS $VIRTAX_SINGLE_NODE_DNS",
+        "ExecReload=/usr/local/bin/virtax-ingress single-node up $VIRTAX_SINGLE_NODE_ARGS $VIRTAX_SINGLE_NODE_DNS",
+        "ExecStop=/usr/local/bin/virtax-ingress single-node down $VIRTAX_SINGLE_NODE_ARGS $VIRTAX_SINGLE_NODE_DNS",
         "Before=docker.service",
         "WantedBy=multi-user.target",
     ] {
@@ -259,6 +261,60 @@ fn the_network_made_by_another_program_is_made_again_in_place_by_the_release_s()
         "the single node's network is made again by the release's program\n",
         "a record that names no program is made whole once"
     );
+}
+
+/// Whether the ingress node answers DNS on the host's address changes only what the host may listen on: told anew,
+/// the network is made again in place, never taken off under the nodes; and a record from before the file was read
+/// is the same as one that says there is none.
+#[cfg_attr(
+    windows,
+    ignore = "a Linux host's own script, run here by sh against stand-ins for its commands"
+)]
+#[test]
+fn whether_the_ingress_node_answers_dns_is_told_in_place() {
+    let (root, prefix) = host();
+    std::fs::write(
+        root.path().join("etc/virtax/single-node.env"),
+        "VIRTAX_SINGLE_NODE_ARGS=\"--card eth0\"\n",
+    )
+    .expect("env");
+    sh(&format!("{prefix}ensure_single_node"));
+    calls(root.path());
+    let record = root.path().join("var/lib/virtax/single-node.applied");
+    let lines = std::fs::read_to_string(&record).expect("the record");
+    let before: Vec<&str> = lines.lines().take(2).collect();
+    std::fs::write(&record, format!("{}\n", before.join("\n")))
+        .expect("an earlier installer's record");
+    assert_eq!(
+        sh(&format!("{prefix}ensure_single_node")),
+        "the single node's network is already up to date\n",
+        "an earlier record and no file of DNS: nothing to do"
+    );
+    calls(root.path());
+
+    let dns = root.path().join("etc/virtax/single-node-dns.env");
+    std::fs::write(&dns, "VIRTAX_SINGLE_NODE_DNS=\"--dns\"\n").expect("dns");
+    assert_eq!(
+        sh(&format!("{prefix}ensure_single_node")),
+        "the single node's network is made again in place, told anew whether the ingress node answers DNS\n"
+    );
+    assert_eq!(
+        calls(root.path()),
+        "enable virtax-single-node.service\nis-active --quiet virtax-single-node.service\nreload virtax-single-node.service\n",
+        "made again in place: never taken off under the nodes"
+    );
+    assert_eq!(
+        sh(&format!("{prefix}ensure_single_node")),
+        "the single node's network is already up to date\n"
+    );
+    calls(root.path());
+
+    std::fs::remove_file(&dns).expect("DNS no more");
+    assert_eq!(
+        sh(&format!("{prefix}ensure_single_node")),
+        "the single node's network is made again in place, told anew whether the ingress node answers DNS\n"
+    );
+    assert!(calls(root.path()).ends_with("reload virtax-single-node.service\n"));
 }
 
 /// How virtax-ingress.service stands on a host, as far as its program goes.

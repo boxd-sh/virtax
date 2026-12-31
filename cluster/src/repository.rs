@@ -384,6 +384,17 @@ impl Repository {
         (agreed, overrides.changes.clone())
     }
 
+    /// What `look` makes of this node's own changes still on their way,
+    /// read in place under their lock: nothing of them is copied, for a
+    /// caller on a busy path that needs a few of them.
+    pub fn with_own<T>(&self, look: impl FnOnce(&[Change]) -> T) -> T {
+        let overrides = self
+            .overrides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        look(&overrides.changes)
+    }
+
     /// The agreed state with this node's own changes on top, except the
     /// pool's that are not agreed yet, made as [`Repository::merged`] is from
     /// the changes that are not of the pool: the places it grants and gives

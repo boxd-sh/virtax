@@ -100,6 +100,10 @@ fn a_former_single_node_s_unit_is_stopped_before_its_file_is_removed() {
         .find("rm -fv -- /etc/virtax/single-node.env")
         .expect("the file is removed");
     assert!(stop < remove, "{said}");
+    let dns = said
+        .find("rm -f -- /etc/virtax/single-node-dns.env")
+        .expect("the file of DNS is removed too");
+    assert!(stop < dns, "{said}");
 }
 
 /// The mark is stale only where the run finds nothing of a single node: no host runs this state's keys and none holds

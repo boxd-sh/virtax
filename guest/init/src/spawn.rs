@@ -692,4 +692,74 @@ mod tests {
         let terminal = shell("true", Stdio::Terminal(pty.slave));
         assert_eq!(prepare(&terminal, None).own, [true; 3]);
     }
+
+    /// The machine's /dev/null, which every logged command is given as its
+    /// input, stays root's when a command of another user starts: given to
+    /// that user, it could change its mode for every process in the machine.
+    /// A file of root's stands for it here, mounted over /dev/null in a mount
+    /// namespace of the test's own, so that nothing of this host's is changed
+    /// whatever the code does.
+    #[test]
+    #[ignore = "run inside a mount namespace of its own by as_root_the_machine_s_dev_null_stays_root_s_when_a_command_of_another_user_starts"]
+    fn inside_the_machine_s_dev_null_stays_root_s() {
+        use std::os::unix::fs::MetadataExt;
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
+        let standing = tempfile::NamedTempFile::new().unwrap();
+        nix::mount::mount(
+            None::<&str>,
+            "/",
+            None::<&str>,
+            nix::mount::MsFlags::MS_REC | nix::mount::MsFlags::MS_PRIVATE,
+            None::<&str>,
+        )
+        .unwrap();
+        nix::mount::mount(
+            Some(standing.path()),
+            "/dev/null",
+            None::<&str>,
+            nix::mount::MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .unwrap();
+        let (_reading, output) = pipe().unwrap();
+        let (_errors_read, errors) = pipe().unwrap();
+        let mut plan = shell("true", Stdio::Logged { output, errors });
+        plan.identity = Identity {
+            uid: 65534,
+            gid: 65534,
+            groups: Vec::new(),
+        };
+        let started = command(&plan).unwrap();
+        let mut status = 0;
+        // SAFETY: waiting for the child this test started.
+        unsafe { libc::waitpid(started.pid, &raw mut status, 0) };
+        assert_eq!(Ending::of(status), Ending::Code(0), "the command ran");
+        let owner = std::fs::metadata(standing.path()).unwrap();
+        assert_eq!((owner.uid(), owner.gid()), (0, 0));
+    }
+
+    #[test]
+    #[ignore = "needs root: ./check runs it with sudo"]
+    fn as_root_the_machine_s_dev_null_stays_root_s_when_a_command_of_another_user_starts() {
+        let mut child =
+            crate::off_the_host::command("unshare", &[crate::off_the_host::Namespace::Mount])
+                .args(["--mount"])
+                .arg(std::env::current_exe().expect("the test's own program"))
+                .args([
+                    "--exact",
+                    "spawn::tests::inside_the_machine_s_dev_null_stays_root_s",
+                    "--ignored",
+                ])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("unshare runs");
+        let mut said = String::new();
+        std::io::Read::read_to_string(
+            child.stdout.as_mut().expect("the child's output"),
+            &mut said,
+        )
+        .expect("the child's output is read");
+        let _ = child.wait();
+        assert!(said.contains("test result: ok. 1 passed"), "{said}");
+    }
 }

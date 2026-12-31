@@ -41,6 +41,19 @@ const CONVERSATIONS: usize = 16;
 /// another machine's. Each waits on a socket of its own, on a port of the
 /// host's: 1,000 machines at this bound take 16,000 of its 28,232.
 const FORWARDED: usize = 16;
+/// The most of one machine's questions by UDP waiting for one of its own
+/// places to be free, beyond [`FORWARDED`]: 256 in hand at one moment, asked
+/// and waiting together. A waiting question holds its bytes (at most
+/// [`MOST_UDP`]: a longer one does not wait), a count and a task, so a
+/// machine's flood costs that machine under 1 MiB.
+/// More are answered at once as failed, and take nothing from another
+/// machine's.
+const WAITING: usize = 240;
+/// How long a question waits for one of its machine's places: under the 2.5 s
+/// after which musl's resolver asks again (glibc's at 5 s), so that a wait
+/// never meets its own second asking; a name server that takes 100 ms clears
+/// 256 through 16 places in 1.6 s.
+const WAIT_FOR_PLACE: Duration = Duration::from_secs(2);
 const BIND_AGAIN: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -72,6 +85,74 @@ pub struct Directory {
     /// The routed networks with a net of a machine on this worker: those
     /// whose names are answered here, each at its own device.
     here: BTreeSet<Vni>,
+    /// The cluster's zones, answered as its DNS listeners answer them.
+    zones: Zones,
+}
+
+/// The cluster's zones as the agreed state holds them, with the authority
+/// that answers for them: the same the ingress nodes' DNS listeners answer
+/// from, so that a machine and the outside are told the same.
+#[derive(Clone, Default)]
+struct Zones {
+    /// The zones as the agreed state holds them: a rebuild that finds them
+    /// so, and the rules as they were, keeps the authority already built.
+    rows: Arc<[virtax_cluster::proto::Zone]>,
+    held: Vec<virtax_zones::Zone>,
+    keyed: bool,
+    authority: Arc<Option<virtax_zones::Authority>>,
+}
+
+impl Zones {
+    /// The zones of `state`, the same `previous` (its authority shared, not
+    /// built again) when its zones and its rules are as `previous` found
+    /// them.
+    fn after(state: &virtax_cluster::state::State, previous: &Self) -> Self {
+        let table = state.table::<virtax_cluster::state::Zones>();
+        let keyed = virtax_cluster::rules::fifth(state);
+        if keyed == previous.keyed && table.in_order().eq(previous.rows.iter()) {
+            return previous.clone();
+        }
+        let rows: Arc<[virtax_cluster::proto::Zone]> = table.in_order().cloned().collect();
+        let held: Vec<virtax_zones::Zone> = rows
+            .iter()
+            .filter_map(|zone| match virtax_zones::Zone::from_proto(zone) {
+                Ok(zone) => Some(zone),
+                Err(error) => {
+                    tracing::warn!(zone = %zone.id, %error, "a zone the cluster holds is not answered here");
+                    None
+                }
+            })
+            .collect();
+        let authority =
+            (!held.is_empty()).then(|| virtax_zones::Authority::new(&held, None, keyed));
+        Self {
+            rows,
+            held,
+            keyed,
+            authority: Arc::new(authority),
+        }
+    }
+
+    fn authority(&self) -> Option<&virtax_zones::Authority> {
+        self.authority.as_ref().as_ref()
+    }
+}
+
+impl PartialEq for Zones {
+    fn eq(&self, other: &Self) -> bool {
+        self.keyed == other.keyed && self.held == other.held
+    }
+}
+
+impl Eq for Zones {}
+
+impl std::fmt::Debug for Zones {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Zones")
+            .field("zones", &self.held.len())
+            .field("keyed", &self.keyed)
+            .finish()
+    }
 }
 
 /// The name servers a net may itself reach on the DNS port, over UDP and
@@ -130,12 +211,23 @@ fn name(text: &str) -> Option<LowerName> {
 }
 
 impl Directory {
+    /// [`Directory::after`] none before.
+    #[cfg(test)]
+    pub fn new(state: &virtax_cluster::state::State, node: &str) -> Self {
+        Self::after(state, node, &Self::default())
+    }
+
     /// The names of every net, by the scope and the address each asks from,
     /// and the routed networks with a net on the worker `node`. A net whose
     /// scope cannot be read is no part of it. No net asks a name server of
     /// it until it is given the cluster's ([`Directory::with_name_servers`]).
-    pub fn new(state: &virtax_cluster::state::State, node: &str) -> Self {
-        let mut directory = Self::default();
+    /// Built after `previous`: the cluster's zones it holds are kept, not
+    /// parsed and built again, when `state`'s are as they were.
+    pub fn after(state: &virtax_cluster::state::State, node: &str, previous: &Self) -> Self {
+        let mut directory = Self {
+            zones: Zones::after(state, &previous.zones),
+            ..Self::default()
+        };
         for machine in state.taken_order::<virtax_cluster::state::Machines>() {
             let answering = answers(machine);
             let on_this_worker = machine.on.as_deref() == Some(node);
@@ -289,10 +381,35 @@ fn respond(
     if query.query_class() != DNSClass::IN {
         return elsewhere();
     }
-    let Some(addresses) =
-        whole(query.name().clone()).and_then(|asked| directory.named(network, &asked))
-    else {
-        return elsewhere();
+    let asked = whole(query.name().clone());
+    // A transfer of one of the cluster's zones is refused here, as its DNS
+    // listeners refuse it, and never leaves the host.
+    if matches!(query.query_type(), RecordType::AXFR | RecordType::IXFR)
+        && asked.as_ref().is_some_and(|asked| {
+            directory
+                .zones
+                .authority()
+                .is_some_and(|authority| authority.zone(asked).is_some())
+        })
+    {
+        return unasked(&request, ResponseCode::Refused);
+    }
+    // A net's name on the machine's own network first; then a name under
+    // one of the cluster's zones, as its DNS listeners answer it, but for one
+    // a zone not handed to the cluster lacks, which the name servers are
+    // asked, so that such a zone hides no public name.
+    let local = match asked
+        .as_ref()
+        .and_then(|asked| directory.named(network, asked))
+    {
+        Some(addresses) => Local::Net(addresses),
+        None => match asked
+            .as_ref()
+            .and_then(|asked| in_a_zone(directory, asked, query.query_type()))
+        {
+            Some(found) => Local::Zone(found),
+            None => return elsewhere(),
+        },
     };
     let mut response = Message::response(request.metadata.id, request.metadata.op_code);
     response.metadata = Metadata::response_from_request(&request.metadata);
@@ -313,14 +430,51 @@ fn respond(
             return encoded(&response, limit);
         }
     }
-    if matches!(query.query_type(), RecordType::A | RecordType::ANY) {
-        response.add_answers(
-            addresses.iter().map(|address| {
-                Record::from_rdata(query.name().clone(), TTL, RData::A(A(*address)))
-            }),
-        );
+    match local {
+        Local::Net(addresses) => {
+            if matches!(query.query_type(), RecordType::A | RecordType::ANY) {
+                response.add_answers(addresses.iter().map(|address| {
+                    Record::from_rdata(query.name().clone(), TTL, RData::A(A(*address)))
+                }));
+            }
+        }
+        Local::Zone(found) => {
+            response.metadata.response_code = found.code;
+            response.add_answers(found.answers);
+            response.add_authorities(found.authorities);
+            response.add_additionals(found.additionals);
+        }
     }
     encoded(&response, limit)
+}
+
+/// What a worker answers itself, of a machine's question.
+enum Local<'a> {
+    /// The addresses of a net of the machine's own network.
+    Net(&'a [Ipv4Addr]),
+    /// What one of the cluster's zones says.
+    Zone(virtax_zones::Found),
+}
+
+/// What one of the cluster's zones says of `asked`, as its DNS listeners
+/// answer it; none when no zone covers it, or when a zone not handed to the
+/// cluster does not have it.
+fn in_a_zone(
+    directory: &Directory,
+    asked: &LowerName,
+    kind: RecordType,
+) -> Option<virtax_zones::Found> {
+    let authority = directory.zones.authority()?;
+    let zone = authority.zone(asked)?;
+    match virtax_zones::answer(authority, asked, kind) {
+        virtax_zones::Answer::Authoritative(found)
+            if found.code == ResponseCode::NXDomain && !zone.delegated() =>
+        {
+            None
+        }
+        virtax_zones::Answer::Authoritative(found) => Some(found),
+        virtax_zones::Answer::Refused => None,
+    }
 }
 
 /// The answer for a name that is not of the net's own network, asked by a
@@ -538,14 +692,34 @@ struct Held {
     most: usize,
     ceiling: usize,
     holding: Mutex<Holding>,
+    /// How many questions were let in to be asked or to wait, for the tests
+    /// that count what a flood is given.
+    #[cfg(test)]
+    admitted: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Debug, Default)]
 struct Holding {
     by: HashMap<Asker, usize>,
     all: usize,
+    /// Each asker's questions waiting for one of its places, with what tells
+    /// them one of its own is free: no other asker's place wakes them.
+    waiting: HashMap<Asker, Waiters>,
+    /// The questions of all askers waiting: at most the ceiling, as places.
+    waiting_all: usize,
     /// When the log last said the ceiling was reached.
     said: Option<Instant>,
+    /// How many times each asker's waiting questions were woken, for the
+    /// tests that count it.
+    #[cfg(test)]
+    woken: HashMap<Asker, usize>,
+}
+
+/// One asker's waiting questions: how many, and what its freed places tell.
+#[derive(Debug)]
+struct Waiters {
+    count: usize,
+    freed: Arc<tokio::sync::Notify>,
 }
 
 /// How often at most the log says the resolver is at a ceiling.
@@ -557,6 +731,13 @@ struct Place {
     asker: Asker,
 }
 
+/// What a question is let in to: a place, a wait for one, or neither.
+enum Admitted {
+    Place(Place),
+    Wait(Waiting),
+    Refused,
+}
+
 impl Held {
     fn new(what: &'static str, most: usize, ceiling: usize) -> Arc<Self> {
         Arc::new(Self {
@@ -564,15 +745,74 @@ impl Held {
             most,
             ceiling,
             holding: Mutex::new(Holding::default()),
+            #[cfg(test)]
+            admitted: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// What `asker`'s question is let in to, judged at once under the lock
+    /// alone: a place when it holds fewer than its most and all askers fewer
+    /// than the ceiling; else, while it holds its most, a wait counted against
+    /// it, when it has fewer than `may_wait` waiting and all askers fewer than
+    /// the ceiling waiting; else neither.
+    fn admit(self: &Arc<Self>, asker: &Asker, may_wait: usize) -> Admitted {
+        let mut holding = self.holding.lock().unwrap_or_else(PoisonError::into_inner);
+        match self.taken_in(&mut holding, asker) {
+            Taken::Place(place) => return self.counted(Admitted::Place(place)),
+            Taken::AtTheCeiling => return Admitted::Refused,
+            Taken::AtItsMost => {}
+        }
+        if holding.waiting_all >= self.ceiling {
+            return Admitted::Refused;
+        }
+        let count = holding
+            .waiting
+            .get(asker)
+            .map_or(0, |waiters| waiters.count);
+        if count >= may_wait {
+            return Admitted::Refused;
+        }
+        let waiters = holding
+            .waiting
+            .entry(asker.clone())
+            .or_insert_with(|| Waiters {
+                count: 0,
+                freed: Arc::new(tokio::sync::Notify::new()),
+            });
+        waiters.count += 1;
+        let freed = Arc::clone(&waiters.freed);
+        holding.waiting_all += 1;
+        self.counted(Admitted::Wait(Waiting {
+            held: Arc::clone(self),
+            asker: asker.clone(),
+            freed,
+        }))
+    }
+
+    fn counted(&self, admitted: Admitted) -> Admitted {
+        #[cfg(test)]
+        self.admitted
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        admitted
     }
 
     /// A place for `asker`, or none when it holds its most or all askers
     /// together hold the ceiling.
     fn take(self: &Arc<Self>, asker: Asker) -> Option<Place> {
+        match self.taken(&asker) {
+            Taken::Place(place) => Some(place),
+            Taken::AtItsMost | Taken::AtTheCeiling => None,
+        }
+    }
+
+    fn taken(self: &Arc<Self>, asker: &Asker) -> Taken {
         let mut holding = self.holding.lock().unwrap_or_else(PoisonError::into_inner);
-        if holding.by.get(&asker).copied().unwrap_or_default() >= self.most {
-            return None;
+        self.taken_in(&mut holding, asker)
+    }
+
+    fn taken_in(self: &Arc<Self>, holding: &mut Holding, asker: &Asker) -> Taken {
+        if holding.by.get(asker).copied().unwrap_or_default() >= self.most {
+            return Taken::AtItsMost;
         }
         if holding.all >= self.ceiling {
             if holding.said.is_none_or(|said| said.elapsed() >= SAID_AGAIN) {
@@ -583,13 +823,13 @@ impl Held {
                     "the resolver is at its ceiling for all machines together: new ones are refused until some end"
                 );
             }
-            return None;
+            return Taken::AtTheCeiling;
         }
         *holding.by.entry(asker.clone()).or_default() += 1;
         holding.all += 1;
-        Some(Place {
+        Taken::Place(Place {
             held: Arc::clone(self),
-            asker,
+            asker: asker.clone(),
         })
     }
 
@@ -606,21 +846,100 @@ impl Held {
             .unwrap_or_else(PoisonError::into_inner)
             .all
     }
+
+    #[cfg(test)]
+    fn waiting(&self) -> (usize, HashMap<Asker, usize>) {
+        let holding = self.holding.lock().unwrap_or_else(PoisonError::into_inner);
+        (holding.waiting_all, holding.woken.clone())
+    }
 }
 
 impl Drop for Place {
+    fn drop(&mut self) {
+        let freed = {
+            let mut holding = self
+                .held
+                .holding
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(holds) = holding.by.get_mut(&self.asker) {
+                *holds -= 1;
+                if *holds == 0 {
+                    holding.by.remove(&self.asker);
+                }
+                holding.all -= 1;
+            }
+            holding
+                .waiting
+                .get(&self.asker)
+                .map(|waiters| Arc::clone(&waiters.freed))
+        };
+        // One of the asker's own waiting questions, and no other asker's.
+        if let Some(freed) = freed {
+            freed.notify_one();
+        }
+    }
+}
+
+/// What a take finds.
+enum Taken {
+    Place(Place),
+    /// The asker holds its most.
+    AtItsMost,
+    /// All askers together hold the ceiling.
+    AtTheCeiling,
+}
+
+/// One of an asker's questions waiting for a place, uncounted when dropped.
+struct Waiting {
+    held: Arc<Held>,
+    asker: Asker,
+    freed: Arc<tokio::sync::Notify>,
+}
+
+impl Waiting {
+    /// The first of its asker's own places freed within `within`, or none:
+    /// nothing of another asker's is ever taken for it.
+    async fn place(self, within: Duration) -> Option<Place> {
+        let until = tokio::time::Instant::now() + within;
+        loop {
+            let freed = self.freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            match self.held.taken(&self.asker) {
+                Taken::Place(place) => return Some(place),
+                Taken::AtTheCeiling => return None,
+                Taken::AtItsMost => {}
+            }
+            if tokio::time::timeout_at(until, freed).await.is_err() {
+                return None;
+            }
+            #[cfg(test)]
+            {
+                let mut holding = self
+                    .held
+                    .holding
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *holding.woken.entry(self.asker.clone()).or_default() += 1;
+            }
+        }
+    }
+}
+
+impl Drop for Waiting {
     fn drop(&mut self) {
         let mut holding = self
             .held
             .holding
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(holds) = holding.by.get_mut(&self.asker) {
-            *holds -= 1;
-            if *holds == 0 {
-                holding.by.remove(&self.asker);
+        if let Some(waiters) = holding.waiting.get_mut(&self.asker) {
+            waiters.count -= 1;
+            if waiters.count == 0 {
+                holding.waiting.remove(&self.asker);
             }
-            holding.all -= 1;
+            holding.waiting_all -= 1;
         }
     }
 }
@@ -942,8 +1261,10 @@ fn follow<C: Cluster>(
 ) -> Current {
     let mut changes = cluster.changes();
     changes.borrow_and_update();
-    let made = move || Arc::new(cluster.directory().with_name_servers(&upstream));
-    let (send, current) = watch::channel(made());
+    let made = move |previous: &Directory| {
+        Arc::new(cluster.directory(previous).with_name_servers(&upstream))
+    };
+    let (send, current) = watch::channel(made(&Directory::default()));
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -955,7 +1276,8 @@ fn follow<C: Cluster>(
                 }
             }
             changes.borrow_and_update();
-            send.send_replace(made());
+            let next = made(&send.borrow());
+            send.send_replace(next);
         }
     });
     current
@@ -997,12 +1319,40 @@ async fn datagrams(
             Reply::Silence => {}
             Reply::Forward(upstream) => {
                 let asker = current.borrow().asker(scope, *asker.ip());
-                let Some(place) = forwarded.take(asker) else {
-                    tracing::debug!(%from, "a machine has its most questions for names waiting; dropping one");
-                    continue;
+                // Judged here, before anything is copied or spawned: a place,
+                // or, for a question no longer than an answer by UDP, a wait
+                // for one of the machine's own; else a failure at once, never
+                // left for the machine's resolver to give up on. So a flood
+                // holds at most its places and its WAITING, each a task and
+                // at most MOST_UDP bytes.
+                let may_wait = match question.len() <= usize::from(MOST_UDP) {
+                    true => WAITING,
+                    false => 0,
                 };
+                let admitted = forwarded.admit(&asker, may_wait);
+                if matches!(admitted, Admitted::Refused) {
+                    tracing::debug!(%from, "a machine's question for a name finds no place and may not wait: answered as failed");
+                    if let Some(reply) = unanswered(question) {
+                        send(&socket, &reply, from).await;
+                    }
+                    continue;
+                }
                 let (socket, question) = (socket.clone(), question.to_vec());
                 tokio::spawn(async move {
+                    let place = match admitted {
+                        Admitted::Place(place) => place,
+                        Admitted::Wait(waiting) => match waiting.place(WAIT_FOR_PLACE).await {
+                            Some(place) => place,
+                            None => {
+                                tracing::debug!(%from, "a machine's question for a name waited in vain for a place: answered as failed");
+                                if let Some(reply) = unanswered(&question) {
+                                    send(&socket, &reply, from).await;
+                                }
+                                return;
+                            }
+                        },
+                        Admitted::Refused => return,
+                    };
                     if let Some(reply) = forward(&question, &upstream, Transport::Udp).await {
                         send(&socket, &reply, from).await;
                     }
@@ -2581,6 +2931,420 @@ mod tests {
         serving.abort();
     }
 
+    /// A name server that answers each question after `after`, every one at
+    /// once: as a busy one does.
+    async fn lagging_upstream(after: Duration) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let at = socket.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let mut buffer = vec![0; LARGEST];
+            loop {
+                let (length, from) = socket.recv_from(&mut buffer).await.unwrap();
+                let answer = upstream_answer(&buffer[..length]);
+                let socket = Arc::clone(&socket);
+                tokio::spawn(async move {
+                    tokio::time::sleep(after).await;
+                    let _ = socket.send_to(&answer, from).await;
+                });
+            }
+        });
+        (at, serving)
+    }
+
+    /// Sends `count` questions from `asker`, each for a name of its own, and
+    /// collects the answers that arrive within `within`, by their ids.
+    async fn asked_at_once(
+        asker: Ipv4Addr,
+        resolver: SocketAddr,
+        count: usize,
+        within: Duration,
+    ) -> BTreeMap<u16, ResponseCode> {
+        let socket = UdpSocket::bind(SocketAddr::from((asker, 0))).await.unwrap();
+        for n in 0..count {
+            let kind = if n % 2 == 0 {
+                RecordType::A
+            } else {
+                RecordType::AAAA
+            };
+            let mut asked = question(&format!("name{}.example.", n / 2), kind);
+            asked[..2].copy_from_slice(&u16::try_from(n).unwrap().to_be_bytes());
+            socket.send_to(&asked, resolver).await.unwrap();
+        }
+        let mut answered = BTreeMap::new();
+        let mut buffer = vec![0; LARGEST];
+        let until = tokio::time::Instant::now() + within;
+        while answered.len() < count {
+            let Ok(Ok((length, _))) =
+                tokio::time::timeout_at(until, socket.recv_from(&mut buffer)).await
+            else {
+                break;
+            };
+            let reply = Message::from_vec(&buffer[..length]).unwrap();
+            answered.insert(reply.metadata.id, reply.metadata.response_code);
+        }
+        answered
+    }
+
+    /// Forty names at once from one machine, each asked for both its kinds,
+    /// are all answered from a name server that takes 20 ms for each: a
+    /// question over the machine's most waits for one of its places.
+    #[tokio::test]
+    async fn forty_names_at_once_from_one_machine_are_all_answered() {
+        let (upstream, serving) = lagging_upstream(Duration::from_millis(20)).await;
+        let (udp, _, stop, _keep) = served(holder_and_bystander(), vec![upstream]).await;
+        let answered = asked_at_once(HOLDER, udp, 80, Duration::from_secs(3)).await;
+        assert_eq!(answered.len(), 80, "answered: {}", answered.len());
+        assert!(
+            answered
+                .values()
+                .all(|code| *code == ResponseCode::NXDomain),
+            "each the name server's own answer, passed back: {answered:?}"
+        );
+        stop.cancel();
+        serving.abort();
+    }
+
+    /// Past what one machine may have waiting, a question is answered at
+    /// once as failed, never left unanswered; one that waited in vain for a
+    /// place is answered so too; and another machine is answered as ever.
+    #[tokio::test]
+    async fn past_what_a_machine_may_have_waiting_a_question_is_answered_as_failed() {
+        let (upstream, serving) = slow_upstream().await;
+        let (udp, _, stop, _keep) = served(holder_and_bystander(), vec![upstream]).await;
+        let over = 5;
+        let began = tokio::time::Instant::now();
+        let answered =
+            asked_at_once(HOLDER, udp, FORWARDED + WAITING + over, WAIT_FOR_PLACE / 2).await;
+        assert_eq!(
+            answered.len(),
+            over,
+            "at once, those past what may wait: {answered:?}"
+        );
+        assert!(
+            answered
+                .values()
+                .all(|code| *code == ResponseCode::ServFail)
+        );
+        assert!(began.elapsed() < WAIT_FOR_PLACE);
+        let bystander = UdpSocket::bind(SocketAddr::from((BYSTANDER, 0)))
+            .await
+            .unwrap();
+        bystander
+            .send_to(&question("fast.example.", RecordType::A), udp)
+            .await
+            .unwrap();
+        let mut buffer = vec![0; LARGEST];
+        let (length, _) =
+            tokio::time::timeout(Duration::from_secs(2), bystander.recv_from(&mut buffer))
+                .await
+                .expect("another machine is answered")
+                .unwrap();
+        assert_eq!(
+            Message::from_vec(&buffer[..length])
+                .unwrap()
+                .metadata
+                .response_code,
+            ResponseCode::NXDomain
+        );
+        stop.cancel();
+        serving.abort();
+    }
+
+    /// A question that waited for one of its machine's places is asked once
+    /// one is free, and answered with the name server's own answer: from a
+    /// name server that takes 100 ms, the 17th of 17 at once comes after the
+    /// first of the 16 before it, as asked and answered, never as failed.
+    #[tokio::test]
+    async fn a_question_that_waited_is_asked_once_a_place_frees_and_answered_as_the_server_answers()
+    {
+        let (upstream, serving) = lagging_upstream(Duration::from_millis(100)).await;
+        let (udp, _, stop, _keep) = served(holder_and_bystander(), vec![upstream]).await;
+        let socket = UdpSocket::bind(SocketAddr::from((HOLDER, 0)))
+            .await
+            .unwrap();
+        let began = tokio::time::Instant::now();
+        for n in 0..=FORWARDED {
+            let mut asked = question(&format!("name{n}.example."), RecordType::A);
+            asked[..2].copy_from_slice(&u16::try_from(n).unwrap().to_be_bytes());
+            socket.send_to(&asked, udp).await.unwrap();
+        }
+        let last = u16::try_from(FORWARDED).unwrap();
+        let mut buffer = vec![0; LARGEST];
+        let mut seen = 0;
+        let waited = loop {
+            let (length, _) =
+                tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buffer))
+                    .await
+                    .expect("every question is answered")
+                    .unwrap();
+            let reply = Message::from_vec(&buffer[..length]).unwrap();
+            assert_eq!(
+                reply.metadata.response_code,
+                ResponseCode::NXDomain,
+                "the server's own answer"
+            );
+            seen += 1;
+            if reply.metadata.id == last {
+                break began.elapsed();
+            }
+        };
+        assert_eq!(seen, FORWARDED + 1, "the one that waited comes last");
+        assert!(
+            waited >= Duration::from_millis(190),
+            "asked only once a place was free: {waited:?}"
+        );
+        stop.cancel();
+        serving.abort();
+    }
+
+    /// While one machine has its 256 in hand, every place and every wait of
+    /// its own taken, another machine is answered at once.
+    #[tokio::test]
+    async fn another_machine_is_answered_at_once_while_one_has_its_256_in_hand() {
+        let (upstream, serving) = slow_upstream().await;
+        let (udp, _, stop, _keep) = served(holder_and_bystander(), vec![upstream]).await;
+        let holder = UdpSocket::bind(SocketAddr::from((HOLDER, 0)))
+            .await
+            .unwrap();
+        for n in 0..FORWARDED + WAITING {
+            let mut asked = question(&format!("slow{n}.example."), RecordType::A);
+            asked[..2].copy_from_slice(&u16::try_from(n).unwrap().to_be_bytes());
+            holder.send_to(&asked, udp).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let bystander = UdpSocket::bind(SocketAddr::from((BYSTANDER, 0)))
+            .await
+            .unwrap();
+        let began = tokio::time::Instant::now();
+        bystander
+            .send_to(&question("fast.example.", RecordType::A), udp)
+            .await
+            .unwrap();
+        let mut buffer = vec![0; LARGEST];
+        let (length, _) =
+            tokio::time::timeout(Duration::from_millis(500), bystander.recv_from(&mut buffer))
+                .await
+                .expect("another machine is answered at once")
+                .unwrap();
+        assert_eq!(
+            Message::from_vec(&buffer[..length])
+                .unwrap()
+                .metadata
+                .response_code,
+            ResponseCode::NXDomain,
+            "the name server's answer"
+        );
+        assert!(
+            began.elapsed() < WAIT_FOR_PLACE / 4,
+            "{:?}",
+            began.elapsed()
+        );
+        stop.cancel();
+        serving.abort();
+    }
+
+    /// A flood of 2,000 questions at once from one machine is let in to no
+    /// more than its places and what it may have waiting: the rest are
+    /// answered as failed at once, before anything of them is spawned.
+    #[tokio::test]
+    async fn a_flood_from_one_machine_is_let_in_to_its_256_and_the_rest_fail_at_once() {
+        let (upstream, serving) = slow_upstream().await;
+        let (udp, _, stop, _keep, bounds) =
+            served_with_bounds(holder_and_bystander(), vec![upstream]).await;
+        let flood: u16 = 2_000;
+        let socket = Arc::new(
+            UdpSocket::bind(SocketAddr::from((HOLDER, 0)))
+                .await
+                .unwrap(),
+        );
+        let hearing = {
+            let socket = Arc::clone(&socket);
+            tokio::spawn(async move {
+                let mut answered = BTreeMap::new();
+                let mut buffer = vec![0; LARGEST];
+                let until = tokio::time::Instant::now() + WAIT_FOR_PLACE / 2;
+                while let Ok(Ok((length, _))) =
+                    tokio::time::timeout_at(until, socket.recv_from(&mut buffer)).await
+                {
+                    let reply = Message::from_vec(&buffer[..length]).unwrap();
+                    answered.insert(reply.metadata.id, reply.metadata.response_code);
+                }
+                answered
+            })
+        };
+        // In fifties, so that no socket's buffer drops what the test counts.
+        for n in 0..flood {
+            let mut asked = question(&format!("flood{n}.example."), RecordType::A);
+            asked[..2].copy_from_slice(&n.to_be_bytes());
+            socket.send_to(&asked, udp).await.unwrap();
+            if n % 50 == 49 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+        let answered = hearing.await.unwrap();
+        assert_eq!(
+            answered.len(),
+            usize::from(flood) - FORWARDED - WAITING,
+            "at once"
+        );
+        assert!(
+            answered
+                .values()
+                .all(|code| *code == ResponseCode::ServFail)
+        );
+        assert_eq!(
+            bounds
+                .forwarded
+                .admitted
+                .load(std::sync::atomic::Ordering::SeqCst),
+            FORWARDED + WAITING,
+            "let in, each to a place or a wait"
+        );
+        stop.cancel();
+        serving.abort();
+    }
+
+    /// One machine's places freed wake its own waiting questions only:
+    /// while one machine with its places all held turns them over hundreds
+    /// of times, another's waiting question is never woken, and is given a
+    /// place as soon as one of its own is free.
+    #[tokio::test]
+    async fn a_machines_freed_places_wake_only_its_own_waiting_questions() {
+        let held = Held::new("questions", FORWARDED, usize::MAX);
+        let machine = |n: usize| Asker::Machine(Arc::from(format!("mch_{n}").as_str()));
+        let (flooder, other) = (machine(0), machine(1));
+        let mut others: Vec<Place> = (0..FORWARDED)
+            .filter_map(|_| held.take(other.clone()))
+            .collect();
+        let Admitted::Wait(waiting) = held.admit(&other, WAITING) else {
+            panic!("at its most, the other machine waits");
+        };
+        let given = tokio::spawn(waiting.place(Duration::from_secs(10)));
+        let mut flooders: std::collections::VecDeque<Place> = (0..FORWARDED)
+            .filter_map(|_| held.take(flooder.clone()))
+            .collect();
+        for _ in 0..800 {
+            let Admitted::Wait(waiting) = held.admit(&flooder, WAITING) else {
+                panic!("at its most, the flooder waits");
+            };
+            let next = tokio::spawn(waiting.place(Duration::from_secs(10)));
+            tokio::task::yield_now().await;
+            drop(flooders.pop_front());
+            flooders.push_back(next.await.unwrap().expect("its own place, freed"));
+        }
+        let (_, woken) = held.waiting();
+        assert!(
+            woken.get(&flooder).copied().unwrap_or_default() > 0,
+            "the flooder's own woken as its places turned over: {woken:?}"
+        );
+        assert_eq!(
+            woken.get(&other).copied().unwrap_or_default(),
+            0,
+            "the other machine's waiting question never woken: {woken:?}"
+        );
+        assert!(!given.is_finished());
+        let began = tokio::time::Instant::now();
+        drop(others.pop());
+        let place = tokio::time::timeout(Duration::from_millis(500), given)
+            .await
+            .expect("given a place as soon as one of its own is free")
+            .unwrap();
+        assert!(place.is_some(), "{:?}", began.elapsed());
+        assert_eq!(held.of(&other), FORWARDED);
+        assert_eq!(held.waiting().0, 0);
+    }
+
+    /// While one machine keeps its places and waits full, its questions
+    /// turning over at a name server that takes 10 ms, another machine's
+    /// questions, one after another, are each answered as with nobody
+    /// flooding: within 250 ms.
+    #[tokio::test]
+    async fn another_machine_is_answered_at_once_while_one_turns_over_its_256() {
+        let (upstream, serving) = lagging_upstream(Duration::from_millis(10)).await;
+        let (udp, _, stop, _keep) = served(holder_and_bystander(), vec![upstream]).await;
+        let flooding = tokio::spawn(async move {
+            loop {
+                asked_at_once(HOLDER, udp, FORWARDED + WAITING, Duration::from_millis(400)).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let bystander = UdpSocket::bind(SocketAddr::from((BYSTANDER, 0)))
+            .await
+            .unwrap();
+        let mut buffer = vec![0; LARGEST];
+        for n in 0..20_u16 {
+            let mut asked = question(&format!("fast{n}.example."), RecordType::A);
+            asked[..2].copy_from_slice(&n.to_be_bytes());
+            let began = tokio::time::Instant::now();
+            bystander.send_to(&asked, udp).await.unwrap();
+            let (length, _) =
+                tokio::time::timeout(Duration::from_millis(250), bystander.recv_from(&mut buffer))
+                    .await
+                    .unwrap_or_else(|_| panic!("question {n} answered at once"))
+                    .unwrap();
+            let reply = Message::from_vec(&buffer[..length]).unwrap();
+            assert_eq!(
+                (reply.metadata.id, reply.metadata.response_code),
+                (n, ResponseCode::NXDomain),
+                "the name server's answer, after {:?}",
+                began.elapsed()
+            );
+        }
+        flooding.abort();
+        stop.cancel();
+        serving.abort();
+    }
+
+    /// The questions waiting of all machines together are at most the
+    /// ceiling of places: past it, a machine below what it may have waiting
+    /// is refused at once, and may wait again as soon as a wait ends.
+    #[test]
+    fn all_machines_together_have_at_most_the_ceiling_waiting() {
+        const CEILING: usize = 40;
+        let held = Held::new("questions", FORWARDED, CEILING);
+        let machine = |n: usize| Asker::Machine(Arc::from(format!("mch_{n}").as_str()));
+        let places: Vec<Place> = (0..2)
+            .flat_map(|n| {
+                (0..FORWARDED)
+                    .filter_map(|_| held.take(machine(n)))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(held.all(), 2 * FORWARDED);
+        let mut waits = Vec::new();
+        for _ in 0..CEILING {
+            match held.admit(&machine(0), WAITING) {
+                Admitted::Wait(waiting) => waits.push(waiting),
+                Admitted::Place(_) | Admitted::Refused => panic!("below the ceiling, it waits"),
+            }
+        }
+        assert_eq!(held.waiting().0, CEILING);
+        assert!(matches!(
+            held.admit(&machine(0), WAITING),
+            Admitted::Refused
+        ));
+        assert!(
+            matches!(held.admit(&machine(1), WAITING), Admitted::Refused),
+            "another machine, none of its own waiting, refused at the ceiling"
+        );
+        drop(waits.pop());
+        assert!(matches!(
+            held.admit(&machine(1), WAITING),
+            Admitted::Wait(_)
+        ));
+        assert!(
+            matches!(held.admit(&machine(2), WAITING), Admitted::Place(_)),
+            "a machine below its most is given a place"
+        );
+        assert!(
+            matches!(held.admit(&machine(0), 0), Admitted::Refused),
+            "a question that may not wait is refused at its most"
+        );
+        drop(waits);
+        drop(places);
+        assert_eq!((held.all(), held.waiting().0), (0, 0));
+    }
+
     #[test]
     fn the_host_s_ephemeral_ports_are_read_as_its_kernel_writes_them() {
         assert_eq!(ports_in("32768\t60999\n"), Some(28_232));
@@ -2970,4 +3734,270 @@ sys.stdin.read()
             .unwrap();
         stop.cancel();
     }
+
+    /// A worker whose state has two zones: `cluster.test`, which the zone
+    /// above does not hand to the cluster (as at a cluster whose zone is not
+    /// in public DNS), and `handed.test`, which it does. The asker's network
+    /// has a net named `db.cluster.test` too.
+    fn zoned() -> Directory {
+        Directory::new(&zoned_state(), "worker-0").with_name_servers(&name_servers())
+    }
+
+    /// The state of [`zoned`].
+    fn zoned_state() -> virtax_cluster::state::State {
+        zoned_state_at(0)
+    }
+
+    /// The same, at the rules `rules`.
+    fn zoned_state_at(rules: u32) -> virtax_cluster::state::State {
+        use model::Phase::Running;
+        let mut state = crate::machines_held::with(
+            cluster::State {
+                rules,
+                ..Default::default()
+            },
+            vec![
+                machine("mch_a", Running, "net_a", "10.64.0.2", &["db.cluster.test"]),
+                machine("mch_e", Running, "net_a", "10.64.0.6", &[]),
+            ],
+        );
+        let record = |name: &str, kind: cluster::RecordKind, value: &str| cluster::DnsRecord {
+            name: name.to_owned(),
+            kind: kind.into(),
+            values: vec![value.to_owned()],
+            ttl: 60,
+            ..Default::default()
+        };
+        let zone = |id: &str, domain: &str, delegated: bool, records| cluster::Zone {
+            id: id.to_owned(),
+            domain: domain.to_owned(),
+            name_servers: vec![format!("ns1.{domain}")],
+            delegated,
+            records,
+            ..Default::default()
+        };
+        use cluster::RecordKind::{A, Cname, Txt};
+        let zones = [
+            zone(
+                "z1",
+                "cluster.test",
+                false,
+                vec![
+                    record("web.cluster.test", A, "198.51.100.10"),
+                    record("api.cluster.test", A, "198.51.100.11"),
+                    record("notes.cluster.test", Txt, "hello"),
+                    record("www.cluster.test", Cname, "web.cluster.test"),
+                    record("db.cluster.test", A, "198.51.100.12"),
+                ],
+            ),
+            zone(
+                "z2",
+                "handed.test",
+                true,
+                vec![record("web.handed.test", A, "198.51.100.20")],
+            ),
+        ];
+        for zone in zones {
+            state
+                .put::<virtax_cluster::state::Zones>(zone)
+                .expect("the zone is held");
+        }
+        state
+    }
+
+    fn asked_of_zoned(asked: &str, kind: RecordType) -> Reply {
+        respond(
+            &zoned(),
+            Scope::Cluster,
+            ASKER,
+            &question(asked, kind),
+            Transport::Udp,
+        )
+    }
+
+    /// A transfer of one of the cluster's zones, whole or in part, is
+    /// refused at the worker, as the cluster's DNS listeners refuse it, and
+    /// never asked of the name servers; one of a zone not the cluster's is
+    /// asked of them as before.
+    #[test]
+    fn a_transfer_of_one_of_the_clusters_zones_is_refused_at_the_worker() {
+        for asked in ["cluster.test", "handed.test", "web.cluster.test"] {
+            for kind in [RecordType::AXFR, RecordType::IXFR] {
+                let Reply::Answer(reply) = asked_of_zoned(asked, kind) else {
+                    panic!("{asked} {kind}: answered at the worker");
+                };
+                let reply = Message::from_vec(&reply).unwrap();
+                assert_eq!(
+                    reply.metadata.response_code,
+                    ResponseCode::Refused,
+                    "{asked} {kind}"
+                );
+                assert_eq!(reply.queries.len(), 1, "the question, as asked");
+            }
+        }
+        assert_eq!(
+            asked_of_zoned("example.com", RecordType::AXFR),
+            forwarded(&name_servers()),
+            "a zone not the cluster's"
+        );
+    }
+
+    /// A rebuild of the directory after a change of anything but the zones
+    /// keeps the zones already built, the same authority, not parsed again;
+    /// a change of a zone builds them anew, and it is answered.
+    #[test]
+    fn a_rebuild_keeps_the_zones_built_while_they_are_as_they_were() {
+        let state = zoned_state();
+        let first = Directory::new(&state, "worker-0");
+        let mut changed = state.clone();
+        crate::machines_held::put(
+            &mut changed,
+            machine(
+                "mch_n",
+                model::Phase::Running,
+                "net_a",
+                "10.64.0.9",
+                &["new"],
+            ),
+        );
+        let second = Directory::after(&changed, "worker-0", &first);
+        assert_ne!(
+            second,
+            Directory::new(&state, "worker-0"),
+            "the machine is new"
+        );
+        assert!(
+            Arc::ptr_eq(&first.zones.authority, &second.zones.authority),
+            "the same authority, kept"
+        );
+        // The fifth rules, 5, as the worker's other tests write them: only the
+        // rules module compares rules with the fifth.
+        let raised = Directory::after(&zoned_state_at(5), "worker-0", &first);
+        assert!(
+            !Arc::ptr_eq(&first.zones.authority, &raised.zones.authority),
+            "the same zones under rules raised past the fifth, built anew"
+        );
+        let mut zone = changed
+            .table::<virtax_cluster::state::Zones>()
+            .in_order()
+            .next()
+            .unwrap()
+            .clone();
+        zone.records.push(cluster::DnsRecord {
+            name: "more.cluster.test".to_owned(),
+            kind: cluster::RecordKind::A.into(),
+            values: vec!["198.51.100.30".to_owned()],
+            ttl: 60,
+            ..Default::default()
+        });
+        changed
+            .put::<virtax_cluster::state::Zones>(zone)
+            .expect("the zone is held");
+        let third = Directory::after(&changed, "worker-0", &second);
+        assert!(!Arc::ptr_eq(
+            &second.zones.authority,
+            &third.zones.authority
+        ));
+        let Reply::Answer(reply) = respond(
+            &third.with_name_servers(&name_servers()),
+            Scope::Cluster,
+            ASKER,
+            &question("more.cluster.test", RecordType::A),
+            Transport::Udp,
+        ) else {
+            panic!("answered from the zone");
+        };
+        let reply = Message::from_vec(&reply).unwrap();
+        assert_eq!(
+            reply
+                .answers
+                .iter()
+                .map(|record| record.data.to_string())
+                .collect::<Vec<_>>(),
+            ["198.51.100.30"]
+        );
+    }
+
+    /// The address of a host of one of the cluster's zones, and the API's
+    /// own name in it, are answered by the worker as the cluster's DNS
+    /// listeners answer them, though the zone is in no public DNS.
+    #[test]
+    fn a_zones_host_and_the_apis_own_name_are_answered_from_the_clusters_records() {
+        for (asked, address) in [
+            ("web.cluster.test", "198.51.100.10"),
+            ("API.cluster.test.", "198.51.100.11"),
+        ] {
+            let message = answered(asked_of_zoned(asked, RecordType::A));
+            assert_eq!(
+                message.metadata.response_code,
+                ResponseCode::NoError,
+                "{asked}"
+            );
+            assert!(message.metadata.authoritative, "{asked}");
+            assert_eq!(addresses(&message), [address], "{asked}");
+        }
+    }
+
+    /// A record a caller made in a zone is answered too, of its own kind.
+    #[test]
+    fn a_callers_record_in_a_zone_is_answered() {
+        let message = answered(asked_of_zoned("notes.cluster.test", RecordType::TXT));
+        assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(addresses(&message), ["hello"]);
+    }
+
+    /// An alias is answered with what the zone has for its target, as the
+    /// cluster's DNS listeners answer it.
+    #[test]
+    fn an_alias_in_a_zone_is_answered_with_its_target() {
+        let message = answered(asked_of_zoned("www.cluster.test", RecordType::A));
+        assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(addresses(&message), ["web.cluster.test.", "198.51.100.10"]);
+    }
+
+    /// A net's name on the asker's own network comes first, before a zone's
+    /// record of the same name.
+    #[test]
+    fn a_nets_own_name_comes_before_a_zones() {
+        let message = answered(asked_of_zoned("db.cluster.test", RecordType::A));
+        assert_eq!(addresses(&message), ["10.64.0.2"]);
+    }
+
+    /// A name a zone handed to the cluster does not have is no such name, as
+    /// the outside is told; one a zone not handed over does not have is
+    /// asked of the name servers, so that the zone hides no public name.
+    #[test]
+    fn a_name_a_zone_lacks_is_no_such_name_only_once_the_zone_is_handed_over() {
+        let message = answered(asked_of_zoned("missing.handed.test", RecordType::A));
+        assert_eq!(message.metadata.response_code, ResponseCode::NXDomain);
+        assert!(message.metadata.authoritative);
+        assert_eq!(
+            asked_of_zoned("missing.cluster.test", RecordType::A),
+            forwarded(&name_servers()),
+            "a zone not handed over"
+        );
+        assert_eq!(
+            addresses(&answered(asked_of_zoned("web.handed.test", RecordType::A))),
+            ["198.51.100.20"]
+        );
+    }
+
+    /// A public name, under none of the cluster's zones, is asked of the name
+    /// servers as before.
+    #[test]
+    fn a_public_name_is_asked_of_the_name_servers_as_before() {
+        assert_eq!(
+            asked_of_zoned("example.org", RecordType::A),
+            forwarded(&name_servers())
+        );
+        assert_eq!(
+            asked_of_zoned("cluster.test.example.org", RecordType::A),
+            forwarded(&name_servers()),
+            "a name ending like a zone, under none"
+        );
+    }
 }
+
+#[cfg(test)]
+#[path = "dns_bench_tests.rs"]
+mod bench;

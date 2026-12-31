@@ -166,6 +166,7 @@ impl Names {
             prefix: 29,
             public_ports: std::iter::once(PORT..=PORT + 10).collect(),
             pins: self.host_pins.clone(),
+            dns: false,
         }
     }
 }

@@ -386,6 +386,14 @@ impl Command {
         Some(true)
     }
 
+    /// Records the command's pid and its reporter's, before anything its
+    /// callers type is read: a signal typed from then on goes to the command
+    /// at once ([`Command::signalled`]) and never waits behind input the
+    /// command does not read.
+    fn began(&self, pid: i32, reporter: i32) {
+        *self.pids.lock().unwrap_or_else(PoisonError::into_inner) = Some((pid, reporter));
+    }
+
     /// Passes on what the command wrote to whoever has it, keeping it as
     /// [`Command::keep`] does; false when nobody had it.
     async fn deliver(&self, said: Written) -> bool {
@@ -852,6 +860,7 @@ pub async fn exec(
     match joined {
         Ok(Ok(joined)) => {
             unheld.0 = None;
+            command.began(joined.pid, joined.reporter);
             command.hold(
                 &mut command.held(),
                 send,
@@ -1290,6 +1299,7 @@ pub fn take_up(execs: Vec<crate::handoff::Exec>) {
             .timeout_left
             .and_then(|left| Duration::try_from_secs_f64(left).ok());
         tracing::info!(exec = %exec.name, pid = exec.pid, "a kept command is taken up from the library before");
+        command.began(joined.pid, joined.reporter);
         tokio::spawn(session(io, joined, typed, timeout, command, true));
     }
 }
@@ -1308,7 +1318,6 @@ async fn session(
 ) {
     const GONE_GRACE: Duration = Duration::from_secs(3);
     let pid = joined.pid;
-    *command.pids.lock().unwrap_or_else(PoisonError::into_inner) = Some((pid, joined.reporter));
     let named = command.name.is_some();
     // A kept command's own copies of its descriptors, which a hand-off gives
     // to the next library: those its tasks hold close with them, these do

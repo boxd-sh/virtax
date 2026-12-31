@@ -20,6 +20,9 @@
 #     VIRTAX_TRY_UNEQUAL=WORKER: a worker whose VMX capabilities are not the machine's: the move there is refused in
 #     words before the machine is held. VIRTAX_TRY_OLDER=WORKER: a worker of the build before: the move there is
 #     refused before the machine is held, its words naming the version. Either is left out where not given.
+#     VIRTAX_TRY_ON=WORKER makes both machines on WORKER, and leaves out what the cluster places by itself (a wake
+#     takes no worker, and a move another one), saying so, unless VIRTAX_TRY_WAKE=1 (the wake, checked to be back
+#     on WORKER) or a move's worker is given: so that nothing of the run touches another worker.
 #
 #     On staging it takes staging's lock on CONTROL_HOST (/var/tmp/virtax-staging.lock.d, as a roll and
 #     worker/try/behind do) and gives it back at the end, and refuses while another holds it. VIRTAX_TRY_LOCK_HELD=1
@@ -170,7 +173,9 @@ on() { json machine get "$1" | jq -r .on; }
 # What MACHINE's console shows over SECONDS, with INPUT typed into it first.
 console() {
     local machine=$1 seconds=$2 input=${3:-}
-    { sleep 1; printf '%s' "$input"; sleep "$seconds"; } | timeout $((seconds + 5)) "${VX_CONSOLE:-$VX}" machine console "$machine" 2>&1
+    # The console does not end when its input does: timeout ends it, with 124, which under pipefail would fail
+    # every `console | grep` however its lines read. Only what it shows is the answer.
+    { sleep 1; printf '%s' "$input"; sleep "$seconds"; } | timeout $((seconds + 5)) "${VX_CONSOLE:-$VX}" machine console "$machine" 2>&1 || true
 }
 
 # The counter MACHINE's guest last printed, once it is past PAST; empty when it is not within the patience.
@@ -218,23 +223,29 @@ trap cleanup EXIT
 trap 'fail "interrupted"; exit 1' INT TERM
 
 # Logs MACHINE in on its console, gives it KVM, types the guest in and starts it; leaves its first counter in reached.
+# Each step is typed on a console of its own and waited for: what is typed at once while login still reads is
+# lost to it. The KVM check looks for what the shell works out (kvm-42), never the echo of the line typed.
 started_inside() {
-    local machine=$1 typed
-    typed=$(printf 'root\n'; sleep 2
-        printf 'modprobe kvm_amd 2>/dev/null || modprobe kvm_intel 2>/dev/null; ls /dev/kvm\n'
-        printf "cat > /root/nested-inside.pl <<'VIRTAX_END'\n"; cat "$here/nested-inside.pl"; printf 'VIRTAX_END\n'
-        printf 'perl /root/nested-inside.pl &\n')
-    console "$machine" 5 "$typed" | grep -q '/dev/kvm' || { fail "$machine has no KVM of its own"; return 1; }
+    local machine=$1
+    console "$machine" 4 $'root\n' >/dev/null
+    console "$machine" 4 $'modprobe kvm_amd 2>/dev/null || modprobe kvm_intel 2>/dev/null; echo virtax-kvm-$((40 + 2)) $(ls /dev/kvm)\n' |
+        tr -d '\r' | grep -q 'virtax-kvm-42 /dev/kvm' || { fail "$machine has no KVM of its own"; return 1; }
+    console "$machine" 4 "$(printf "cat > /root/nested-inside.pl <<'VIRTAX_END'\n"; cat "$here/nested-inside.pl"; printf 'VIRTAX_END')"$'\n' >/dev/null
+    console "$machine" 2 $'perl /root/nested-inside.pl &\n' >/dev/null
     reached=$(counted "$machine" 10) || { fail "$machine's guest does not count"; return 1; }
 }
 
 disk=$(json disk from-url "$image" --name "$tag-disk" | jq -r .id) && disks+=("$disk")
 vx disk wait "$disk" >/dev/null || { fail "the disk from $image is not ready"; exit 1; }
 started=$(date +%s.%N)
-machine=$(json machine create "$disk" --kind efi --name "$tag" --memory 2G --wait | jq -r .id)
+on_worker=${VIRTAX_TRY_ON:-}
+placed=()
+[ -n "$on_worker" ] && placed=(--on "$on_worker")
+machine=$(json machine create "$disk" --kind efi --name "$tag" --memory 2G "${placed[@]}" --wait | jq -r .id)
 [ -n "$machine" ] && [ "$machine" != null ] || { fail "no efi machine from $disk"; exit 1; }
 machines+=("$machine")
-for _ in $(seq "$patience"); do console "$machine" 2 | grep -q 'login:' && break; done
+# A console shows what comes after it is opened: Enter asks the login prompt again.
+for _ in $(seq "$patience"); do console "$machine" 2 $'\n' | grep -q 'login:' && break; done
 started_inside "$machine" || exit 1
 say "booted: $machine on $(on "$machine"), its guest counting at $reached, in $(since "$started") s"
 
@@ -245,7 +256,7 @@ counts_on "$machine" "$reached" "captured"
 boot=$(json point get "$point" | jq -r '.. | strings | select(startswith("dsk_"))' | head -1)
 copy=$(json disk copy "$boot" --name "$tag-from-point" | jq -r .id) && disks+=("$copy")
 vx disk wait "$copy" >/dev/null || fail "the copy of the point's boot disk is not ready"
-carried=$(waited --json machine create "$copy" --point "$point" --name "$tag-from-point" | jq -r .id)
+carried=$(waited --json machine create "$copy" --point "$point" --name "$tag-from-point" "${placed[@]}" | jq -r .id)
 if [ -n "$carried" ] && [ "$carried" != null ]; then
     machines+=("$carried")
     kept=$reached
@@ -256,11 +267,20 @@ else
     fail "no running machine from $point"
 fi
 
-started=$(date +%s.%N)
-waited machine hibernate "$machine" >/dev/null || fail "$machine does not hibernate"
-waited machine wake "$machine" >/dev/null || fail "$machine does not wake"
-say "hibernated and woken in $(since "$started") s"
-counts_on "$machine" "$reached" "woken"
+if [ -n "$on_worker" ] && [ -z "${VIRTAX_TRY_WAKE:-}" ]; then
+    say "hibernate and wake: left out, a wake is placed by the cluster itself (VIRTAX_TRY_WAKE=1 to try it on $on_worker)"
+else
+    started=$(date +%s.%N)
+    waited machine hibernate "$machine" >/dev/null || fail "$machine does not hibernate"
+    waited machine wake "$machine" >/dev/null || fail "$machine does not wake"
+    if [ -n "$on_worker" ] && [ "$(on "$machine")" != "$on_worker" ]; then
+        fail "woken on $(on "$machine"), not $on_worker: it is stopped"
+        vx machine stop "$machine" --force >/dev/null 2>&1
+        exit 1
+    fi
+    say "hibernated and woken in $(since "$started") s"
+    counts_on "$machine" "$reached" "woken"
+fi
 
 from=$(on "$machine")
 for named in UNEQUAL OLDER; do
@@ -277,7 +297,9 @@ for named in UNEQUAL OLDER; do
 done
 
 workers=$(json node list | jq '[.members[] | select(.kind == "worker" and .health == "alive" and .membership == "serving")] | length')
-if [ "${workers:-0}" -ge 2 ]; then
+if [ -n "$on_worker" ]; then
+    say "move: left out, it would go to another worker than $on_worker"
+elif [ "${workers:-0}" -ge 2 ]; then
     started=$(date +%s.%N)
     if waited machine move "$machine" >/dev/null && [ "$(on "$machine")" != "$from" ]; then
         say "moved from $from to $(on "$machine") in $(since "$started") s"

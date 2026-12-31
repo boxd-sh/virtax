@@ -32,7 +32,7 @@ fn a_cluster() -> State {
     let Ok(_) = state.put::<Credentials>(proto::KeptCredential {
         credential: Some(model::RegistryCredential {
             id: String::from("crd_a"),
-            registry: String::from("10.20.63.10:5000"),
+            registry: String::from("10.0.63.10:5000"),
             ..Default::default()
         }),
         sealed: Vec::new(),
@@ -59,7 +59,7 @@ fn a_disk_someone_asked_for_reaches_the_registries_kept_and_never_the_cluster_s_
     assert_eq!(
         public_reach(&a_cluster(), &common()),
         virtax_images::Public::new(
-            [String::from("10.20.63.10:5000")],
+            [String::from("10.0.63.10:5000")],
             [
                 String::from("198.51.100.7:7000"),
                 String::from("192.0.2.0/24"),
