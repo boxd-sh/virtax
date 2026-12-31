@@ -382,6 +382,19 @@ pub trait Cluster: Send + Sync + 'static {
         async { Vec::new() }
     }
 
+    /// From rules 17: lends `into`, the layer `run` is merged into here,
+    /// places out of all the pool, what is kept for what is new among them,
+    /// up to one fewer than the run gives back: answers that most. Refused,
+    /// nothing lent, for a run that gives back too little to merge in fewer.
+    fn merging(&self, _into: &LayerName, _run: &[LayerName]) -> Result<u32, Refused> {
+        Err(Refused::Wrong(String::from(
+            "a cluster that lends a merged layer its places",
+        )))
+    }
+
+    /// The merge into `into` is over, taken or given up: it is lent no more.
+    fn merge_over(&self, _into: &LayerName) {}
+
     /// This worker's room for live layers: the places free to grant, and
     /// those kept for what is new; none when it cannot say.
     fn pool_room(&self) -> impl Future<Output = Option<(u64, u64)>> + Send {
@@ -824,6 +837,19 @@ impl Cluster for Local {
     #[cfg(test)]
     async fn pool_room(&self) -> Option<(u64, u64)> {
         *self.pool_room.lock().expect("the room is not poisoned")
+    }
+
+    fn merging(&self, into: &LayerName, run: &[LayerName]) -> Result<u32, Refused> {
+        self.change(|state| state.merging(into, run))
+            .unwrap_or_else(|error| {
+                Err(Refused::Wrong(format!("cannot keep the state: {error:#}")))
+            })
+    }
+
+    fn merge_over(&self, into: &LayerName) {
+        if let Err(error) = self.change(|state| state.merge_over(into)) {
+            tracing::warn!(%into, "a merge's loan is not ended: cannot keep the state: {error:#}");
+        }
     }
 
     #[cfg(test)]

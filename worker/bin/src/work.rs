@@ -11015,17 +11015,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.replace_merged(state, &volumes);
         {
             // What the record took, or no longer has as it was, is no more
-            // under way.
-            let mut under_way = lock(&self.disk_merges);
-            under_way.retain(|volume, (run, into)| {
-                state.volumes.get(volume).is_some_and(|found| {
+            // under way, and its layer lent no more.
+            let mut over = Vec::new();
+            lock(&self.disk_merges).retain(|volume, (run, into)| {
+                let on = state.volumes.get(volume).is_some_and(|found| {
                     !found.frozen.contains(into)
                         && found
                             .frozen
                             .windows(run.len())
                             .any(|stretch| stretch == run.as_slice())
-                })
+                });
+                if !on {
+                    over.push(into.clone());
+                }
+                on
             });
+            for into in over {
+                self.parts.cluster.merge_over(&into);
+            }
         }
         // Not while it is held still, moves or has a point being taken: the
         // record refuses then, and nothing is made for nothing.
@@ -11070,8 +11077,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             match disk_merges::chosen(state, &namers, &volume, &pinned, room) {
                 disk_merges::Choice::Merge(merge) => {
-                    lock(&self.disk_merges_wait).remove(&volume);
                     let into = disk_merges::into_of(&volume, &merge.run);
+                    if let Err(refused) = self.parts.cluster.merging(&into, &merge.run) {
+                        if lock(&self.disk_merges_wait).insert(volume.clone()) {
+                            tracing::warn!(%id, %volume, %into, "a disk's frozen layers are not merged: the merged layer is lent no places: {refused}");
+                        }
+                        continue;
+                    }
+                    lock(&self.disk_merges_wait).remove(&volume);
                     tracing::info!(%id, %volume, first = %merge.run[0], last = %merge.run[merge.run.len() - 1], layers = merge.run.len(), places = merge.places, %into, rule = ?merge.rule, "a disk's frozen layers are merged");
                     under_way.insert(volume.clone(), (merge.run.clone(), into.clone()));
                     self.parts.link.order(Order::Merge {

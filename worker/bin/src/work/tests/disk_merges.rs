@@ -102,11 +102,62 @@ async fn two_small_frozen_layers_of_a_running_disk_are_merged_taken_by_the_recor
         },
     )
     .await;
+    eventually(
+        "the merged layer is lent no more once the record took it",
+        || local.state().merging.is_empty(),
+    )
+    .await;
     assert_eq!(
         bench.here.lock().unwrap().merged.len(),
         1,
         "one merge, ordered once"
     );
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn a_merge_ordered_is_lent_one_place_fewer_than_its_run_gives_back_until_it_is_over() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        let mut here = here.lock().unwrap();
+        here.merges = true;
+        here.holds_merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.local.change(two_small_frozen).unwrap();
+    eventually("a merge is ordered", || {
+        !bench.here.lock().unwrap().merged.is_empty()
+    })
+    .await;
+    let into = LayerName::from(bench.here.lock().unwrap().merged[0].2.as_str());
+    let state = bench.local.state();
+    assert_eq!(
+        state.merging.get(&into),
+        Some(&3),
+        "the run's four places, less one"
+    );
+    assert!(
+        state.layers.contains_key(&into),
+        "the merged layer is made, to be granted its places"
+    );
+    let merged = crate::state::AnyLayer::Disk(into.clone());
+    bench
+        .local
+        .change(|state| {
+            for _ in 0..3 {
+                state.grant(&merged, &"worker-0".into()).expect("lent");
+            }
+            assert!(
+                matches!(
+                    state.grant(&merged, &"worker-0".into()),
+                    Err(crate::state::Refused::MergeLent { most: 3, .. })
+                ),
+                "never as many as the run gives back"
+            );
+        })
+        .unwrap();
     bench.end().await;
 }
 

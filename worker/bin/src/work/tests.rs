@@ -2457,6 +2457,8 @@ struct Here {
     merges: bool,
     /// The merges ordered: volume, run and the merged layer.
     merged: Vec<(String, Vec<String>, String)>,
+    /// Answers no merge: each is held unfinished.
+    holds_merges: bool,
     /// The replaces ordered: volume and the merged layer.
     replaced: Vec<(String, String)>,
     /// The merges it says it holds unfinished, with its sizes.
@@ -2781,11 +2783,13 @@ impl FakeStorage {
                 }))]
             }
             O::Merge(merge) => {
-                self.here.lock().unwrap().merged.push((
-                    merge.volume.clone(),
-                    merge.run.clone(),
-                    merge.into.clone(),
-                ));
+                let mut here = self.here.lock().unwrap();
+                here.merged
+                    .push((merge.volume.clone(), merge.run.clone(), merge.into.clone()));
+                if here.holds_merges {
+                    return Vec::new();
+                }
+                drop(here);
                 vec![told(wire::told::Told::Merged(wire::TellMerged {
                     volume: merge.volume,
                     run: merge.run,

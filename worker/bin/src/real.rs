@@ -144,6 +144,9 @@ pub struct Real {
     granting: tokio::sync::Mutex<()>,
     /// Held across a loan's grants: one loan at a time.
     lending: tokio::sync::Mutex<()>,
+    /// From rules 17: each layer being merged here, with the most places it
+    /// may be granted, one fewer than its run gives back.
+    merging: Mutex<BTreeMap<LayerName, u32>>,
     granted: Mutex<Granted>,
     usage: Mutex<BTreeMap<String, Nodes>>,
     overcommit: std::sync::OnceLock<virtax_cluster::Overcommit>,
@@ -331,6 +334,26 @@ struct Free {
     /// The places held for deletes it was made with: made again when they
     /// change, as when the agreed state does.
     deleting: Places,
+}
+
+/// How many places `view` or this worker's grants hold for disk layer
+/// `name`: each once.
+fn held_for(view: &State, granted: &Granted, layer: &AnyLayer, name: &LayerName) -> usize {
+    let agreed = view.layers.get(name).into_iter().flat_map(|found| {
+        found
+            .segments
+            .iter()
+            .map(|placed| (placed.on.clone(), placed.at))
+    });
+    let ours = granted
+        .to
+        .get(layer)
+        .into_iter()
+        .chain(granted.unsure.get(layer))
+        .flatten()
+        .cloned()
+        .chain(granted.making.get(layer).into_iter().flatten().cloned());
+    agreed.chain(ours).collect::<BTreeSet<_>>().len()
 }
 
 /// The places this worker granted that the agreed state does not hold yet,
@@ -652,6 +675,7 @@ impl Real {
             proposing,
             granting: tokio::sync::Mutex::new(()),
             lending: tokio::sync::Mutex::new(()),
+            merging: Mutex::new(BTreeMap::new()),
             granted: Mutex::new(Granted::default()),
             usage: Mutex::new(BTreeMap::new()),
             overcommit: std::sync::OnceLock::new(),
@@ -2275,6 +2299,22 @@ impl Real {
                     "the place granted is the lowest free place"
                 );
             }
+            if let AnyLayer::Disk(name) = layer
+                && let Some(most) = self
+                    .merging
+                    .lock()
+                    .expect("the merges are not poisoned")
+                    .get(name)
+                    .copied()
+            {
+                let held = held_for(&free.view, granted, layer, name);
+                if held >= usize::try_from(most).unwrap_or(usize::MAX) {
+                    return Err(Refused::MergeLent {
+                        layer: name.clone(),
+                        most,
+                    });
+                }
+            }
             let ((on, at), position) = found?;
             granted.places.insert(on.clone(), at);
             granted.unagreed += 1;
@@ -2976,6 +3016,38 @@ impl Cluster for Real {
 
     async fn grant(&self, layer: &AnyLayer) -> Result<Placed, Refused> {
         self.grant_as(layer, false).await
+    }
+
+    fn merging(&self, into: &LayerName, run: &[LayerName]) -> Result<u32, Refused> {
+        let mut merging = self.merging.lock().expect("the merges are not poisoned");
+        if let Some(most) = merging.get(into) {
+            return Ok(*most);
+        }
+        let agreed = self.agreed();
+        let mut gives_back = 0usize;
+        for layer in run {
+            let found = agreed
+                .layers
+                .get(layer)
+                .ok_or_else(|| Refused::NoSuchLayer(layer.clone()))?;
+            gives_back += found.segments.len();
+        }
+        let most = u32::try_from(gives_back.saturating_sub(1)).unwrap_or(u32::MAX);
+        if most == 0 {
+            return Err(Refused::MergeLent {
+                layer: into.clone(),
+                most,
+            });
+        }
+        merging.insert(into.clone(), most);
+        Ok(most)
+    }
+
+    fn merge_over(&self, into: &LayerName) {
+        self.merging
+            .lock()
+            .expect("the merges are not poisoned")
+            .remove(into);
     }
 
     async fn pool_room(&self) -> Option<(u64, u64)> {

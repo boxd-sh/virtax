@@ -1311,15 +1311,12 @@ impl State {
     /// one fewer than the run's layers hold: what the merge gives back once
     /// every reader has let them go, so that a merge never takes more room
     /// than it frees. Answers that most; nothing is made for a run that
-    /// gives back less than two places, which cannot be merged in fewer.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the merge decider lends a merged layer its places through it"
-        )
-    )]
+    /// gives back less than two places, which cannot be merged in fewer. A
+    /// merge lent already, asked again, keeps its loan.
     pub fn merging(&mut self, into: &LayerName, run: &[LayerName]) -> Result<u32, Refused> {
+        if let Some(most) = self.merging.get(into) {
+            return Ok(*most);
+        }
         if self.layers.contains_key(into) {
             return Err(Refused::Exists(format!("layer {into}")));
         }
@@ -1351,13 +1348,6 @@ impl State {
 
     /// The merge into `into` is over, taken or not: its layer is lent no
     /// more.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the merge decider lends a merged layer its places through it"
-        )
-    )]
     pub fn merge_over(&mut self, into: &LayerName) {
         self.merging.remove(into);
     }
