@@ -330,7 +330,8 @@ message TellSizes {
   // This server takes OrderBring's `of`: a layer brought in part. A server
   // of a build before leaves it unset, and a worker names every layer to
   // bring in `layers`.
-  bool brings_runs = 8;
+  // (Fields 8 and 9 are rules 17's merges.)
+  bool brings_runs = 10;
 }
 
 message Told {

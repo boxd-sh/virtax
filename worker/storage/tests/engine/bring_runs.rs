@@ -455,3 +455,75 @@ fn a_chain_brought_top_down_in_part_reads_every_page_as_the_whole_chain() {
         "each page of the chain handed in once"
     );
 }
+
+/// The pages of `memory` that `ranges` cover, by page index, as a module
+/// holds them.
+fn pages_in(memory: &[u8], ranges: &[(u64, u64)]) -> std::collections::BTreeMap<u64, Vec<u8>> {
+    let page = virtax_host_module::PAGE;
+    let mut pages = std::collections::BTreeMap::new();
+    for (from, end) in ranges {
+        for at in (*from..*end).step_by(page as usize) {
+            pages.insert(
+                at / page,
+                memory[at as usize..(at + page) as usize].to_vec(),
+            );
+        }
+    }
+    pages
+}
+
+/// On the fake module, as on the module: a layer held in part takes a whole
+/// bring as one fill (its held pages written with the same bytes are
+/// nothing, its lacking pages laid) and ends whole; so does the fill the
+/// storage server brings of what its coverers hold; and a held page with
+/// other bytes refuses the bring with EIO, the layer left held in part
+/// under its coverers.
+#[test]
+fn on_the_kept_module_a_layer_held_in_part_takes_a_whole_bring_or_a_fill_and_ends_whole() {
+    use virtax_storage::memory::{KeptModule, LayerState, Module};
+    let place = Place::small();
+    let saver = place.worker_with("worker-0", place.base(), 4);
+    let lower = saved(&saver, "lower", 61, vec![run(0, 16 * MIB)]);
+    saved(&saver, "upper", 62, vec![run(2 * MIB, 12 * MIB)]);
+    let bringer = place.worker_with("worker-1", place.base(), 4);
+    let part = pages_in(&lower, &[(0, 2 * MIB), (14 * MIB, 16 * MIB)]);
+    let whole = pages_in(&lower, &[(0, 16 * MIB)]);
+    for wanted in [Wanted::Whole, Wanted::Lacking(vec![name("upper")])] {
+        let module = KeptModule::new();
+        module.hold_in_part(&name("lower"), part.clone(), vec![name("upper")]);
+        let sink = module.incoming(&name("lower")).expect("a fill");
+        bringer
+            .bring_memory_as(&name("lower"), sink.as_ref(), &wanted)
+            .unwrap_or_else(|error| panic!("{wanted:?}: {error}"));
+        assert_eq!(
+            module.state(&name("lower")).expect("a state"),
+            LayerState::Whole,
+            "{wanted:?}"
+        );
+        assert!(
+            module.pages_of(&name("lower")).expect("held") == whole,
+            "{wanted:?}: every page is the layer's"
+        );
+    }
+    let module = KeptModule::new();
+    let mut wrong = part.clone();
+    wrong.insert(0, vec![0xee; virtax_host_module::PAGE as usize]);
+    module.hold_in_part(&name("lower"), wrong.clone(), vec![name("upper")]);
+    let sink = module.incoming(&name("lower")).expect("a fill");
+    let failed = bringer.bring_memory_as(&name("lower"), sink.as_ref(), &Wanted::Whole);
+    assert!(
+        failed.is_err(),
+        "other bytes over a held page refuse the bring"
+    );
+    drop(sink);
+    assert_eq!(
+        module.state(&name("lower")).expect("a state"),
+        LayerState::InPart(vec![name("upper")]),
+        "left held in part under its coverers"
+    );
+    assert_eq!(
+        module.pages_of(&name("lower")).expect("held").get(&0),
+        wrong.get(&0),
+        "the held page unchanged"
+    );
+}
