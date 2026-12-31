@@ -31,13 +31,35 @@ fn what_the_machines_feed_is_what_their_rows_make_after_every_write() {
                 ..Default::default()
             };
             machine.set_wanted(phases[dice.roll(4) as usize]);
+            machine.set_phase(phases[dice.roll(4) as usize]);
             machine
         },
         |state| {
+            // The spec's words, not the feed's code: what a worker has
+            // given counts a machine on the worker it is on while it is
+            // wanted running or paused (below the sixteenth rules), or, from
+            // them, from the change that places it there (it is wanted
+            // running or paused) until that worker says it has stopped or is
+            // hibernated (it is no longer running or paused); and on a worker
+            // it is moving to, once.
+            let up =
+                |phase: model::Phase| matches!(phase, model::Phase::Running | model::Phase::Paused);
             let mut wanted = Derived::default();
             for row in state.table::<Machines>().in_order() {
-                for (worker, memory) in crate::state::machines::given(row) {
+                let memory = row.shape.as_ref().map_or(0, |shape| shape.memory);
+                let counted = |there: bool| {
+                    let on = row.on.clone().filter(|_| there);
+                    let moving = row
+                        .moving
+                        .clone()
+                        .filter(|moving| on.as_ref() != Some(moving));
+                    on.into_iter().chain(moving).collect::<Vec<String>>()
+                };
+                for worker in counted(up(row.wanted())) {
                     wanted.given.add(worker, memory);
+                }
+                for worker in counted(up(row.wanted()) || up(row.phase())) {
+                    wanted.held.add(worker, memory);
                 }
             }
             wanted
