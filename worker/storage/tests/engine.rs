@@ -5447,6 +5447,9 @@ mod seen_bench;
 #[path = "engine/index_runs.rs"]
 mod index_runs;
 
+#[path = "engine/index_figure.rs"]
+mod index_figure;
+
 #[path = "engine/pool_reads.rs"]
 mod pool_reads;
 
