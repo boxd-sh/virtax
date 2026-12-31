@@ -1,3 +1,4 @@
+const std = @import("std");
 const abi = @import("abi.zig");
 const kernel = @import("kernel.zig");
 const list = @import("list.zig");
@@ -6,6 +7,12 @@ const Away = @import("Away.zig");
 const Layer = @This();
 
 pub const Origin = enum { file, received, kept };
+
+/// A layer's coverers, by name.
+pub const Covers = struct {
+    count: u32,
+    names: [abi.most_layers]abi.Name,
+};
 pub const Error = error{ OutOfMemory, Unreadable };
 
 name: abi.Name,
@@ -15,6 +22,10 @@ store: *kernel.Store,
 file: ?*kernel.File,
 pages: u64,
 whole: bool,
+/// The layers above it that hold every page it lacks, where it is held in
+/// part (a bring that finished covered): set and read under the module's
+/// lock, dropped when it is made whole.
+covered: ?*Covers,
 filling: bool,
 /// How many merges are bringing back this layer's pages and will make them
 /// one layer: eviction leaves its pages for them meanwhile.
@@ -67,6 +78,7 @@ pub fn make(name: abi.Name, is: abi.Is, origin: Origin, pages: u64) ?*Layer {
         .file = null,
         .pages = pages,
         .whole = origin != .received,
+        .covered = null,
         .filling = false,
         .merging = 0,
         .listed = false,
@@ -96,6 +108,7 @@ pub fn put(layer: *Layer) void {
 }
 
 fn free(layer: *Layer) void {
+    if (layer.covered) |covers| kernel.heap.free(covers);
     kernel.store.free(layer.store);
     if (layer.file) |file| kernel.file.close(file);
     kernel.heap.free(layer.touched);
@@ -172,6 +185,34 @@ pub fn isWhole(layer: *const Layer) bool {
 
 pub fn markWhole(layer: *Layer) void {
     @atomicStore(bool, &layer.whole, true, .release);
+}
+
+/// Whether it is held in part: not whole, its coverers named. Under the
+/// module's lock.
+pub fn inPart(layer: *const Layer) bool {
+    return !layer.isWhole() and layer.covered != null;
+}
+
+/// Whether every coverer of a layer held in part is among `above`.
+pub fn coveredAmong(layer: *const Layer, above: []const abi.Name) bool {
+    const covers = layer.covered orelse return false;
+    for (covers.names[0..covers.count]) |*coverer| {
+        for (above) |*name| {
+            if (std.mem.eql(u8, coverer, name)) break;
+        } else return false;
+    }
+    return true;
+}
+
+/// Whether every coverer of a layer held in part is among `above`, layers.
+pub fn coveredAmongLayers(layer: *const Layer, above: []const *Layer) bool {
+    const covers = layer.covered orelse return false;
+    for (covers.names[0..covers.count]) |*coverer| {
+        for (above) |found| {
+            if (std.mem.eql(u8, coverer, &found.name)) break;
+        } else return false;
+    }
+    return true;
 }
 
 pub fn keep(layer: *Layer, index: u64, page: *kernel.Page) Error!?*kernel.Page {

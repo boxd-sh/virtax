@@ -57,7 +57,8 @@ fn createRegion(argument: *abi.Create) c_int {
             return failed(argument, .no_such_layer);
         };
         if (layer.is == .own) return -E.INVAL;
-        if (!layer.isWhole()) {
+        // A layer held in part only where every coverer stands above it.
+        if (!layer.isWhole() and !(layer.inPart() and layer.coveredAmong(argument.over[index + 1 .. argument.depth]))) {
             argument.missing = name.*;
             return failed(argument, .layer_incomplete);
         }
@@ -161,8 +162,12 @@ fn beginMerge(argument: *abi.Merge, merging: *Merging) c_int {
         }
     }
     const at = merge.find(region.chain, merged) orelse return failed(argument, .not_together);
-    for (region.chain.layers[at .. at + argument.count]) |layer| {
-        if (layer.is == .own or layer.origin == .file or !layer.isWhole()) return -E.INVAL;
+    // A layer held in part only with every coverer inside the merge, above
+    // it: the merged layer then holds every page it lacked, and is whole, as
+    // a merged layer given to the pool must be.
+    for (region.chain.layers[at .. at + argument.count], 0..) |layer, index| {
+        if (layer.is == .own or layer.origin == .file) return -E.INVAL;
+        if (!layer.isWhole() and !(layer.inPart() and layer.coveredAmongLayers(region.chain.layers[at + index + 1 .. at + argument.count]))) return -E.INVAL;
     }
     for (region.chain.layers[at .. at + argument.count]) |layer| {
         layer.hold();
@@ -300,6 +305,23 @@ fn listRegions(argument: *abi.Regions) c_int {
     return 0;
 }
 
+/// What a layer is: whole, held in part (and by which coverers), or being
+/// received. Under the module's lock.
+fn stateOfLayer(argument: *abi.State) c_int {
+    const layer = Layer.find(&argument.layer) orelse return failed(argument, .no_such_layer);
+    argument.count = 0;
+    if (layer.isWhole()) {
+        argument.state = .whole;
+    } else if (layer.covered) |covers| {
+        argument.state = .in_part;
+        argument.count = covers.count;
+        @memcpy(argument.covered[0..covers.count], covers.names[0..covers.count]);
+    } else {
+        argument.state = .receiving;
+    }
+    return done(argument);
+}
+
 /// Finds the layer under the module's lock and holds it, then tells its
 /// runs without that lock, as `writtenPages` does.
 fn holdsLayer(argument: *abi.Holds) c_int {
@@ -422,6 +444,7 @@ fn locked(command: u32, argument: [*]u8) c_int {
         abi.control.forget => forgetLayer(@ptrCast(@alignCast(argument))),
         abi.control.put_away => putAway(@ptrCast(@alignCast(argument))),
         abi.control.held => Away.held(@ptrCast(@alignCast(argument))),
+        abi.control.state => stateOfLayer(@ptrCast(@alignCast(argument))),
         else => -E.NOTTY,
     };
     // What a forget or a region's removal gave up is freed with the

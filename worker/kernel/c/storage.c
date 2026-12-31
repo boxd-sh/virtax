@@ -97,6 +97,27 @@ static long virtax_storage_unlocked_ioctl(struct file *file, unsigned int comman
 		virtax_storage_finish(handle->layer);
 		up_write(&handle->finishing);
 		return 0;
+	case VIRTAX_STORAGE_FINISH_COVERED: {
+		struct virtax_covered *covered;
+
+		if (!handle || !handle->incoming)
+			return -EINVAL;
+		covered = kmalloc(sizeof(*covered), GFP_KERNEL);
+		if (!covered)
+			return -ENOMEM;
+		if (copy_from_user(covered, (void __user *)argument, sizeof(*covered))) {
+			kfree(covered);
+			return -EFAULT;
+		}
+		down_write(&handle->finishing);
+		answer = handle->finished ? -EINVAL :
+					    virtax_storage_finish_covered(handle->layer, covered->covered, covered->count);
+		if (!answer)
+			handle->finished = true;
+		up_write(&handle->finishing);
+		kfree(covered);
+		return answer;
+	}
 	default:
 		return -ENOTTY;
 	}
@@ -192,6 +213,13 @@ static ssize_t virtax_storage_write(struct file *file, const char __user *from, 
 {
 	struct virtax_handle *handle = READ_ONCE(file->private_data);
 	struct virtax_laying *run;
+	/*
+	 * A layer held in part is read by running regions: a page it holds is
+	 * compared with what is written of it, never written over. The same
+	 * bytes are nothing; others refuse the write (EIO), the page as it was.
+	 */
+	char *compared = NULL;
+	bool in_part;
 	size_t done = 0;
 	ssize_t failed = 0;
 
@@ -205,6 +233,15 @@ static ssize_t virtax_storage_write(struct file *file, const char __user *from, 
 		up_read(&handle->finishing);
 		kfree(run);
 		return -EPERM;
+	}
+	in_part = virtax_storage_in_part(handle->layer);
+	if (in_part) {
+		compared = kmalloc(PAGE_SIZE, GFP_KERNEL);
+		if (!compared) {
+			up_read(&handle->finishing);
+			kfree(run);
+			return -ENOMEM;
+		}
 	}
 	while (done < count) {
 		u64 at = *position + done;
@@ -226,9 +263,39 @@ static ssize_t virtax_storage_write(struct file *file, const char __user *from, 
 		while (copied < bytes) {
 			u64 within = (offset + copied) & (PAGE_SIZE - 1);
 			u64 length = min_t(u64, PAGE_SIZE - within, bytes - copied);
-			void *address = kmap_local_page(run->pages[(offset + copied) >> PAGE_SHIFT]);
-			unsigned long left = copy_from_user(address + within, from + done + copied, length);
+			u64 index = (offset + copied) >> PAGE_SHIFT;
+			void *address;
+			unsigned long left;
 
+			if (in_part && run->fresh[index]) {
+				struct page *held;
+				int differs = virtax_storage_held(handle->layer, (at >> PAGE_SHIFT) + index, &held);
+
+				if (differs) {
+					failed = differs;
+					break;
+				}
+				if (held) {
+					if (copy_from_user(compared, from + done + copied, length)) {
+						failed = -EFAULT;
+						break;
+					}
+					address = kmap_local_page(held);
+					differs = memcmp(address + within, compared, length);
+					kunmap_local(address);
+					if (differs) {
+						failed = -EIO;
+						break;
+					}
+					/* The same bytes: nothing laid, the page the layer's own. */
+					put_page(run->pages[index]);
+					run->fresh[index] = false;
+					copied += length;
+					continue;
+				}
+			}
+			address = kmap_local_page(run->pages[index]);
+			left = copy_from_user(address + within, from + done + copied, length);
 			kunmap_local(address);
 			if (left) {
 				failed = -EFAULT;
@@ -255,6 +322,7 @@ static ssize_t virtax_storage_write(struct file *file, const char __user *from, 
 		cond_resched();
 	}
 	up_read(&handle->finishing);
+	kfree(compared);
 	kfree(run);
 	*position += done;
 	return done ? done : failed;
