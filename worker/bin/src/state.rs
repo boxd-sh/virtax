@@ -1347,9 +1347,19 @@ impl State {
     }
 
     /// The merge into `into` is over, taken or not: its layer is lent no
-    /// more.
+    /// more, and is gone where no chain took it, its places given back.
     pub fn merge_over(&mut self, into: &LayerName) {
-        self.merging.remove(into);
+        if self.merging.remove(into).is_none() {
+            return;
+        }
+        let taken = self.replaced.contains_key(into)
+            || self
+                .volumes
+                .values()
+                .any(|volume| volume.frozen.contains(into));
+        if !taken {
+            self.layers.remove(into);
+        }
     }
 
     pub fn grant(&mut self, layer: &AnyLayer, by: &NodeName) -> Result<Placed, Refused> {
@@ -2389,8 +2399,25 @@ mod tests {
         state.merge_over(&into);
         assert!(state.merging.is_empty());
         assert!(
+            !state.layers.contains_key(&into),
+            "a merge no chain took is gone with its places"
+        );
+        assert_eq!(
+            state.merging(&into, &run),
+            Ok(3),
+            "and is lent anew when made again"
+        );
+        state.merge_over(&into);
+        state.layers.insert(
+            into.clone(),
+            Layer {
+                is: LayerIs::Frozen { whole: true },
+                segments: Vec::new(),
+            },
+        );
+        assert!(
             state.merging(&into, &run).is_err(),
-            "a layer made already is not made again"
+            "a layer that is there already is not made again"
         );
         let lone = [LayerName::from("lyr_lone")];
         state.layers.insert(

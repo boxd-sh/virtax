@@ -439,3 +439,31 @@ async fn a_reader_with_no_volume_here_that_names_the_merge_lets_the_run_go() {
     let_go_by_worker_0(&bench).await;
     bench.end().await;
 }
+
+/// A merge the record refuses is given up by an OrderForget of its layer,
+/// its loan ended, and its disk merged again at a later pass.
+#[tokio::test]
+async fn a_merge_the_record_refuses_is_forgotten_and_the_disk_merged_again() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        let mut here = here.lock().unwrap();
+        here.merges = true;
+        here.merges_refused = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.local.change(two_small_frozen).unwrap();
+    let (_, _, into) = the_merge();
+    eventually("the refused merge is forgotten", || forgets(&bench, &into)).await;
+    eventually("and the disk merged again", || {
+        bench.here.lock().unwrap().merged.len() >= 2
+    })
+    .await;
+    assert!(
+        bench.local.state().volumes[&VolumeName::from("m.root")].frozen
+            == [LayerName::from("m.root.a"), LayerName::from("m.root.b")],
+        "the record keeps the run"
+    );
+    bench.end().await;
+}

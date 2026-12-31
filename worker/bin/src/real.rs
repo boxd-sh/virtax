@@ -144,6 +144,9 @@ pub struct Real {
     granting: tokio::sync::Mutex<()>,
     /// Held across a loan's grants: one loan at a time.
     lending: tokio::sync::Mutex<()>,
+    /// From rules 17: the merged layers whose Merged report the cluster
+    /// refused, not asked of yet.
+    merges_refused: Arc<Mutex<BTreeSet<LayerName>>>,
     /// From rules 17: each layer being merged here, with the most places it
     /// may be granted, one fewer than its run gives back.
     merging: Mutex<BTreeMap<LayerName, u32>>,
@@ -642,6 +645,7 @@ impl Real {
         }
         let outrun_said = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let in_order = InOrder::default();
+        let merges_refused = Arc::new(Mutex::new(BTreeSet::new()));
         #[cfg(test)]
         let reports_seen = ReportsSeen {
             at: Arc::default(),
@@ -658,6 +662,7 @@ impl Real {
             Arc::clone(&switching),
             Arc::clone(&proposing),
             Arc::clone(&in_order),
+            Arc::clone(&merges_refused),
             #[cfg(test)]
             reports_seen.clone(),
         ));
@@ -676,6 +681,7 @@ impl Real {
             granting: tokio::sync::Mutex::new(()),
             lending: tokio::sync::Mutex::new(()),
             merging: Mutex::new(BTreeMap::new()),
+            merges_refused,
             granted: Mutex::new(Granted::default()),
             usage: Mutex::new(BTreeMap::new()),
             overcommit: std::sync::OnceLock::new(),
@@ -1450,6 +1456,7 @@ async fn report_in_order(
     switching: Arc<std::sync::atomic::AtomicBool>,
     proposing: Arc<std::sync::atomic::AtomicBool>,
     in_order: InOrder,
+    merges_refused: Arc<Mutex<BTreeSet<LayerName>>>,
     #[cfg(test)] seen: ReportsSeen,
 ) {
     let mut sequence: u64 = 0;
@@ -1564,6 +1571,15 @@ async fn report_in_order(
                     &report.reported.reported
             {
                 refused_grant(&repository.agreed().1, granted, &refusal.reason);
+            }
+            if let Some(virtax_cluster::apply::Outcome::Refused(refusal)) = outcome.as_ref()
+                && let Some(cluster::reported::Reported::Merged(merged)) = &report.reported.reported
+            {
+                tracing::info!(into = %merged.into, reason = %refusal.reason, "the cluster refused a merge");
+                merges_refused
+                    .lock()
+                    .expect("the refused merges are not poisoned")
+                    .insert(LayerName::from(merged.into.as_str()));
             }
             tracing::debug!(?outcome, "the cluster took a report");
             for registered in &report.registered {
@@ -2912,6 +2928,13 @@ impl Cluster for Real {
     fn own_report_pending(&self, thing: &AnyLayer) -> bool {
         let (_, own) = self.cluster.repository().agreed_and_own();
         reports_whole_or_kept(&own, thing)
+    }
+
+    fn merge_refused(&self, into: &LayerName) -> bool {
+        self.merges_refused
+            .lock()
+            .expect("the refused merges are not poisoned")
+            .remove(into)
     }
 
     fn agreed_reports(&self) -> (u64, u64) {

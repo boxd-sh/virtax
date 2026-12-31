@@ -2461,6 +2461,9 @@ struct Here {
     holds_merges: bool,
     /// Fails every merge.
     fails_merges: bool,
+    /// Tells every merge done of the run's first layer alone, which the
+    /// record refuses.
+    merges_refused: bool,
     /// The replaces ordered: volume and the merged layer.
     replaced: Vec<(String, String)>,
     /// The merges it says it holds unfinished, with its sizes.
@@ -2801,10 +2804,15 @@ impl FakeStorage {
                         ..Default::default()
                     }))];
                 }
+                let refused = here.merges_refused;
                 drop(here);
+                let run = match refused {
+                    true => merge.run[..1].to_vec(),
+                    false => merge.run,
+                };
                 vec![told(wire::told::Told::Merged(wire::TellMerged {
                     volume: merge.volume,
-                    run: merge.run,
+                    run,
                     into: merge.into,
                     places: Some(wire::Places { places: Vec::new() }),
                 }))]

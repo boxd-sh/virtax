@@ -11143,10 +11143,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
         }
+        self.refused_merges();
         lock(&self.disk_merges_failed).retain(|_, since| since.elapsed() < MERGE_AGAIN);
-        // Not while it is held still, moves or has a point being taken: the
-        // record refuses then, and nothing is made for nothing.
-        let busy = machine.moving.is_some()
+        // Not while it is held still, moves, has a point being taken, or is
+        // not running here as wanted (as a hibernation begins): the record
+        // refuses then, and nothing is made for nothing.
+        let in_use = |phase: Phase| matches!(phase, Phase::Running | Phase::Paused);
+        let busy = !in_use(machine.phase)
+            || !in_use(machine.wanted)
+            || machine.on.as_ref() != Some(&node)
+            || machine.moving.is_some()
             || machine.arriving.is_some()
             || state
                 .points
@@ -11245,6 +11251,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
                 disk_merges::Choice::Nothing => {}
             }
+        }
+    }
+
+    /// Gives up each merge under way whose word the record refused, as when
+    /// a capture began meanwhile: its disk is merged again at the next pass.
+    fn refused_merges(&self) {
+        let refused: Vec<(VolumeName, LayerName)> = lock(&self.disk_merges)
+            .iter()
+            .filter(|(_, (_, into))| self.parts.cluster.merge_refused(into))
+            .map(|(volume, (_, into))| (volume.clone(), into.clone()))
+            .collect();
+        for (volume, into) in refused {
+            tracing::warn!(%volume, %into, "the record refused a merge of a disk's frozen layers: it is given up, and the disk merged again");
+            lock(&self.disk_merges).remove(&volume);
+            self.give_up_merge(&volume, &into);
         }
     }
 

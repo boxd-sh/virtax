@@ -215,6 +215,12 @@ pub trait Cluster: Send + Sync + 'static {
         false
     }
 
+    /// Whether the cluster refused this node's report that it merged into
+    /// `into` since it was last asked: said once.
+    fn merge_refused(&self, _into: &LayerName) -> bool {
+        false
+    }
+
     /// Whether this worker follows the cluster now, as [`Cluster::follows`]
     /// waits for: its view has applied a report of this program, so every
     /// report of an earlier run of it that the cluster agreed is in the view,
@@ -539,6 +545,9 @@ pub struct Local {
     stayed: Mutex<Vec<(MachineId, String)>>,
     #[cfg(test)]
     registered: Mutex<Vec<Change>>,
+    /// The merged layers whose Merged this cluster turned down, not asked of
+    /// yet.
+    merges_refused: Mutex<std::collections::BTreeSet<LayerName>>,
     #[cfg(test)]
     held: Mutex<Option<String>>,
     /// Whether a test's cluster takes a machine's transition for one that
@@ -584,6 +593,7 @@ impl Local {
             stayed: Mutex::default(),
             #[cfg(test)]
             registered: Mutex::default(),
+            merges_refused: Mutex::default(),
             #[cfg(test)]
             held: Mutex::default(),
             #[cfg(test)]
@@ -718,6 +728,7 @@ impl Local {
             usage: Mutex::new(None),
             stayed: Mutex::default(),
             registered: Mutex::default(),
+            merges_refused: Mutex::default(),
             held: Mutex::default(),
             #[cfg(test)]
             dropping_transitions: std::sync::atomic::AtomicBool::new(false),
@@ -1009,10 +1020,23 @@ impl Cluster for Local {
         match self.change(|state| state.apply(&change)) {
             Ok(Ok(())) => tracing::info!(?change, "registered"),
             Ok(Err(refused)) => {
-                tracing::warn!(?change, %refused, "the cluster turned a change down")
+                tracing::warn!(?change, %refused, "the cluster turned a change down");
+                if let Change::Merged { into, .. } = &change {
+                    self.merges_refused
+                        .lock()
+                        .expect("the refused merges are not poisoned")
+                        .insert(into.clone());
+                }
             }
             Err(error) => tracing::error!(?change, "cannot keep the state: {error:#}"),
         }
+    }
+
+    fn merge_refused(&self, into: &LayerName) -> bool {
+        self.merges_refused
+            .lock()
+            .expect("the refused merges are not poisoned")
+            .remove(into)
     }
 
     async fn decide(&self, change: Change) -> Result<(), String> {
