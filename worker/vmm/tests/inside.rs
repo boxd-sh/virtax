@@ -1558,7 +1558,87 @@ async fn a_run_an_image_gives_a_user_of_its_own_keeps_its_owner_and_mode() {
 #[tokio::test]
 #[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
 async fn an_image_with_no_run_gets_root_s_with_755() {
-    let (owned, made) = places_owned("VIRTAX_TRY_BOOT_MODE_NONE", &["/run"], "nobody").await;
-    assert_eq!(owned, ["0 0 755"]);
-    assert!(!made, "nobody made a name in the usual /run");
+    // Twice: the second boot finds on the disk the /run the first made.
+    for boot in [1, 2] {
+        let (owned, made) = places_owned("VIRTAX_TRY_BOOT_MODE_NONE", &["/run"], "nobody").await;
+        assert_eq!(owned, ["0 0 755"], "boot {boot}");
+        assert!(!made, "boot {boot}: nobody made a name in the usual /run");
+    }
+}
+
+/// What a machine booted from `boot` has at /tmp, as `stat` says it, what
+/// its boot disk's own /tmp under the place in memory is (seen through a
+/// bind of / that the tmpfs does not cover), whether nobody can make a name
+/// in /tmp, and how many times init said it gave the disk's /tmp the usual
+/// mode.
+async fn tmp_found(boot: &str) -> (String, String, bool, String) {
+    let (running, mut vmm) = booted(&wanted("VIRTAX_TRY_WORK"), &wanted(boot)).await;
+    let place = said(&mut vmm, "stat -c '%u %g %a' /tmp").await;
+    let disk = said(
+        &mut vmm,
+        "mkdir -p /mnt/disk && mount -o bind / /mnt/disk && stat -c '%u %g %a' /mnt/disk/tmp; umount /mnt/disk",
+    )
+    .await;
+    let made = exec(
+        &mut vmm,
+        command_as("nobody", &["sh", "-c", "touch /tmp/made-by-nobody"]),
+        &[],
+    )
+    .await;
+    let told = said(&mut vmm, "dmesg | grep -c 'an earlier release left'").await;
+    stopped(running, vmm).await;
+    (
+        place,
+        disk,
+        made.exited == Some(init::exited::Exited::Code(0)),
+        told,
+    )
+}
+
+/// An image with no /tmp has one anyone writes at every boot: the start
+/// makes the disk's own root's with 1777, so the second boot finds what the
+/// first did.
+#[tokio::test]
+#[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn an_image_with_no_tmp_has_one_anyone_writes_at_every_boot() {
+    for boot in [1, 2] {
+        let (place, disk, made, _) = tmp_found("VIRTAX_TRY_BOOT_TMP_NONE").await;
+        assert_eq!(place, "0 0 1777", "boot {boot}: the place");
+        assert_eq!(disk, "0 0 1777", "boot {boot}: the disk's own");
+        assert!(made, "boot {boot}: nobody writes /tmp");
+    }
+}
+
+/// A /tmp a start of an earlier release left on the boot disk, root's,
+/// empty and 755, is given 1777 on the disk at the first boot, said once,
+/// and found so after.
+#[tokio::test]
+#[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn a_tmp_an_earlier_start_left_is_given_the_usual_mode_on_the_disk_once() {
+    let first = tmp_found("VIRTAX_TRY_BOOT_TMP_LEFT").await;
+    assert_eq!(
+        first,
+        ("0 0 1777".into(), "0 0 1777".into(), true, "1".into()),
+        "the first boot"
+    );
+    let second = tmp_found("VIRTAX_TRY_BOOT_TMP_LEFT").await;
+    assert_eq!(
+        second,
+        ("0 0 1777".into(), "0 0 1777".into(), true, "0".into()),
+        "the second boot: nothing more to give, nothing said"
+    );
+}
+
+/// A /tmp root's with 755 that holds anything is the image's own, and is
+/// kept so, on the disk and in the machine.
+#[tokio::test]
+#[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn a_root_755_tmp_that_holds_anything_keeps_its_mode() {
+    let (place, disk, made, told) = tmp_found("VIRTAX_TRY_BOOT_TMP_KEPT").await;
+    assert_eq!((place.as_str(), disk.as_str()), ("0 0 755", "0 0 755"));
+    assert!(
+        !made,
+        "nobody makes a name in a /tmp the image keeps root's alone"
+    );
+    assert_eq!(told, "0");
 }
