@@ -26,6 +26,7 @@ mod fits;
 mod named;
 mod no_room;
 mod order;
+mod piles;
 mod run;
 mod seen;
 mod store;
