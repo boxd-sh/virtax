@@ -3244,6 +3244,7 @@ impl StorageLink for FakeStorage {
         }
         let lets_go = storage.here.lock().unwrap().lets_go;
         let merges = storage.here.lock().unwrap().merges;
+        let unfinished_merges = storage.here.lock().unwrap().unfinished.clone();
         if !storage.here.lock().unwrap().never_sized {
             saying
                 .send(told(wire::told::Told::Sizes(wire::TellSizes {
@@ -3255,7 +3256,7 @@ impl StorageLink for FakeStorage {
                     keeps_pins: false,
                     lets_go,
                     merges,
-                    unfinished_merges: storage.here.lock().unwrap().unfinished.clone(),
+                    unfinished_merges,
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
