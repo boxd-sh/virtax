@@ -10,6 +10,9 @@ use kvm_ioctls::Kvm;
 
 use super::cpu::{self, Register};
 
+/// Leaf 7's shadow stacks (ECX bit 7).
+const SHADOW_STACKS: u32 = 1 << 7;
+
 type Place = (u32, u32, Register);
 
 /// Each leaf's register's bits: for a machine, those of [`cpu::FEATURES`] it
@@ -55,7 +58,7 @@ impl Shown {
     pub fn shows_shadow_stacks(&self) -> bool {
         self.0
             .get(&(7, 0, Register::Ecx))
-            .is_some_and(|bits| bits & (1 << 7) != 0)
+            .is_some_and(|bits| bits & SHADOW_STACKS != 0)
     }
 
     /// All a host whose KVM supports `supported` can show a machine.
@@ -74,11 +77,27 @@ impl Shown {
         Self(shown)
     }
 
-    /// All this host can show a machine, as its KVM says.
+    /// All this host can show a machine: what its KVM supports, less a
+    /// feature whose state it does not carry, as a machine started here is
+    /// shown it ([`super::cpu::cpuid`]).
     pub fn here() -> anyhow::Result<Self> {
         let kvm = Kvm::new()?;
-        Ok(Self::of_host(
+        Self::carried_of_host(
             &kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?,
+            super::state::carried(),
+        )
+    }
+
+    /// What a host whose KVM supports `supported`, and that carries
+    /// `carried` of a machine's state, can show a machine.
+    pub(super) fn carried_of_host(
+        supported: &CpuId,
+        carried: super::state::Carried,
+    ) -> anyhow::Result<Self> {
+        let mut entries = supported.as_slice().to_vec();
+        super::cpu::carried_only(&mut entries, carried);
+        Ok(Self::of_host(
+            &CpuId::from_entries(&entries).map_err(|error| anyhow::anyhow!("{error:?}"))?,
         ))
     }
 
@@ -87,10 +106,21 @@ impl Shown {
     pub fn lacks(&self, host: &Self) -> Vec<String> {
         self.0
             .iter()
-            .filter_map(|(&(function, index, register), bits)| {
+            .flat_map(|(&(function, index, register), bits)| {
                 let offered = host.0.get(&(function, index, register)).copied();
-                let lacking = bits & !offered.unwrap_or(0);
-                (lacking != 0).then(|| {
+                let mut lacking = bits & !offered.unwrap_or(0);
+                let mut said = Vec::new();
+                // Shadow stacks, said as a person can act on: a host's KVM
+                // gives their pointer from Linux 6.18.
+                if (function, index, register) == (7, 0, Register::Ecx)
+                    && lacking & SHADOW_STACKS != 0
+                {
+                    said.push(String::from(
+                        "shadow stacks, which this host's KVM does not carry (Linux 6.18 or later)",
+                    ));
+                    lacking &= !SHADOW_STACKS;
+                }
+                if lacking != 0 {
                     let named: Vec<String> = (0..32)
                         .filter(|bit| lacking & (1 << bit) != 0)
                         .map(|bit| bit.to_string())
@@ -99,11 +129,12 @@ impl Shown {
                         1 => "bit",
                         _ => "bits",
                     };
-                    format!(
+                    said.push(format!(
                         "leaf {function:#x}.{index} {register:?} {lacking:#x} ({which} {})",
                         named.join(", ")
-                    )
-                })
+                    ));
+                }
+                said
             })
             .collect()
     }
@@ -186,6 +217,42 @@ mod tests {
         }
     }
 
+    /// What a host can show a machine leaves out a feature whose state it
+    /// does not carry, as what a machine started there is shown does: a
+    /// machine shown shadow stacks elsewhere is found lacking them before it
+    /// is built, not at its restore.
+    #[test]
+    fn a_host_that_does_not_carry_shadow_stacks_cannot_show_them() {
+        let supported = CpuId::from_entries(&[entry(7, 0, 0x80 | 0x1, 0)]).expect("fits");
+        let carried = |shadow_stacks| super::super::state::Carried {
+            shadow_stacks,
+            indirect_branches: true,
+        };
+        let machine = Shown::of_machine(&[entry(7, 0, 0x80, 0)]);
+        let carrying = Shown::carried_of_host(&supported, carried(true)).expect("shown");
+        assert!(machine.lacks(&carrying).is_empty());
+        let not = Shown::carried_of_host(&supported, carried(false)).expect("shown");
+        assert!(!machine.lacks(&not).is_empty(), "lacks shadow stacks");
+        assert!(!not.shows_shadow_stacks());
+    }
+
+    /// A host lacking shadow stacks is said so in words a person can act
+    /// on; any other bit lacking beside them is named as before.
+    #[test]
+    fn shadow_stacks_lacking_are_said_in_words() {
+        let machine = Shown::of_machine(&[entry(7, 0, 0x80 | 0x2, 0)]);
+        let host = Shown::of_machine(&[entry(7, 0, 0, 0)]);
+        assert_eq!(
+            machine.lacks(&host),
+            vec![
+                String::from(
+                    "shadow stacks, which this host's KVM does not carry (Linux 6.18 or later)"
+                ),
+                String::from("leaf 0x7.0 Ecx 0x2 (bit 1)"),
+            ]
+        );
+    }
+
     #[test]
     fn what_a_machine_is_shown_reads_back_as_written() {
         let shown = Shown::of_machine(&[
@@ -224,7 +291,7 @@ mod tests {
         assert_eq!(
             machine.lacks(&Shown::of_host(&less)),
             [
-                "leaf 0x7.0 Ecx 0x80 (bit 7)",
+                "shadow stacks, which this host's KVM does not carry (Linux 6.18 or later)",
                 "leaf 0x80000008.0 Ebx 0x100000 (bit 20)"
             ]
         );

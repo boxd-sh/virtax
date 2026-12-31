@@ -346,10 +346,32 @@ fn register_size(id: u64) -> usize {
     1 << ((id & kvm_bindings::KVM_REG_SIZE_MASK) >> kvm_bindings::KVM_REG_SIZE_SHIFT)
 }
 
-/// Every register of its own KVM names for `vcpu`, as KVM_GET_ONE_REG reads
-/// it: the state's registers, as an arm64 processor's are.
+/// The registers of their own this build knows and saves: the pointer of a
+/// shadow stack. Another a later kernel names is left out, said once: the
+/// version a state is saved in, and what a move is judged by, know only
+/// these.
+const KNOWN_REGISTERS: [u64; 1] = [SHADOW_STACK_POINTER];
+
+/// Of the registers `named`, those this build knows, and the rest.
+fn known_and_not(named: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+    named
+        .into_iter()
+        .partition(|id| KNOWN_REGISTERS.contains(id))
+}
+
+/// Every register of its own KVM names for `vcpu` that this build knows,
+/// as KVM_GET_ONE_REG reads it: the state's registers.
 fn read_registers(vcpu: &VcpuFd) -> anyhow::Result<Vec<saved::Register>> {
-    named_registers(vcpu)?
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let (known, unknown) = known_and_not(named_registers(vcpu)?);
+    if !unknown.is_empty() && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let ids: Vec<String> = unknown.iter().map(|id| format!("{id:#x}")).collect();
+        tracing::warn!(
+            registers = %ids.join(", "),
+            "this host's KVM names registers of a processor that this build does not know: they are left out of the machine's state"
+        );
+    }
+    known
         .into_iter()
         .map(|id| {
             let mut value = vec![0; register_size(id)];
@@ -877,11 +899,11 @@ pub fn restore_processor(
     // first, and nothing set after writes it.
     for register in &saved.registers {
         vcpu.set_one_reg(register.id, &register.value)
-            .with_context(|| {
-                format!(
-                    "this host does not take the machine's register {:#x}",
-                    register.id
-                )
+            .with_context(|| match register.id {
+                SHADOW_STACK_POINTER => String::from(
+                    "this host's KVM does not take the machine's shadow stack pointer: shadow stacks need Linux 6.18 or later",
+                ),
+                id => format!("this host does not take the machine's register {id:#x}"),
             })?;
     }
     if saved.registers.is_empty() && cpu::shows_shadow_stacks(&entries) {
@@ -2994,6 +3016,19 @@ mod tests {
             }
         );
         assert_eq!(register_size(SHADOW_STACK_POINTER), 8);
+    }
+
+    /// Only the registers this build knows are saved: one a later kernel
+    /// names is left out, so a state's version and a move's judging, which
+    /// know only these, never meet one they do not.
+    #[test]
+    fn only_the_registers_this_build_knows_are_kept() {
+        let later = kvm_bindings::KVM_REG_X86 | (3 << 32) | kvm_bindings::KVM_REG_SIZE_U64 | 1;
+        assert_eq!(
+            known_and_not(vec![later, SHADOW_STACK_POINTER]),
+            (vec![SHADOW_STACK_POINTER], vec![later])
+        );
+        assert_eq!(known_and_not(Vec::new()), (Vec::new(), Vec::new()));
     }
 
     /// The processor, of a machine of its own, of a host whose KVM shows
