@@ -6004,6 +6004,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     "answers carried back through the ingress node instead of leaving from this worker since the last look, none dropped"
                 );
             }
+            if counted.untranslated > 0 {
+                tracing::info!(
+                    segments = counted.untranslated,
+                    "segments of machines' connections that the host's tracking would not translate were dropped before the outside card since the last look: they would have left under the machine's own address"
+                );
+            }
         }
         self.settle_taps();
         self.shared

@@ -267,6 +267,9 @@ pub struct Network {
     written: Vec<(&'static str, usize)>,
     /// The programs' drops by reason, as last asked.
     dropped: Vec<u64>,
+    /// What the outside card's table had dropped untranslated at the last
+    /// look; none before the first, whose count is taken as where to start.
+    untranslated: Option<u64>,
     /// The public ports and what each pointed at, as the last apply wrote
     /// them to [`names::POINTED`]; none before the first.
     pointed: Option<HashSet<maps::Pointed>>,
@@ -306,6 +309,10 @@ pub struct Counted {
     /// The answers carried back through the ingress node instead of leaving
     /// from this worker, by the reason's name: delivered, not dropped.
     pub carried_back: Vec<(&'static str, u64)>,
+    /// The segments of machines' connections that the host's tracking would
+    /// not translate, dropped before the outside card: they would have left
+    /// under the machine's own address.
+    pub untranslated: u64,
 }
 
 /// The addresses whose connections are to be forgotten outside the lock:
@@ -588,6 +595,7 @@ impl Network {
             connected_writes: 0,
             written: Vec::new(),
             dropped: Vec::new(),
+            untranslated: None,
             pointed: None,
             published: None,
             own_seed,
@@ -2314,6 +2322,12 @@ impl Network {
                 }
                 _ => counted.dropped.push(named),
             }
+        }
+        if self.settings.outside.is_some()
+            && let Some(now) = crate::outside::untranslated()
+        {
+            let before = self.untranslated.replace(now);
+            counted.untranslated = before.map_or(0, |before| now.saturating_sub(before));
         }
         counted
     }

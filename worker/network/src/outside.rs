@@ -30,6 +30,8 @@ use crate::{CardName, Error};
 
 const TABLE: &str = "ip virtax-net";
 const UNANSWERED: &str = "ip virtax-unanswered";
+/// The counter of what the outside card's table drops untranslated.
+const UNTRANSLATED: &str = "untranslated";
 const UNANSWERED_AT_THE_EDGE: &str = "ip virtax-unanswered-edge";
 
 /// Writes the outside card's table, then the table that keeps the host from
@@ -133,15 +135,42 @@ fn translating(outside: &crate::Outside) -> Result<(), Error> {
         ),
         None => String::new(),
     };
+    // A segment of a machine's connection that the host's tracking takes as
+    // invalid (one outside the window it keeps, as a late retransmit can be)
+    // is never translated: nat sees only what is new. Left to go, it would
+    // leave by the card under the machine's own address, so it is dropped
+    // there, and counted.
     nft(&format!(
         "table {TABLE} {{\n\
          \tset nets {{ type ipv4_addr; }}\n\
+         \tcounter {UNTRANSLATED} {{ }}\n\
          \tchain out {{ type nat hook postrouting priority srcnat; policy accept; }}\n\
+         \tchain leaving {{ type filter hook forward priority filter; policy accept; }}\n\
          }}\n\
          flush chain {TABLE} out\n\
+         flush chain {TABLE} leaving\n\
+         add rule {TABLE} leaving oifname \"{card}\" ip saddr @nets ct state invalid counter name {UNTRANSLATED} drop\n\
          {within}\
          add rule {TABLE} out oifname \"{card}\" ip saddr @nets masquerade\n"
     ))
+}
+
+/// How many segments of machines' connections the host's tracking would not
+/// translate were dropped before the outside card, since the table was made;
+/// none when it cannot be read (no table, or no nft).
+pub(crate) fn untranslated() -> Option<u64> {
+    let listed = program()
+        .args(["list", "counter", "ip", "virtax-net", UNTRANSLATED])
+        .output()
+        .ok()?;
+    if !listed.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&listed.stdout);
+    text.split_whitespace()
+        .skip_while(|word| *word != "packets")
+        .nth(1)
+        .and_then(|count| count.parse().ok())
 }
 
 pub(crate) fn translate(addresses: impl IntoIterator<Item = Ipv4Addr>) -> Result<(), Error> {
@@ -271,7 +300,9 @@ pub(crate) fn holds(
         return Ok(false);
     }
     let text = String::from_utf8_lossy(&listed.stdout);
-    let rule = text.contains(&format!("oifname \"{card}\"")) && text.contains("@nets masquerade");
+    let rule = text.contains(&format!("oifname \"{card}\""))
+        && text.contains("@nets masquerade")
+        && text.contains("ct state invalid");
     if !unanswered {
         return Ok(rule && elements(&text) == *nets);
     }
