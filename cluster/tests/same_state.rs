@@ -1115,6 +1115,48 @@ fn from_the_fifth_rules_every_zone_s_records_stand_in_the_order_of_their_keys() 
     assert!(zoned > 0, "the logs make zones of several records");
 }
 
+/// A log at the newest rules this build applies takes its merge of a disk's
+/// frozen layers and both its let-goes, and refuses the merge over the live
+/// layer: what the generator makes of the seventeenth rules is applied, not
+/// only made.
+#[test]
+fn a_log_at_the_newest_rules_takes_its_merge_and_its_let_go() {
+    let rules = virtax_cluster::APPLIES.to;
+    for seed in SEEDS {
+        let mut state = adapter::hold_whole(&generator::start(rules, seed));
+        let mut seen: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
+        for change in generator::generated(seed, steps(seed), rules) {
+            let kind = kind(&change);
+            let outcome = adapter::apply(&mut state, change);
+            if kind == "Reported::Merged" || kind == "Reported::LetGo" {
+                let counted = seen.entry(kind).or_default();
+                match outcome {
+                    Outcome::Done(_) => counted.0 += 1,
+                    Outcome::Refused(_) => counted.1 += 1,
+                }
+            }
+        }
+        assert_eq!(
+            seen.get("Reported::Merged"),
+            Some(&(1, 1)),
+            "seed {seed}: one merge taken, one over the live layer refused"
+        );
+        assert_eq!(
+            seen.get("Reported::LetGo"),
+            Some(&(2, 0)),
+            "seed {seed}: the let-go and the one that finds no row"
+        );
+        assert_eq!(
+            state
+                .table::<virtax_cluster::state::Replacements>()
+                .in_order()
+                .count(),
+            0,
+            "seed {seed}: no row waits once its reader let go"
+        );
+    }
+}
+
 /// What the state keeps and the log holds is what reached.list names, and
 /// nothing else, however deep: a message new to either fails here until it
 /// is put on the list by hand. What the cluster's hosts say of a connected
