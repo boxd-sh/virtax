@@ -1378,6 +1378,7 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
     state.delete::<Pools>(&change.node);
     if crate::rules::ninth(state) {
         pin::worker_left(state, &change.node);
+        merged::worker_left(state, &change.node);
     }
     if fourteenth {
         words_of_one_gone(state, &change.node);
@@ -5808,11 +5809,19 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         Some(Reported::Found(found)) if crate::rules::twelfth(state) => {
             self::lost::found(state, &found, &by)
         }
+        Some(Reported::Merged(merged)) if crate::rules::seventeenth(state) => {
+            merged::said(state, merged, &by)
+        }
+        Some(Reported::LetGo(into)) if crate::rules::seventeenth(state) => {
+            merged::let_go(state, &into, &by)
+        }
         Some(
             Reported::HoldsNothing(_)
             | Reported::Reached(_)
             | Reported::Lost(_)
-            | Reported::Found(_),
+            | Reported::Found(_)
+            | Reported::Merged(_)
+            | Reported::LetGo(_),
         )
         | None => Err(malformed("what was reported")),
     }
@@ -6084,7 +6093,10 @@ fn held_capture_chains(
                 malformed("a captured disk whose top frozen layer at the ask is in its chain")
             })?),
         };
-        let top = match (taken.top.as_str(), read_through(capture, &taken.top)) {
+        let top = match (
+            taken.top.as_str(),
+            merged::read_as_merged(state, read_through(capture, &taken.top)),
+        ) {
             ("", _) if !frozen.is_empty() => {
                 return Err(malformed(
                     "the top frozen layer of a captured disk that has frozen layers",
@@ -6757,6 +6769,7 @@ mod granted_set_tests;
 pub mod lost;
 
 mod holds_nothing;
+mod merged;
 mod reached;
 #[cfg(test)]
 mod reached_tests;

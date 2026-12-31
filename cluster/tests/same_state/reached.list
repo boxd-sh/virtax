@@ -109,6 +109,7 @@ virtax.cluster.MachineRegion
 virtax.cluster.Making
 virtax.cluster.Member
 virtax.cluster.MemoryRegion
+virtax.cluster.Merged
 virtax.cluster.MoveMachine
 virtax.cluster.NewDevice
 virtax.cluster.NewNet
@@ -159,6 +160,7 @@ virtax.cluster.RemoveSecret
 virtax.cluster.RemoveStore
 virtax.cluster.RemoveZone
 virtax.cluster.RenewCertificate
+virtax.cluster.Replaced
 virtax.cluster.Reported
 virtax.cluster.Reported.DiskWaiting
 virtax.cluster.Reported.Dropped
