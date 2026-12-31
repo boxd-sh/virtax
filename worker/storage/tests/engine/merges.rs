@@ -636,13 +636,12 @@ fn every_write_is_answered_across_freezes_merges_and_swaps_round_after_round() {
         })
     };
     let mut frozen: Vec<LayerName> = Vec::new();
-    let mut live = 0u32;
     for round in 0..300u32 {
+        // The live layer is v-{round}; the freeze makes v-{round + 1}.
         engine
-            .freeze(&volume(), name(&format!("v-{}", live + 1)))
+            .freeze(&volume(), name(&format!("v-{}", round + 1)))
             .expect("a freeze");
-        frozen.push(name(&format!("v-{live}")));
-        live += 1;
+        frozen.push(name(&format!("v-{round}")));
         if frozen.len() >= 3 {
             let run = frozen[frozen.len() - 2..].to_vec();
             let into = name(&format!("m-{round}"));
