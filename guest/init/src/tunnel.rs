@@ -572,9 +572,16 @@ async fn patiently<T: Send + 'static>(
     let mut wait = Duration::from_millis(5);
     loop {
         let trying = Arc::clone(&attempt);
-        let tried = tokio::task::spawn_blocking(move || trying())
-            .await
-            .unwrap_or_else(|error| Err(io::Error::other(error)));
+        // A try that hangs (a mount on the socket's path that never answers)
+        // keeps its thread, as it must, but its caller is answered at the
+        // deadline and goes.
+        let tried =
+            match tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(move || trying()))
+                .await
+            {
+                Err(_) => return Err(Unmade::NoAnswer),
+                Ok(tried) => tried.unwrap_or_else(|error| Err(io::Error::other(error))),
+            };
         match tried {
             Ok(made) => return Ok(made),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
