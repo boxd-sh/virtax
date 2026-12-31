@@ -3986,8 +3986,35 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         .in_order()
         .map(|image| image.layer.as_str().into())
         .collect();
+    state.replaced = replaced_of(agreed);
     state.making = makings_of(agreed, &state, &secrets);
     state
+}
+
+/// From rules 17: the layers each merge replaced, by the merged layer, with
+/// the workers that may still read them, as the record keeps them.
+fn replaced_of(agreed: &Agreed) -> BTreeMap<LayerName, state::Replaced> {
+    agreed
+        .table::<virtax_cluster::state::Replacements>()
+        .in_order()
+        .map(|row| {
+            (
+                LayerName::from(row.into.as_str()),
+                state::Replaced {
+                    run: row
+                        .run
+                        .iter()
+                        .map(|layer| LayerName::from(layer.as_str()))
+                        .collect(),
+                    readers: row
+                        .readers
+                        .iter()
+                        .map(|node| NodeName::from(node.as_str()))
+                        .collect(),
+                },
+            )
+        })
+        .collect()
 }
 
 #[path = "real_view.rs"]

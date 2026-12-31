@@ -45,6 +45,13 @@ impl Layer {
     }
 }
 
+/// The layers a merge replaced, kept while a worker may still read them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Replaced {
+    pub run: Vec<LayerName>,
+    pub readers: BTreeSet<NodeName>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Volume {
     pub size: u64,
@@ -348,6 +355,10 @@ pub struct State {
     pub disks_waiting: BTreeMap<VolumeName, String>,
     #[serde(default)]
     pub images: BTreeSet<LayerName>,
+    /// From rules 17: the layers each merge replaced, by the merged layer,
+    /// with the workers that may still read them.
+    #[serde(default)]
+    pub replaced: BTreeMap<LayerName, Replaced>,
     #[serde(default)]
     pub occupied: BTreeSet<(PoolVolumeName, u64)>,
     /// The pieces of the pool the cluster has handed each worker.
@@ -664,6 +675,22 @@ pub enum Change {
     HoldsNothing {
         layer: LayerName,
     },
+    /// From rules 17: `run`, frozen disk layers bottom to top, merged by
+    /// `by`'s storage server into `into`, whole in `places`, which `by`
+    /// holds for it. The record takes `into` in the run's place in every
+    /// chain and keeps the run's places until every reader lets them go.
+    Merged {
+        run: Vec<LayerName>,
+        into: LayerName,
+        places: Vec<(PoolVolumeName, u64)>,
+        by: NodeName,
+    },
+    /// From rules 17: `by` reads no more the layers the merge into `into`
+    /// replaced.
+    LetGo {
+        into: LayerName,
+        by: NodeName,
+    },
     DiskReady {
         disk: VolumeName,
         size: u64,
@@ -785,6 +812,7 @@ impl State {
             pools,
             counter: 0,
             volumes: BTreeMap::new(),
+            replaced: BTreeMap::new(),
             layers: BTreeMap::new(),
             memory: BTreeMap::new(),
             points: BTreeMap::new(),
@@ -1484,6 +1512,77 @@ impl State {
             .collect())
     }
 
+    /// As the record takes a merge: refused unless every volume that names
+    /// a layer of `run` names it all, frozen, in order and with nothing
+    /// between, and each layer of it is whole; then `into` takes its place
+    /// in each, sealed in `places`, and the run is kept for `by` to let go.
+    fn merged(
+        &mut self,
+        run: &[LayerName],
+        into: &LayerName,
+        places: &[(PoolVolumeName, u64)],
+        by: &NodeName,
+    ) -> Result<(), Refused> {
+        if self.replaced.contains_key(into) {
+            return Ok(());
+        }
+        if run.len() < 2
+            || !run
+                .iter()
+                .all(|layer| self.layers.get(layer).is_some_and(Layer::is_whole))
+        {
+            return Err(Refused::Wrong(String::from(
+                "a run of two or more whole frozen layers",
+            )));
+        }
+        let namers: Vec<VolumeName> = self
+            .volumes
+            .iter()
+            .filter(|(_, volume)| run.iter().any(|layer| volume.frozen.contains(layer)))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let at_in = |volume: &Volume| {
+            let at = volume.frozen.iter().position(|layer| *layer == run[0])?;
+            (volume.frozen.get(at..at + run.len()) == Some(run)).then_some(at)
+        };
+        if namers.is_empty()
+            || namers
+                .iter()
+                .any(|name| at_in(&self.volumes[name]).is_none())
+        {
+            return Err(Refused::Wrong(String::from(
+                "a run that every volume naming any of it names whole, in order",
+            )));
+        }
+        for name in &namers {
+            let volume = self.volumes.get_mut(name).expect("a namer");
+            let at = at_in(volume).expect("checked");
+            volume.frozen.splice(at..at + run.len(), [into.clone()]);
+        }
+        self.layers.insert(
+            into.clone(),
+            Layer {
+                is: LayerIs::Frozen { whole: true },
+                segments: places
+                    .iter()
+                    .map(|(on, at)| Placed {
+                        on: on.clone(),
+                        at: *at,
+                        by: by.clone(),
+                    })
+                    .collect(),
+            },
+        );
+        self.replaced.insert(
+            into.clone(),
+            Replaced {
+                run: run.to_vec(),
+                readers: BTreeSet::from([by.clone()]),
+            },
+        );
+        Ok(())
+    }
+
     pub fn apply(&mut self, change: &Change) -> Result<(), Refused> {
         self.applied(change)?;
         let ready: Vec<PointId> = self
@@ -1663,6 +1762,24 @@ impl State {
             Change::Gone { layer, on } => {
                 if let Some(found) = self.memory.get_mut(layer) {
                     found.here.remove(on);
+                }
+                Ok(())
+            }
+            Change::Merged {
+                run,
+                into,
+                places,
+                by,
+            } => self.merged(run, into, places, by),
+            Change::LetGo { into, by } => {
+                if let Some(replaced) = self.replaced.get_mut(into) {
+                    replaced.readers.remove(by);
+                    if replaced.readers.is_empty() {
+                        let replaced = self.replaced.remove(into).expect("just found");
+                        for layer in &replaced.run {
+                            self.layers.remove(layer);
+                        }
+                    }
                 }
                 Ok(())
             }

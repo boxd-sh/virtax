@@ -24,6 +24,27 @@ pub(super) const TIER_RUN: usize = 4;
 /// two lying together of fewest places are merged, whatever their sizes.
 pub(super) const BOUND: usize = 4;
 
+/// The most merges under way on a worker at once.
+pub(super) const AT_ONCE: usize = 2;
+
+/// The name of the layer `run` of `volume` is merged into: derived from the
+/// run, so that the same run is asked under the same name after any restart
+/// or refusal, and never one of a layer frozen out of a live one.
+pub(super) fn into_of(volume: &VolumeName, run: &[LayerName]) -> LayerName {
+    use sha2::Digest as _;
+    let mut hashed = sha2::Sha256::new();
+    for layer in run {
+        hashed.update((layer.0.len() as u64).to_le_bytes());
+        hashed.update(layer.0.as_bytes());
+    }
+    let digest = hashed.finalize();
+    let hex: String = digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    LayerName::from(format!("{}.m{hex}", volume.0).as_str())
+}
+
 /// Which rule chose a merge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rule {

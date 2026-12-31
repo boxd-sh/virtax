@@ -1342,6 +1342,11 @@ struct Shared<C, P> {
     /// name asked at once.
     asks: Arc<asking::Asks>,
     merge_failed: Mutex<BTreeMap<MachineId, Instant>>,
+    /// From rules 17: the merges of a disk's frozen layers ordered and not
+    /// yet taken by the record, by volume: the run and its merged layer.
+    disk_merges: Mutex<BTreeMap<VolumeName, (Vec<LayerName>, LayerName)>>,
+    /// The disks said to wait for room for a merge, said once each.
+    disk_merges_wait: Mutex<BTreeSet<VolumeName>>,
     /// Each region left over that the last listing did not name: one the
     /// next listing leaves out too is taken as gone, never removed by name.
     left_unlisted: Mutex<BTreeSet<(MachineId, RegionName)>>,
@@ -4546,6 +4551,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 bringing: Mutex::default(),
                 asks: Arc::default(),
                 merge_failed: Mutex::default(),
+                disk_merges: Mutex::default(),
+                disk_merges_wait: Mutex::default(),
                 left_unlisted: Mutex::default(),
                 receiving: tokio::sync::Mutex::default(),
                 arrivals: Mutex::default(),
@@ -10954,6 +10961,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// restart or a failure, is finished first, from the chain as the host
     /// module has it and the regions as the cluster has them.
     async fn keep_short(&mut self, state: &State, id: &MachineId) {
+        self.merge_disks(state, id);
         if lock(&self.merge_failed)
             .get(id)
             .is_some_and(|since| since.elapsed() < MERGE_AGAIN)
@@ -10972,6 +10980,145 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Err(error) => {
                 tracing::warn!(%id, "the layers of its memory are not merged: {error:#}");
                 lock(&self.merge_failed).insert(id.clone(), Instant::now());
+            }
+        }
+    }
+
+    /// From rules 17: keeps the frozen layers of machine `id`'s disks open
+    /// here few (see `disk_merges`), one merge a disk at a time and
+    /// [`disk_merges::AT_ONCE`] on the worker; and puts the merged layer in
+    /// the run's place here for each merge the record took that this worker
+    /// still reads.
+    fn merge_disks(&self, state: &State, id: &MachineId) {
+        if self.parts.cluster.rules() < virtax_cluster::rules::SEVENTEENTH
+            || !self.parts.link.heard.read(|heard| heard.merges)
+        {
+            return;
+        }
+        let node = self.node();
+        let Some(machine) = state.machines.get(id) else {
+            return;
+        };
+        let volumes: Vec<VolumeName> = machine
+            .disks
+            .iter()
+            .map(|disk| disk.volume.clone())
+            .filter(|volume| {
+                state
+                    .volumes
+                    .get(volume)
+                    .is_some_and(|found| found.open.as_ref() == Some(&node))
+            })
+            .collect();
+        self.replace_merged(state, &volumes);
+        {
+            // What the record took, or no longer has as it was, is no more
+            // under way.
+            let mut under_way = lock(&self.disk_merges);
+            under_way.retain(|volume, (run, into)| {
+                state.volumes.get(volume).is_some_and(|found| {
+                    !found.frozen.contains(into)
+                        && found
+                            .frozen
+                            .windows(run.len())
+                            .any(|stretch| stretch == run.as_slice())
+                })
+            });
+        }
+        // Not while it is held still, moves or has a point being taken: the
+        // record refuses then, and nothing is made for nothing.
+        let busy = machine.moving.is_some()
+            || machine.arriving.is_some()
+            || state
+                .points
+                .values()
+                .any(|point| point.of == *id && !point.ready && !point.failed);
+        if busy {
+            return;
+        }
+        let pinned: BTreeSet<LayerName> = self
+            .parts
+            .cluster
+            .pinned_here()
+            .into_iter()
+            .filter_map(|layer| match layer {
+                crate::state::AnyLayer::Disk(name) => Some(name),
+                crate::state::AnyLayer::Memory(_) | crate::state::AnyLayer::State(_) => None,
+            })
+            .collect();
+        let used = state.places_used();
+        let room = disk_merges::Room {
+            free: state.free_places(&node, &|on, at| used.holds(on, at)),
+            kept: state.kept(&node),
+        };
+        let namers = std::cell::OnceCell::new();
+        for volume in volumes {
+            let mut under_way = lock(&self.disk_merges);
+            if under_way.contains_key(&volume) || under_way.len() >= disk_merges::AT_ONCE {
+                continue;
+            }
+            let freezing = !self
+                .parts
+                .link
+                .heard
+                .unanswered(&|order| matches!(order, Order::Freeze { volume: frozen, .. } if *frozen == volume))
+                .is_empty();
+            if freezing {
+                continue;
+            }
+            match disk_merges::chosen(state, &namers, &volume, &pinned, room) {
+                disk_merges::Choice::Merge(merge) => {
+                    lock(&self.disk_merges_wait).remove(&volume);
+                    let into = disk_merges::into_of(&volume, &merge.run);
+                    tracing::info!(%id, %volume, first = %merge.run[0], last = %merge.run[merge.run.len() - 1], layers = merge.run.len(), places = merge.places, %into, rule = ?merge.rule, "a disk's frozen layers are merged");
+                    under_way.insert(volume.clone(), (merge.run.clone(), into.clone()));
+                    self.parts.link.order(Order::Merge {
+                        volume,
+                        run: merge.run,
+                        into,
+                    });
+                }
+                disk_merges::Choice::WaitsForRoom { need } => {
+                    if lock(&self.disk_merges_wait).insert(volume.clone()) {
+                        tracing::info!(%id, %volume, need, free = room.free, kept = room.kept, "a disk's frozen layers wait to be merged: the pool has no place for the merged layer, lent or free");
+                    }
+                }
+                disk_merges::Choice::Nothing => {}
+            }
+        }
+    }
+
+    /// Orders the merged layer in the run's place here for each merge the
+    /// record took that names this worker among its readers, on each of
+    /// `volumes` whose chain the record has with it: the storage server
+    /// answers once no read here holds the run, and this worker then lets
+    /// the run go.
+    fn replace_merged(&self, state: &State, volumes: &[VolumeName]) {
+        let node = self.node();
+        for (into, replaced) in &state.replaced {
+            if !replaced.readers.contains(&node) {
+                continue;
+            }
+            for volume in volumes {
+                let names = state
+                    .volumes
+                    .get(volume)
+                    .is_some_and(|found| found.frozen.contains(into));
+                let order = Order::Replace {
+                    volume: volume.clone(),
+                    run: replaced.run.clone(),
+                    into: into.clone(),
+                };
+                let ordered = !self
+                    .parts
+                    .link
+                    .heard
+                    .unanswered(&|waiting| *waiting == order)
+                    .is_empty();
+                if names && !ordered {
+                    tracing::info!(%volume, %into, layers = replaced.run.len(), "the record took a merge of a disk's frozen layers: the merged layer takes the run's place here");
+                    self.parts.link.order(order);
+                }
             }
         }
     }
@@ -16066,7 +16213,7 @@ mod alter;
 mod asking;
 mod built;
 mod deleting;
-mod disk_merges;
+pub(crate) mod disk_merges;
 mod disks;
 pub(crate) mod durable;
 mod forgotten;

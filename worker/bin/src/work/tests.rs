@@ -496,6 +496,7 @@ mod bounded;
 mod brought;
 mod calledoff;
 mod coming;
+mod disk_merges;
 mod disks;
 mod environment_gone;
 mod fetched;
@@ -2452,6 +2453,12 @@ struct Here {
     unchained: Vec<(String, Vec<String>)>,
     /// Says it takes LetGo.
     lets_go: bool,
+    /// Says it takes Merge and Replace (rules 17).
+    merges: bool,
+    /// The merges ordered: volume, run and the merged layer.
+    merged: Vec<(String, Vec<String>, String)>,
+    /// The replaces ordered: volume and the merged layer.
+    replaced: Vec<(String, String)>,
     /// The LetGo orders come: volume, and the layers named with it.
     let_go: Vec<(String, Vec<String>)>,
     /// A LetGo is not answered: a write of the volume is still on its way
@@ -2771,7 +2778,30 @@ impl FakeStorage {
                     layers: unchain.layers,
                 }))]
             }
-            O::Merge(_) | O::Replace(_) => Vec::new(),
+            O::Merge(merge) => {
+                self.here.lock().unwrap().merged.push((
+                    merge.volume.clone(),
+                    merge.run.clone(),
+                    merge.into.clone(),
+                ));
+                vec![told(wire::told::Told::Merged(wire::TellMerged {
+                    volume: merge.volume,
+                    run: merge.run,
+                    into: merge.into,
+                    places: Some(wire::Places { places: Vec::new() }),
+                }))]
+            }
+            O::Replace(replace) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .replaced
+                    .push((replace.volume.clone(), replace.into.clone()));
+                vec![told(wire::told::Told::Replaced(wire::TellReplaced {
+                    volume: replace.volume,
+                    into: replace.into,
+                }))]
+            }
             O::LetGo(let_go) => {
                 let mut here = self.here.lock().unwrap();
                 here.disks.push(("let go", let_go.volume.clone()));
@@ -3211,6 +3241,7 @@ impl StorageLink for FakeStorage {
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
         }
         let lets_go = storage.here.lock().unwrap().lets_go;
+        let merges = storage.here.lock().unwrap().merges;
         if !storage.here.lock().unwrap().never_sized {
             saying
                 .send(told(wire::told::Told::Sizes(wire::TellSizes {
@@ -3221,7 +3252,7 @@ impl StorageLink for FakeStorage {
                     answers_known_store: false,
                     keeps_pins: false,
                     lets_go,
-                    merges: false,
+                    merges,
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
