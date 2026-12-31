@@ -14,8 +14,11 @@ fn name(name: &str) -> LayerName {
     LayerName::from(name)
 }
 
+/// A merge as told: its run and the places of the layer it made.
+type MergeTold = (Vec<LayerName>, Vec<(PoolName, u64)>);
+
 /// What a merge into `into` told, if it did: its run and places.
-fn merged(place: &Place, into: &str) -> Vec<(Vec<LayerName>, Vec<(PoolName, u64)>)> {
+fn merged(place: &Place, into: &str) -> Vec<MergeTold> {
     place
         .record
         .told()
