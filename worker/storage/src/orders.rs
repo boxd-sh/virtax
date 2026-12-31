@@ -177,6 +177,7 @@ impl Job {
                 }),
                 Self::Bring(layer) => crate::ordered::Order::Bring(crate::OrderBring {
                     layers: vec![layer.as_str().to_owned()],
+                    of: Vec::new(),
                 }),
                 Self::Keep { point, state, seen } => {
                     crate::ordered::Order::Keep(crate::OrderKeep {

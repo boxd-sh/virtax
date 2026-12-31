@@ -47,6 +47,24 @@ pub struct PutAwayHeld {
     pub room: u64,
 }
 
+/// What the host module holds of a layer it has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayerState {
+    Whole,
+    /// It lacks the pages `covered_by`, the layers above it, hold: a region
+    /// is made over it only with all of them above it.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "told by the host module's state call, which comes with the module that holds layers in part"
+        )
+    )]
+    InPart {
+        covered_by: Vec<MemoryLayerName>,
+    },
+}
+
 pub trait Memory: Send + Sync + 'static {
     fn create(
         &self,
@@ -75,6 +93,14 @@ pub trait Memory: Send + Sync + 'static {
     fn forget(&self, layer: &MemoryLayerName) -> anyhow::Result<Outcome>;
 
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64>;
+
+    /// What the host module holds of `layer`: none where it has no such
+    /// layer. A module before layers held in part has no call for it, and a
+    /// layer it has, whole or still being received, is taken as whole as it
+    /// always was: a bring waits for the storage server's word as well.
+    fn state(&self, layer: &MemoryLayerName) -> anyhow::Result<Option<LayerState>> {
+        Ok(self.knows(layer)?.then_some(LayerState::Whole))
+    }
 
     /// Whether the host module has `layer` at all: false only where it says
     /// it has no such layer; an error where it cannot be asked, or cannot

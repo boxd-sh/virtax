@@ -13,9 +13,9 @@ use virtax_vmm as vmm;
 
 use crate::cluster::Cluster;
 use crate::config::Paths;
-use crate::link::{Heard, Link, LocalLayer, Order, SeenFile};
+use crate::link::{Covered, Heard, Link, LocalLayer, Order, SeenFile};
 use crate::maker::{ClusterHooks, Maker, Readability};
-use crate::memory::{Memory, Outcome, Received};
+use crate::memory::{LayerState, Memory, Outcome, Received};
 use crate::names::*;
 use crate::state::{
     Before, Boot, Change, Disk, Image, InterruptController, Kept, Machine, Phase, Point, Region,
@@ -412,6 +412,64 @@ fn brought(
         };
         (done + so_far, all + size)
     })
+}
+
+/// The layers above each of `layers` in every chain of `chains` that has it:
+/// those that hold whatever pages of it a region over it reads from them,
+/// so that it may be brought without those pages. A layer at the top of a
+/// chain has none.
+fn above_in(chains: &[Vec<MemoryLayerName>], layers: &[MemoryLayerName]) -> Covered {
+    let mut covered = Covered::new();
+    for layer in layers {
+        let mut above: Option<Vec<MemoryLayerName>> = None;
+        for chain in chains {
+            let Some(at) = chain.iter().position(|other| other == layer) else {
+                continue;
+            };
+            let over = &chain[at + 1..];
+            above = Some(match above {
+                None => over.to_vec(),
+                Some(was) => was
+                    .into_iter()
+                    .filter(|other| over.contains(other))
+                    .collect(),
+            });
+        }
+        if let Some(above) = above.filter(|above| !above.is_empty()) {
+            covered.insert(layer.clone(), above);
+        }
+    }
+    covered
+}
+
+/// What the host module holds of a layer, for regions over it with the
+/// layers `above` above it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayerHere {
+    /// Whole, or held in part with every layer that holds the rest among
+    /// `above`.
+    Enough,
+    /// Held in part, a layer that holds the rest not among `above`: it is
+    /// filled before a region is made over it.
+    Fill,
+    Not,
+}
+
+fn layer_here(
+    memory: &dyn Memory,
+    layer: &MemoryLayerName,
+    above: &[MemoryLayerName],
+) -> LayerHere {
+    match memory.state(layer) {
+        Ok(Some(LayerState::Whole)) => LayerHere::Enough,
+        Ok(Some(LayerState::InPart { covered_by })) => {
+            match covered_by.iter().all(|by| above.contains(by)) {
+                true => LayerHere::Enough,
+                false => LayerHere::Fill,
+            }
+        }
+        Ok(None) | Err(_) => LayerHere::Not,
+    }
 }
 
 /// How many layers the host module lets a region of memory have under it.
@@ -8121,7 +8179,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 let unanswered = heard.unanswered(&of);
                 let silence = match unanswered
                     .iter()
-                    .any(|order| matches!(order, Order::Save(_) | Order::Bring(_)))
+                    .any(|order| matches!(order, Order::Save(_) | Order::Bring(..)))
                 {
                     true => self.silences.saving,
                     false => self.silences.any,
@@ -8832,6 +8890,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .collect()
         };
         let needed: BTreeSet<MemoryLayerName> = regions.iter().flat_map(under).collect();
+        let chains: Vec<Vec<MemoryLayerName>> = regions
+            .iter()
+            .map(|region| region.layers[..region.layers.len().saturating_sub(1)].to_vec())
+            .collect();
+        let above = above_in(&chains, &needed.iter().cloned().collect::<Vec<_>>());
         // Marked while its regions are made over them: no forget of them
         // begins meanwhile, and one under way is waited for (`bring_lacking`).
         let _needed = Marked::new(&self.using, needed.iter().cloned());
@@ -8845,7 +8908,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 if let Some(why) = self.note_no_room(&listed) {
                     return Err(NoRoomForMemory(why).into());
                 }
-                if !self.bring_lacking(id, &needed, &mut confirmed)? {
+                if !self.bring_lacking(id, &needed, &above, &mut confirmed)? {
                     return anyhow::Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -9079,12 +9142,22 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         &self,
         id: &MachineId,
         layers: &BTreeSet<MemoryLayerName>,
+        above: &Covered,
         confirmed: &mut BTreeSet<MemoryLayerName>,
     ) -> anyhow::Result<bool> {
         let state = self.parts.cluster.state();
         let node = self.node();
         let mut lacking = false;
         let mut ordered = Vec::new();
+        let mut covered = Covered::new();
+        let in_part = self.parts.link.heard.read(|heard| heard.brings_runs);
+        let held = |layer: &MemoryLayerName| {
+            layer_here(
+                self.parts.memory.as_ref(),
+                layer,
+                above.get(layer).map_or(&[][..], Vec::as_slice),
+            )
+        };
         for layer in layers {
             // A layer being forgotten is lacking: once its forget ends it
             // is gone, and it is brought like any other.
@@ -9101,9 +9174,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             let here = match listed_here {
                 Some(true) if confirmed.contains(layer) => true,
                 Some(true) => {
-                    let held = self.parts.memory.held(layer).is_ok();
-                    if held {
+                    let now = held(layer);
+                    let enough = now == LayerHere::Enough;
+                    if enough {
                         confirmed.insert(layer.clone());
+                    } else if now == LayerHere::Fill {
+                        tracing::info!(%id, %layer, "a layer of memory held here in part is needed without the layers that hold the rest: it is filled from the pool");
                     } else {
                         tracing::info!(%id, %layer, "a layer of memory the cluster lists here is not in the host module: it is brought again");
                         self.parts.cluster.register(Change::Gone {
@@ -9111,10 +9187,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                             on: node.clone(),
                         });
                     }
-                    held
+                    enough
                 }
                 Some(false) => false,
-                None => self.parts.memory.held(layer).is_ok(),
+                None => held(layer) == LayerHere::Enough,
             };
             if here {
                 lock(&self.bringing).remove(layer);
@@ -9128,10 +9204,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             if under_way {
                 continue;
             }
+            let fill = held(layer) == LayerHere::Fill;
             self.parts
                 .memory
                 .receive(layer, found.size)
                 .context("its memory cannot be received from the pool")?;
+            if let Some(by) = above.get(layer).filter(|_| in_part && !fill) {
+                covered.insert(layer.clone(), by.clone());
+            }
             lock(&self.bringing).insert(layer.clone(), Instant::now());
             ordered.push(layer.clone());
         }
@@ -9141,7 +9221,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 expected.layers.extend(ordered.iter().cloned());
             }
             self.parts.link.heard.forget_no_room(&ordered);
-            self.parts.link.order(Order::Bring(ordered));
+            self.parts.link.order(Order::Bring(ordered, covered));
         }
         Ok(lacking)
     }
@@ -9674,7 +9754,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .link
                 .heard
                 .unanswered(
-                    &|order| matches!(order, Order::Bring(layers) if layers.contains(layer)),
+                    &|order| matches!(order, Order::Bring(layers, _) if layers.contains(layer)),
                 )
                 .is_empty()
     }
@@ -10289,7 +10369,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if carried_from_last && !coming.memory.is_empty() {
             tracing::info!(%id, layers = coming.memory.len(), "a machine whose last came straight is carried on from the pages sent: the layers of its point are not brought");
         }
-        self.bring(Some(&id), &layers).await?;
+        let above = above_in(&self.chains_under(&id), &layers);
+        self.bring(Some(&id), &layers, &above).await?;
         if let Some(expected) = lock(&self.expecting).get_mut(&id) {
             expected.layers.extend(layers.iter().cloned());
         }
@@ -11509,6 +11590,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// The layers under the regions of `id` that the cluster has now, whole
     /// in the pool and not held here: those an expected machine's rounds
     /// do not send, but write over.
+    /// The layers under each region of machine `id`, bottom to top, as the
+    /// cluster has them now: the chains its layers are brought for.
+    fn chains_under(&self, id: &MachineId) -> Vec<Vec<MemoryLayerName>> {
+        self.parts
+            .cluster
+            .state()
+            .machines
+            .get(id)
+            .map(|machine| {
+                machine
+                    .regions
+                    .iter()
+                    .map(|region| region.layers[..region.layers.len().saturating_sub(1)].to_vec())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn under_now(&self, id: &MachineId) -> Vec<MemoryLayerName> {
         let state = self.parts.cluster.state();
         let Some(machine) = state.machines.get(id) else {
@@ -11543,7 +11642,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             if under.is_empty() {
                 break;
             }
-            let failed = self.bring_within(Some(id), &under, until).await.err();
+            let above = above_in(&self.chains_under(id), &under);
+            let failed = self
+                .bring_within(Some(id), &under, &above, until)
+                .await
+                .err();
             let held: Vec<MemoryLayerName> = under
                 .iter()
                 .filter(|layer| self.parts.memory.held(layer).is_ok())
@@ -11572,12 +11675,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         Ok(())
     }
 
+    /// Brings `layers`, each in part where `above` names the layers above it
+    /// in every chain it is brought for ([`above_in`]).
     async fn bring(
         &mut self,
         id: Option<&MachineId>,
         layers: &[MemoryLayerName],
+        above: &Covered,
     ) -> anyhow::Result<()> {
-        self.bring_within(id, layers, Instant::now() + HANDED).await
+        self.bring_within(id, layers, above, Instant::now() + HANDED)
+            .await
     }
 
     /// [`Self::bring`], its wait for the layers to be in the pool and its
@@ -11587,6 +11694,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         &mut self,
         id: Option<&MachineId>,
         layers: &[MemoryLayerName],
+        above: &Covered,
         until: Instant,
     ) -> anyhow::Result<()> {
         let node = self.node();
@@ -11627,7 +11735,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let bringing = async {
             let mut said = false;
             loop {
-                let brought = self.bring_once(layers).await;
+                let brought = self.bring_once(layers, above).await;
                 match brought {
                     Err(error) if error.downcast_ref::<Refused>().is_some() => {
                         if let Some(why) = self.shared.note_no_room(layers) {
@@ -11658,17 +11766,33 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 
-    async fn bring_once(&mut self, layers: &[MemoryLayerName]) -> anyhow::Result<()> {
+    /// Brings those of `layers` the host module lacks, each in part where
+    /// `above` names the layers above it that hold the rest and the storage
+    /// server brings so; one held in part whose layers that hold the rest are
+    /// not all in `above` is filled, brought whole.
+    async fn bring_once(
+        &mut self,
+        layers: &[MemoryLayerName],
+        above: &Covered,
+    ) -> anyhow::Result<()> {
         let node = self.node();
         self.uses(layers.iter().cloned());
         self.forgotten(layers).await;
+        let memory = Arc::clone(&self.parts.memory);
+        let held = |layer: &MemoryLayerName| {
+            layer_here(
+                memory.as_ref(),
+                layer,
+                above.get(layer).map_or(&[][..], Vec::as_slice),
+            )
+        };
         let listed = self.parts.cluster.state();
         for layer in layers.iter().filter(|layer| {
             listed
                 .memory
                 .get(*layer)
                 .is_some_and(|found| found.here.contains(&node))
-                && self.parts.memory.held(layer).is_err()
+                && held(layer) == LayerHere::Not
         }) {
             tracing::info!(%layer, "a layer of memory the cluster lists here is not in the host module: it is brought again");
             self.parts.cluster.register(Change::Gone {
@@ -11678,25 +11802,34 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         let state = self.parts.cluster.state();
         let state = &state;
-        let lacking: Vec<(MemoryLayerName, u64)> = layers
+        // Here when the cluster's record lists it here and the host module
+        // holds what regions over it need: the record lists a worker that
+        // holds a layer in part as having it, and a module before layers held
+        // in part tells a layer being received as one it has.
+        let lacking: Vec<(MemoryLayerName, u64, bool)> = layers
             .iter()
-            .filter_map(|layer| match state.memory.get(layer) {
-                Some(found) if found.here.contains(&node) => None,
-                Some(found) if found.whole => Some(Ok((layer.clone(), found.size))),
-                Some(_) => Some(Err(anyhow!(
+            .filter_map(|layer| match (held(layer), state.memory.get(layer)) {
+                (LayerHere::Enough, Some(found)) if found.here.contains(&node) => None,
+                (LayerHere::Enough, None) => None,
+                (held, Some(found)) if found.whole => {
+                    Some(Ok((layer.clone(), found.size, held == LayerHere::Fill)))
+                }
+                (_, Some(found)) if found.here.contains(&node) => None,
+                (_, Some(_)) => Some(Err(anyhow!(
                     "its memory is neither on this worker nor in the pool yet"
                 ))),
-                None if self.parts.memory.held(layer).is_ok() => None,
-                None => Some(Err(anyhow!("a part of its memory is known nowhere"))),
+                (_, None) => Some(Err(anyhow!("a part of its memory is known nowhere"))),
             })
             .collect::<anyhow::Result<_>>()?;
         if lacking.is_empty() {
             return Ok(());
         }
-        self.uses(lacking.iter().map(|(layer, _)| layer.clone()));
-        let names: Vec<MemoryLayerName> = lacking.iter().map(|(layer, _)| layer.clone()).collect();
+        self.uses(lacking.iter().map(|(layer, ..)| layer.clone()));
+        let names: Vec<MemoryLayerName> = lacking.iter().map(|(layer, ..)| layer.clone()).collect();
+        let in_part = self.parts.link.heard.read(|heard| heard.brings_runs);
         let mut ordered = Vec::new();
-        for (layer, size) in &lacking {
+        let mut covered = Covered::new();
+        for (layer, size, fill) in &lacking {
             let under_way = self.bringing(layer);
             if under_way {
                 tracing::info!(%layer, "a layer of memory is being brought already; it is waited for, not ordered again");
@@ -11707,28 +11840,39 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .memory
                 .receive(layer, *size)
                 .with_context(|| String::from("its memory cannot be received from the pool"))?;
-            if received == Received::HeldAlready {
-                tracing::info!(%layer, "a layer of memory is here already from an earlier try; it is brought again whole");
+            match (fill, received) {
+                (true, _) => {
+                    tracing::info!(%layer, "a layer of memory held here in part is needed without the layers that hold the rest: it is filled from the pool");
+                }
+                (false, Received::HeldAlready) => {
+                    tracing::info!(%layer, "a layer of memory is here already from an earlier try; it is brought again whole");
+                }
+                (false, Received::Made) => {
+                    if let Some(by) = above.get(layer).filter(|_| in_part) {
+                        covered.insert(layer.clone(), by.clone());
+                    }
+                }
             }
             lock(&self.bringing).insert(layer.clone(), Instant::now());
             ordered.push(layer.clone());
         }
         if !ordered.is_empty() {
             self.parts.link.heard.forget_no_room(&ordered);
-            self.parts.link.order(Order::Bring(ordered));
+            self.parts.link.order(Order::Bring(ordered, covered));
         }
         let brought = self
             .until_cluster(
                 BRINGING,
                 "its memory to come from the pool",
-                |order| matches!(order, Order::Bring(brought) if brought.iter().any(|layer| names.contains(layer))),
+                |order| matches!(order, Order::Bring(brought, _) if brought.iter().any(|layer| names.contains(layer))),
                 |_| {
-                    // One the cluster let go of meanwhile is not waited for.
+                    // One the cluster let go of meanwhile is not waited for;
+                    // one here is waited for until the host module holds
+                    // what regions over it need.
                     names.iter().all(|layer| {
-                        self.parts
-                            .cluster
-                            .memory_layer(layer)
-                            .is_none_or(|found| found.here.contains(&node))
+                        self.parts.cluster.memory_layer(layer).is_none_or(|found| {
+                            found.here.contains(&node) && held(layer) == LayerHere::Enough
+                        })
                     })
                 },
             )
@@ -12328,7 +12472,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .iter()
                 .flat_map(|region| region.layers.iter().cloned())
                 .collect();
-            self.bring(Some(id), &layers).await?;
+            let chains: Vec<Vec<MemoryLayerName>> =
+                regions.iter().map(|region| region.layers.clone()).collect();
+            self.bring(Some(id), &layers, &above_in(&chains, &layers))
+                .await?;
         }
         let before = self.give_up_regions_before(id).await?;
         let made = self.make(id, wanted, &regions, keeping);

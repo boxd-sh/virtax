@@ -44,6 +44,10 @@ impl TryFrom<wire::AnyLayer> for LocalLayer {
     }
 }
 
+/// The layers of a bring that come in part, each with the layers above it
+/// that hold the rest: a layer it does not name comes whole.
+pub type Covered = BTreeMap<MemoryLayerName, Vec<MemoryLayerName>>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Order {
     Warm(VolumeName),
@@ -59,7 +63,10 @@ pub enum Order {
         if_written: bool,
     },
     Save(MemoryLayerName),
-    Bring(Vec<MemoryLayerName>),
+    /// Bring `layers`: each whole, or one `covered` names with the layers
+    /// above it that hold the rest, only what those do not hold. Covered
+    /// only to a server that said it brings so ([`Hearing::brings_runs`]).
+    Bring(Vec<MemoryLayerName>, Covered),
     Keep {
         point: PointId,
         state: Saved,
@@ -188,9 +195,26 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 if_written,
             }),
             Order::Save(layer) => O::Save(wire::OrderSave { layer: layer.0 }),
-            Order::Bring(layers) => O::Bring(wire::OrderBring {
-                layers: layers.into_iter().map(|layer| layer.0).collect(),
-            }),
+            Order::Bring(layers, mut covered) => {
+                let (of, whole): (Vec<_>, Vec<_>) = layers
+                    .into_iter()
+                    .map(|layer| {
+                        let by = covered.remove(&layer).unwrap_or_default();
+                        (layer, by)
+                    })
+                    .partition(|(_, by)| !by.is_empty());
+                O::Bring(wire::OrderBring {
+                    layers: whole.into_iter().map(|(layer, _)| layer.0).collect(),
+                    of: of
+                        .into_iter()
+                        .map(|(layer, by)| wire::BringOf {
+                            layer: layer.0,
+                            runs: Vec::new(),
+                            covered_by: by.into_iter().map(|above| above.0).collect(),
+                        })
+                        .collect(),
+                })
+            }
             Order::Keep { point, state, seen } => O::Keep(wire::OrderKeep {
                 point: point.0,
                 state: state.0,
@@ -317,7 +341,20 @@ impl TryFrom<wire::Ordered> for Order {
                 if_written: freeze.if_written,
             },
             O::Save(save) => Order::Save(save.layer.into()),
-            O::Bring(bring) => Order::Bring(bring.layers.into_iter().map(Into::into).collect()),
+            O::Bring(bring) => {
+                let mut covered = Covered::new();
+                let of = bring.of.into_iter().map(|of| {
+                    let layer = MemoryLayerName::from(of.layer);
+                    let by: Vec<MemoryLayerName> =
+                        of.covered_by.into_iter().map(Into::into).collect();
+                    if !by.is_empty() {
+                        covered.insert(layer.clone(), by);
+                    }
+                    layer
+                });
+                let layers = bring.layers.into_iter().map(Into::into).chain(of).collect();
+                Order::Bring(layers, covered)
+            }
             O::Keep(keep) => Order::Keep {
                 point: keep.point.into(),
                 state: Saved(keep.state),
@@ -463,6 +500,9 @@ pub struct Heard {
     /// Whether the storage server said it takes LetGo: one of a build before
     /// would refuse it as an order of no kind.
     pub lets_go: bool,
+    /// Whether the storage server said it brings a layer in part: one of a
+    /// build before brings every layer whole, and is ordered so.
+    pub brings_runs: bool,
     /// How far each layer or point's state ordered pinned is on this worker's
     /// own disk, as the storage server last told it on this link.
     pub pinned: BTreeMap<crate::state::AnyLayer, PinnedHere>,
@@ -605,6 +645,7 @@ impl Heard {
         self.keeps_logs = false;
         self.keeps_pins = false;
         self.lets_go = false;
+        self.brings_runs = false;
         self.pinned.clear();
         self.deletes_given_back.clear();
     }
@@ -723,7 +764,7 @@ impl Order {
             | Order::WarmHeld(_)
             | Order::Freeze { .. }
             | Order::Save(_)
-            | Order::Bring(_)
+            | Order::Bring(..)
             | Order::Keep { .. }
             | Order::Fetch { .. }
             | Order::Drop { .. }
@@ -771,7 +812,7 @@ impl Order {
             | Order::Delete(_) => true,
             Order::Freeze { .. }
             | Order::Save(_)
-            | Order::Bring(_)
+            | Order::Bring(..)
             | Order::Grow { .. }
             | Order::KnownStore { .. }
             | Order::Forget(_)
@@ -785,7 +826,7 @@ impl Order {
     /// started again is not carrying out, and which skips a layer whole or
     /// held already.
     fn is_given_again(&self) -> bool {
-        self.is_repeatable() || matches!(self, Order::Save(_) | Order::Bring(_))
+        self.is_repeatable() || matches!(self, Order::Save(_) | Order::Bring(..))
     }
 
     /// Whether `other` is the same order, for the same thing.
@@ -802,7 +843,7 @@ impl Order {
     /// layer comes). None when `waiting` is nothing of it.
     fn left_in(&self, waiting: &Order) -> Option<Order> {
         match (self, waiting) {
-            (Order::Bring(sent), Order::Bring(left))
+            (Order::Bring(sent, _), Order::Bring(left, _))
                 if !left.is_empty() && left.iter().all(|layer| sent.contains(layer)) =>
             {
                 Some(waiting.clone())
@@ -1433,7 +1474,7 @@ impl Link {
             }),
             Order::Freeze { .. }
             | Order::Save(_)
-            | Order::Bring(_)
+            | Order::Bring(..)
             | Order::Keep { .. }
             | Order::Grow { .. }
             | Order::KnownStore { .. }
@@ -1800,7 +1841,7 @@ async fn hear<C: Cluster>(
                                 heard.give_up_refused.insert(volume.clone());
                             }
                         }
-                        if let Order::Bring(layers) = &order
+                        if let Order::Bring(layers, _) = &order
                             && failed.no_room
                         {
                             heard.no_room.extend(layers.iter().cloned());
@@ -2065,6 +2106,7 @@ async fn hear<C: Cluster>(
                         heard.keeps_logs = sizes.keeps_logs;
                         heard.keeps_pins = sizes.keeps_pins;
                         heard.lets_go = sizes.lets_go;
+                        heard.brings_runs = sizes.brings_runs;
                         heard.deletes_given_back = sizes
                             .pools
                             .iter()
@@ -2335,8 +2377,9 @@ async fn hear<C: Cluster>(
                             }
                             Change::Here { layer: here, .. } => {
                                 heard.answered(|order| match order {
-                                    Order::Bring(layers) => {
+                                    Order::Bring(layers, covered) => {
                                         layers.retain(|layer| layer != here);
+                                        covered.remove(here);
                                         layers.is_empty()
                                     }
                                     _ => false,

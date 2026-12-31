@@ -506,6 +506,7 @@ mod handover;
 mod held;
 mod hibernation;
 mod idle_disks;
+mod in_part;
 mod lacking;
 mod last;
 mod layers;
@@ -540,6 +541,9 @@ const MIB: u64 = 1 << 20;
 
 #[derive(Default)]
 struct Module {
+    /// The storage server's stand-in, whose brings in part make a layer held
+    /// in part here (`Here::in_part`).
+    told_by: Option<Arc<Mutex<Here>>>,
     /// Reads a moving machine's memory region by region, as a worker that
     /// puts memory away does: through a reader made for a list of regions,
     /// which reads the pages as `paged`.
@@ -774,6 +778,20 @@ impl Memory for FakeMemory {
         let mut module = self.0.lock().unwrap();
         if let Some(missing) = over.iter().find(|layer| !module.layers.contains(*layer)) {
             bail!("no such layer {missing}");
+        }
+        // As the host module: a layer held in part only with every layer
+        // that holds the rest above it.
+        if let Some(here) = &module.told_by {
+            let in_part = here.lock().unwrap().in_part.clone();
+            for (at, layer) in over.iter().enumerate() {
+                if let Some(by) = in_part.get(layer.0.as_str())
+                    && !by
+                        .iter()
+                        .all(|by| over[at + 1..].iter().any(|above| above.0.as_str() == by))
+                {
+                    bail!("LAYER_INCOMPLETE: {layer} is held in part");
+                }
+            }
         }
         module.counter += 1;
         let name = RegionName::from(format!("region-{}", module.counter));
@@ -1015,6 +1033,23 @@ impl Memory for FakeMemory {
                 })
                 .collect(),
         ))
+    }
+
+    fn state(&self, layer: &MemoryLayerName) -> anyhow::Result<Option<crate::memory::LayerState>> {
+        let in_part = {
+            let module = self.0.lock().unwrap();
+            module
+                .told_by
+                .as_ref()
+                .and_then(|here| here.lock().unwrap().in_part.get(layer.0.as_str()).cloned())
+        };
+        Ok(match (self.knows(layer)?, in_part) {
+            (false, _) => None,
+            (true, Some(by)) => Some(crate::memory::LayerState::InPart {
+                covered_by: by.into_iter().map(MemoryLayerName::from).collect(),
+            }),
+            (true, None) => Some(crate::memory::LayerState::Whole),
+        })
     }
 
     fn knows(&self, layer: &MemoryLayerName) -> anyhow::Result<bool> {
@@ -2452,6 +2487,14 @@ struct Here {
     unchained: Vec<(String, Vec<String>)>,
     /// Says it takes LetGo.
     lets_go: bool,
+    /// Says it brings a layer in part (TellSizes.brings_runs).
+    brings_runs: bool,
+    /// The layers brought in part, each with the layers it was said to be
+    /// covered by, as they came.
+    brought_of: Vec<(String, Vec<String>)>,
+    /// The layers the host module holds in part, as the brings in part left
+    /// them: a whole bring of one fills it.
+    in_part: BTreeMap<String, Vec<String>>,
     /// The LetGo orders come: volume, and the layers named with it.
     let_go: Vec<(String, Vec<String>)>,
     /// A LetGo is not answered: a write of the volume is still on its way
@@ -3099,14 +3142,20 @@ impl FakeStorage {
                 }))]
             }
             O::Bring(bring) => {
-                self.here
-                    .lock()
-                    .unwrap()
-                    .brings
-                    .extend(bring.layers.iter().cloned());
+                let mut here = self.here.lock().unwrap();
+                here.brings.extend(bring.layers.iter().cloned());
+                for layer in &bring.layers {
+                    here.in_part.remove(layer);
+                }
+                for of in &bring.of {
+                    here.brought_of
+                        .push((of.layer.clone(), of.covered_by.clone()));
+                    here.in_part.insert(of.layer.clone(), of.covered_by.clone());
+                }
                 bring
                     .layers
                     .into_iter()
+                    .chain(bring.of.into_iter().map(|of| of.layer))
                     .map(|layer| told(wire::told::Told::Here(wire::TellHere { layer })))
                     .collect()
             }
@@ -3210,6 +3259,7 @@ impl StorageLink for FakeStorage {
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
         }
         let lets_go = storage.here.lock().unwrap().lets_go;
+        let brings_runs = storage.here.lock().unwrap().brings_runs;
         if !storage.here.lock().unwrap().never_sized {
             saying
                 .send(told(wire::told::Told::Sizes(wire::TellSizes {
@@ -3220,6 +3270,7 @@ impl StorageLink for FakeStorage {
                     answers_known_store: false,
                     keeps_pins: false,
                     lets_go,
+                    brings_runs,
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
@@ -7263,6 +7314,7 @@ impl Bench {
         before(directory.path(), &local, &here);
         let processes = Arc::new(FakeProcesses::default());
         let memory = FakeMemory::default();
+        memory.0.lock().unwrap().told_by = Some(here.clone());
         let worker = Worker::new(Parts {
             cluster: local.clone(),
             link: Link::open(link_at, local.clone()),
@@ -7688,7 +7740,7 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         ended: None,
         forget_again: None,
     };
-    hand.bring(None, std::slice::from_ref(&layer))
+    hand.bring(None, std::slice::from_ref(&layer), &Default::default())
         .await
         .expect("a layer the module holds already counts as received, and is brought again");
     assert!(

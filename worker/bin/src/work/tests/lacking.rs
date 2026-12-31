@@ -83,7 +83,7 @@ async fn a_layer_the_cluster_lists_here_but_the_host_module_let_go_is_brought_ag
         ended: None,
         forget_again: None,
     };
-    hand.bring(None, std::slice::from_ref(&layer))
+    hand.bring(None, std::slice::from_ref(&layer), &Default::default())
         .await
         .expect("the layer is brought");
     assert!(
