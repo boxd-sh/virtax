@@ -133,6 +133,29 @@ impl Incoming {
         self.file.write_all_at(data, from)
     }
 
+    /// Ends a bring that left holes: the layer is held in part, every page
+    /// it lacks held by the layers `covered_by` names, the layers above it
+    /// in the chain it is brought under. Their being there is not checked
+    /// here: `create` checks that every one stands above the layer. On a
+    /// module from before layers held in part it fails as
+    /// [`crate::before_layers_in_part`] says, and the layer is not finished.
+    pub fn finish_covered(self, covered_by: &[MemoryLayerName]) -> io::Result<()> {
+        if covered_by.len() > abi::MOST_LAYERS {
+            return Err(io::Error::other(format!(
+                "{} coverers, more than a chain has",
+                covered_by.len()
+            )));
+        }
+        let mut argument = abi::Covered::zeroed();
+        argument.count = u32::try_from(covered_by.len()).map_err(io::Error::other)?;
+        for (slot, layer) in argument.covered.iter_mut().zip(covered_by) {
+            *slot = layer.encode();
+        }
+        // SAFETY: the argument is the struct this ioctl takes, and lives through the call.
+        unsafe { abi::finish_covered(self.file.as_raw_fd(), &mut *argument) }?;
+        Ok(())
+    }
+
     pub fn finish(self) -> io::Result<()> {
         // SAFETY: finish takes no argument.
         unsafe { abi::finish(self.file.as_raw_fd()) }?;

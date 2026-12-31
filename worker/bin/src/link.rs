@@ -190,6 +190,7 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
             Order::Save(layer) => O::Save(wire::OrderSave { layer: layer.0 }),
             Order::Bring(layers) => O::Bring(wire::OrderBring {
                 layers: layers.into_iter().map(|layer| layer.0).collect(),
+                of: Vec::new(),
             }),
             Order::Keep { point, state, seen } => O::Keep(wire::OrderKeep {
                 point: point.0,

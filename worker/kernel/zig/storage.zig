@@ -139,5 +139,58 @@ export fn virtax_storage_lay(layer: *Layer, first: u64, count: u64, pages: [*]*k
 }
 
 export fn virtax_storage_finish(layer: *Layer) callconv(.c) void {
+    kernel.lock.hold();
+    defer kernel.lock.release();
     layer.markWhole();
+    if (layer.covered) |covers| {
+        layer.covered = null;
+        kernel.heap.free(covers);
+    }
+}
+
+/// Ends a bring that left holes: the layer is held in part, the pages it
+/// lacks held by the `count` layers `coverers` names. Their being
+/// there is not checked here: a region over it is made only where every one
+/// of them stands above it.
+export fn virtax_storage_finish_covered(layer: *Layer, coverers: [*]const abi.Name, count: u32) callconv(.c) c_int {
+    if (count == 0 or count > abi.most_layers) return -E.INVAL;
+    for (coverers[0..count]) |*name| {
+        if (!names.isValid(name)) return -E.INVAL;
+    }
+    const covers = kernel.heap.make(Layer.Covers) orelse return -E.NOMEM;
+    covers.count = count;
+    @memcpy(covers.names[0..count], coverers[0..count]);
+    kernel.lock.hold();
+    defer kernel.lock.release();
+    if (layer.isWhole()) {
+        kernel.heap.free(covers);
+        return -E.PERM;
+    }
+    if (layer.covered) |was| kernel.heap.free(was);
+    layer.covered = covers;
+    return 0;
+}
+
+/// The page the layer holds at `index` into `held` (null where it holds
+/// none), one put away before the fill began brought back for it: while it
+/// is filled nothing else writes it, and nothing puts it away (Away passes
+/// over a layer filling), so the page stays the layer's through the write.
+/// A page that cannot be brought back fails the write (EIO): it is never
+/// written over unseen.
+export fn virtax_storage_held(layer: *Layer, index: u64, held: *?*kernel.Page) callconv(.c) c_int {
+    held.* = null;
+    if (index >= layer.pages) return 0;
+    held.* = layer.storePage(index) catch |failure| return switch (failure) {
+        error.OutOfMemory => -E.NOMEM,
+        error.Unreadable => -E.IO,
+    };
+    return 0;
+}
+
+/// Whether the layer is held in part: a write of a page it holds is then
+/// compared, never laid, as running regions read that page.
+export fn virtax_storage_in_part(layer: *Layer) callconv(.c) bool {
+    kernel.lock.hold();
+    defer kernel.lock.release();
+    return layer.inPart();
 }

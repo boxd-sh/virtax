@@ -4047,3 +4047,67 @@ fn a_keep_under_two_pages_is_refused_and_two_pages_serve_every_fault() {
         "every page written beyond a keep of two pages reads as written"
     );
 }
+
+/// A layer held in part whose pages are put away before it is filled: a fill
+/// that writes one of them again is compared with it, brought back, never laid
+/// over it unseen. The same bytes are nothing, other bytes are refused (EIO),
+/// and the running region reads the page as it was.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_page_put_away_of_a_layer_held_in_part_is_compared_when_it_is_filled() {
+    const REGION: u64 = 32 * MIB / PAGE;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let storage = Storage::open().unwrap();
+    let file = File::made("in-part", 256 * MIB);
+    let keep = LEAST_KEEP;
+    let _away = put_away(&control, &file, keep);
+    let top = crate::common::layer(&format!("away-top-{run}"));
+    let under = crate::common::layer(&format!("away-under-{run}"));
+    let lower: Vec<u64> = (0..REGION / 2).collect();
+    let upper: Vec<u64> = (REGION / 2..REGION).collect();
+    crate::in_part::brought(&control, &storage, &top, REGION, &lower, 0xa0, &[]);
+    crate::in_part::brought(
+        &control,
+        &storage,
+        &under,
+        REGION,
+        &upper,
+        0xb0,
+        std::slice::from_ref(&top),
+    );
+    let (region, mapping) = mapped(
+        &control,
+        REGION,
+        &[under.clone(), top.clone()],
+        &format!("away-in-part-{run}"),
+    );
+    // The away thread keeps the 2,048 pages touched last (8 MiB): those at
+    // the end of what was written. The first pages written of the lower
+    // layer go out first.
+    settled(&control, Asked::PutAway(REGION * PAGE - 8 * MIB));
+    let index = REGION / 2 + 2;
+    let fill = storage.incoming(&under).unwrap().unwrap();
+    fill.write(index * PAGE, &crate::common::stamped(index, 0xb0))
+        .expect("a page put away, written with its own bytes, is nothing");
+    assert_eq!(
+        fill.write((index - 1) * PAGE, &crate::common::stamped(index - 1, 0x44))
+            .map_err(|error| error.raw_os_error()),
+        Err(Some(5)),
+        "a page put away, written with other bytes, is refused (EIO)"
+    );
+    drop(fill);
+    assert_eq!(
+        mapping.page(index - 1),
+        crate::common::stamped(index - 1, 0xb0),
+        "it reads as it was"
+    );
+    assert_eq!(
+        mapping.page(0),
+        crate::common::stamped(0, 0xa0),
+        "a page it lacks is its coverer's"
+    );
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&under, &top]);
+    stop_putting_away(&control);
+}

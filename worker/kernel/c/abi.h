@@ -5,13 +5,18 @@
 #include <linux/types.h>
 
 #define VIRTAX_NAME_SIZE 64
+/* The most layers a region stands on, as abi.zig's most_layers. */
+#define VIRTAX_MOST_LAYERS 64
 #define VIRTAX_NO_SUCH_MEMORY 5
 #define VIRTAX_KIND 'x'
 /*
  * The number of this ABI: the ioctls and their structs, here, in abi.zig and
- * in src/abi.rs, which must all say the same. Whoever changes any of them
- * makes it one more in all three. The module will not load when abi.zig
- * says another, and programs refuse a module whose number they do not know.
+ * in src/abi.rs, which must all say the same. Whoever changes one there is,
+ * or what it does, makes it one more in all three; an ioctl added, which a
+ * module before it answers ENOTTY, leaves it as it is, so that a worker of
+ * either build runs on a module of either. The module will not load when
+ * abi.zig says another, and programs refuse a module whose number they do
+ * not know.
  */
 #define VIRTAX_ABI 2
 
@@ -65,5 +70,17 @@ struct virtax_release {
 #define VIRTAX_STORAGE_INCOMING _IOWR(VIRTAX_KIND, 2, struct virtax_open)
 #define VIRTAX_STORAGE_PAGES _IOWR(VIRTAX_KIND, 3, struct virtax_runs)
 #define VIRTAX_STORAGE_FINISH _IO(VIRTAX_KIND, 4)
+
+/*
+ * What a bring that left holes says of the layer as it finishes it: the
+ * `count` layers above it that hold every page it lacks, its coverers.
+ */
+struct virtax_covered {
+	u32 count;
+	u32 reserved;
+	char covered[VIRTAX_MOST_LAYERS][VIRTAX_NAME_SIZE];
+};
+
+#define VIRTAX_STORAGE_FINISH_COVERED _IOWR(VIRTAX_KIND, 5, struct virtax_covered)
 
 #endif

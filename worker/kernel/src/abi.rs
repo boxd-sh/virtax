@@ -21,6 +21,13 @@ pub const NO_ROOM: u32 = 10;
 pub const IN_MEMORY: u32 = 11;
 pub const KEEP_TOO_SMALL: u32 = 12;
 
+/// A layer's state, as `state` tells it: whole; held in part, the pages it
+/// lacks held by the layers `covered` names (its coverers); or being
+/// received, not yet finished.
+pub const WHOLE: u32 = 0;
+pub const IN_PART: u32 = 1;
+pub const RECEIVING: u32 = 2;
+
 pub const PROVIDED: u32 = 0;
 pub const SHARED: u32 = 1;
 pub const OWN: u32 = 2;
@@ -173,6 +180,27 @@ pub struct Receive {
 }
 
 #[repr(C)]
+pub struct State {
+    pub layer: Name,
+    pub failure: u32,
+    /// WHOLE, IN_PART or RECEIVING.
+    pub state: u32,
+    /// How many of `covered` name the layer's coverers (IN_PART only).
+    pub count: u32,
+    pub reserved: u32,
+    pub covered: [Name; MOST_LAYERS],
+}
+
+/// What a bring that left holes says of the layer as it finishes it: the
+/// layers above it that hold every page it lacks.
+#[repr(C)]
+pub struct Covered {
+    pub count: u32,
+    pub reserved: u32,
+    pub covered: [Name; MOST_LAYERS],
+}
+
+#[repr(C)]
 pub struct Holds {
     pub layer: Name,
     /// The address of the caller's array of `capacity` Pages the layer's runs are told in.
@@ -314,6 +342,7 @@ nix::ioctl_readwrite!(merge, b'x', 13, Merge);
 nix::ioctl_readwrite!(read, b'x', 14, Read);
 nix::ioctl_readwrite!(write, b'x', 15, Write);
 nix::ioctl_readwrite!(regions, b'x', 16, Regions);
+nix::ioctl_readwrite!(state, b'x', 17, State);
 nix::ioctl_readwrite!(take, b'x', 1, Take);
 nix::ioctl_readwrite!(release, b'x', 2, Release);
 nix::ioctl_none!(seal, b'x', 3);
@@ -321,6 +350,7 @@ nix::ioctl_readwrite!(outgoing, b'x', 1, Open);
 nix::ioctl_readwrite!(incoming, b'x', 2, Open);
 nix::ioctl_readwrite!(pages, b'x', 3, Runs);
 nix::ioctl_none!(finish, b'x', 4);
+nix::ioctl_readwrite!(finish_covered, b'x', 5, Covered);
 
 /// # Safety
 /// The type is made only of integers and arrays of them, so that all zeroes is a valid value.
@@ -340,5 +370,5 @@ macro_rules! plain {
 
 plain!(
     Import, Create, Export, Map, Freeze, Merge, Read, Write, Written, Receive, Holds, Remove,
-    Forget, PutAway, Held, Open, Runs, Take, Listed, Regions
+    Forget, PutAway, Held, Open, Runs, Take, Listed, Regions, State, Covered
 );

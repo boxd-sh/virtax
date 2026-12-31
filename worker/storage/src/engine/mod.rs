@@ -15,6 +15,7 @@ mod pin;
 mod place;
 mod pool;
 mod room;
+mod runs;
 pub mod serving;
 mod shared;
 mod state;
@@ -54,6 +55,7 @@ pub use layer::hold_whole_under;
 #[cfg(feature = "testing")]
 pub use layer::set_aside_cleaning_for;
 pub use layer::{KEPT_FOR_FOLLOWER_MOST, LOG_BOUND_PERCENT, LogStats};
+pub use memory::Wanted;
 pub use place::{Readability, readability};
 pub use pool::{FilePool, LetGo, PoolFailure, PoolIo, ReadDone, WriteDone};
 pub use room::RoomKept;
@@ -215,6 +217,12 @@ pub trait PageSource {
 pub trait PageSink: Sync {
     fn write(&self, from: u64, data: &[u8]) -> io::Result<()>;
     fn finish(&self) -> io::Result<()>;
+    /// Ends a bring that left out what `covered_by` hold: the layer is held
+    /// in part, covered by them. Unsupported where the module cannot.
+    fn finish_covered(&self, covered_by: &[MemoryLayerName]) -> io::Result<()> {
+        let _ = covered_by;
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// For a test: what the newest checkpoint of layer `layer`, in its dir

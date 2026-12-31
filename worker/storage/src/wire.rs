@@ -4,8 +4,9 @@ use virtax_machine::VolumeName;
 use crate::engine::{
     AnyLayer, Chain, LayerName, LiveLeft, NewestCheckpoint, NoSuchDiskLayer, NoSuchLayer,
     NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, SeenFile, Segment, Tail,
-    Told, Use, Volume,
+    Told, Use, Volume, Wanted,
 };
+use virtax_host_module::Pages;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the worker sent a message that cannot be read: {0}")]
@@ -42,6 +43,47 @@ pub fn point_id(name: String) -> Result<PointId, Unreadable> {
 pub fn memory_layer_name(name: String) -> Result<MemoryLayerName, Unreadable> {
     MemoryLayerName::try_from(name).map_err(|_| Unreadable("a layer of memory with a bad name"))
 }
+
+/// A layer of memory to bring as `of` says: no runs and no coverers, whole;
+/// no runs, what the coverers do not hold; runs, those. A run that is not
+/// whole pages is refused.
+fn bring_of(of: crate::BringOf) -> Result<(MemoryLayerName, Wanted), Unreadable> {
+    let layer = memory_layer_name(of.layer)?;
+    let covered_by = of
+        .covered_by
+        .into_iter()
+        .map(memory_layer_name)
+        .collect::<Result<Vec<_>, _>>()?;
+    let runs = of
+        .runs
+        .into_iter()
+        .map(|run| {
+            let whole = |bytes: u64| bytes.is_multiple_of(PAGE);
+            match whole(run.from)
+                && whole(run.size)
+                && run.size > 0
+                && run.from.checked_add(run.size).is_some()
+            {
+                true => Ok(Pages {
+                    from: virtax_machine::Bytes(run.from),
+                    size: virtax_machine::Bytes(run.size),
+                }),
+                false => Err(Unreadable(
+                    "a run of memory to bring that is not whole pages",
+                )),
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let wanted = match (runs.is_empty(), covered_by.is_empty()) {
+        (true, true) => Wanted::Whole,
+        (true, false) => Wanted::Uncovered(covered_by),
+        (false, _) => Wanted::Runs { runs, covered_by },
+    };
+    Ok((layer, wanted))
+}
+
+/// The page a run of memory to bring is counted in.
+const PAGE: u64 = 4096;
 
 fn any_layer(layer: Option<crate::AnyLayer>) -> Result<AnyLayer, Unreadable> {
     match layer.and_then(|layer| layer.kind) {
@@ -508,7 +550,8 @@ pub enum Order {
         if_written: bool,
     },
     Save(MemoryLayerName),
-    Bring(Vec<MemoryLayerName>),
+    /// Layers of memory to bring, each as it says.
+    Bring(Vec<(MemoryLayerName, Wanted)>),
     Keep {
         point: PointId,
         state: Vec<u8>,
@@ -591,12 +634,17 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             if_written: freeze.if_written,
         }),
         Some(crate::ordered::Order::Save(save)) => memory_layer_name(save.layer).map(Order::Save),
-        Some(crate::ordered::Order::Bring(bring)) => bring
-            .layers
-            .into_iter()
-            .map(memory_layer_name)
-            .collect::<Result<_, _>>()
-            .map(Order::Bring),
+        Some(crate::ordered::Order::Bring(bring)) => {
+            let whole = bring
+                .layers
+                .into_iter()
+                .map(|name| memory_layer_name(name).map(|layer| (layer, Wanted::Whole)));
+            let each = bring.of.into_iter().map(bring_of);
+            whole
+                .chain(each)
+                .collect::<Result<_, _>>()
+                .map(Order::Bring)
+        }
         Some(crate::ordered::Order::Keep(keep)) => Ok(Order::Keep {
             point: point_id(keep.point)?,
             state: keep.state,

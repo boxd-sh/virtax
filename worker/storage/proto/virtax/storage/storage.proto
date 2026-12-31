@@ -327,6 +327,11 @@ message TellSizes {
   // This server takes OrderLetGo. A server of a build before leaves it unset,
   // and a worker sends it none.
   bool lets_go = 7;
+  // This server takes OrderBring's `of`: a layer brought in part. A server
+  // of a build before leaves it unset, and a worker names every layer to
+  // bring in `layers`.
+  // (Fields 8 and 9 are rules 17's merges.)
+  bool brings_runs = 10;
 }
 
 message Told {
@@ -542,7 +547,28 @@ message OrderSave {
 }
 
 message OrderBring {
+  // Each brought whole, as before.
   repeated string layers = 1;
+  // Each brought as it says; a layer named here is not named in `layers`.
+  // A server of a build before ignores it: the worker names these layers in
+  // `layers` instead unless TellSizes says `brings_runs`.
+  repeated BringOf of = 2;
+}
+
+// Bytes of a region's memory, both whole pages.
+message PageRun {
+  uint64 from = 1;
+  uint64 size = 2;
+}
+
+// A layer of memory to bring, in part when it can. No runs and no coverers:
+// the layer whole. No runs with coverers: the pages the coverers' indexes do
+// not hold. Runs: those of the layer's pages (one the layer does not hold is
+// passed over), finished covered by the coverers, or whole with none.
+message BringOf {
+  string layer = 1;
+  repeated PageRun runs = 2;
+  repeated string covered_by = 3;
 }
 
 message OrderKeep {

@@ -32,6 +32,9 @@ int virtax_storage_ready(void *layer, u64 first, u64 count, struct page **pages,
 int virtax_storage_lay(void *layer, u64 first, u64 count, struct page **pages, bool *fresh, u64 offset,
 		       u64 bytes, u64 *laid);
 void virtax_storage_finish(void *layer);
+int virtax_storage_finish_covered(void *layer, const char (*coverers)[64], u32 count);
+bool virtax_storage_in_part(void *layer);
+int virtax_storage_held(void *layer, u64 index, struct page **held);
 void virtax_host_forget(void);
 
 u64 virtax_held_pages(void);
