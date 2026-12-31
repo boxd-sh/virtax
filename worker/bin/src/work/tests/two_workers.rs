@@ -2160,6 +2160,22 @@ mod slowed {
             self.0.pool_room()
         }
 
+        fn merging(
+            &self,
+            into: &crate::names::LayerName,
+            run: &[crate::names::LayerName],
+        ) -> Result<u32, Refused> {
+            self.0.merging(into, run)
+        }
+
+        fn merge_over(&self, into: &crate::names::LayerName) {
+            self.0.merge_over(into);
+        }
+
+        fn merge_refused(&self, into: &crate::names::LayerName) -> bool {
+            self.0.merge_refused(into)
+        }
+
         fn usage(&self, usage: Usage) -> impl Future<Output = ()> + Send {
             self.0.usage(usage)
         }
