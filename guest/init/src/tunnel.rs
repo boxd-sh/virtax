@@ -130,10 +130,10 @@ impl Socket {
         })
     }
 
-    fn connect(&self) -> io::Result<UnixStream> {
-        let stream = self.within(|name| std::os::unix::net::UnixStream::connect(name))?;
-        stream.set_nonblocking(true)?;
-        UnixStream::from_std(stream)
+    /// Connects without waiting: a listener whose queue is full answers
+    /// [`io::ErrorKind::WouldBlock`], and is tried again ([`patiently`]).
+    fn connect_now(&self) -> io::Result<UnixStream> {
+        UnixStream::from_std(self.within(unix_now)?)
     }
 
     /// Binds the socket with its mode, and gives it to `owner` through a
@@ -323,61 +323,71 @@ async fn connect_as(
     spot: Spot,
     also: Option<SocketAddr>,
 ) -> Result<Connection, Status> {
-    enum Made {
-        Tcp(std::net::TcpStream),
-        Unix(std::os::unix::net::UnixStream),
-    }
-    let root = match &spot {
-        Spot::Socket(_) => Some(world_root(world).map_err(|error| unreachable(&error))?),
-        Spot::Port(_) => None,
+    let failed = |error: io::Error| match refused_to_the_user(&error) {
+        true => nothing_listens(),
+        false => unreachable(&error),
     };
-    let made = tokio::task::spawn_blocking(move || {
-        as_user(&user, root.as_ref(), || match (spot, root.as_ref()) {
-            (Spot::Port(address), _) => {
-                let deadline = std::time::Instant::now() + PATIENCE;
-                match std::net::TcpStream::connect_timeout(&address, PATIENCE) {
-                    // The second place within what is left of the patience;
-                    // whatever keeps it from answering, the first refusal is
-                    // the answer: nothing listens there.
-                    Err(first) if refused(&first) && also.is_some() => {
-                        let left = deadline.saturating_duration_since(std::time::Instant::now());
-                        match also.filter(|_| !left.is_zero()) {
-                            Some(also) => {
-                                std::net::TcpStream::connect_timeout(&also, left).map_err(|_| first)
-                            }
-                            None => Err(first),
-                        }
-                    }
-                    made => made,
+    let user = Arc::new(user);
+    match spot {
+        // Begun as the user, whose socket it is, and waited for on the
+        // runtime: a caller that goes ends the wait, and no thread is held.
+        Spot::Port(address) => {
+            let deadline = tokio::time::Instant::now() + PATIENCE;
+            let begin = |address: SocketAddr| {
+                let user = Arc::clone(&user);
+                async move {
+                    tokio::task::spawn_blocking(move || as_user(&user, None, || tcp_begun(address)))
+                        .await
+                        .unwrap_or_else(|error| Err(io::Error::other(error)))
                 }
-                .map(Made::Tcp)
+            };
+            let first = match begin(address).await {
+                Ok(begun) => tcp_made(begun, deadline).await,
+                Err(error) => Some(Err(error)),
+            };
+            let made = match first {
+                // The second place within what is left of the patience;
+                // whatever keeps it from answering, the first refusal is the
+                // answer: nothing listens there.
+                Some(Err(first)) if refused(&first) && also.is_some() => {
+                    let also = also.expect("a second place");
+                    match begin(also).await {
+                        Ok(begun) => match tcp_made(begun, deadline).await {
+                            Some(Ok(stream)) => Some(Ok(stream)),
+                            Some(Err(_)) | None => Some(Err(first)),
+                        },
+                        Err(_) => Some(Err(first)),
+                    }
+                }
+                made => made,
+            };
+            match made {
+                Some(Ok(stream)) => Ok(Connection::Tcp(stream)),
+                Some(Err(error)) => Err(failed(error)),
+                None => Err(Status::unavailable(format!(
+                    "no answer from {address} within {} seconds",
+                    PATIENCE.as_secs()
+                ))),
             }
-            (Spot::Socket(path), Some(root)) => {
-                let (_, name) = entered(root, &path)?;
-                std::os::unix::net::UnixStream::connect(Path::new(OsStr::from_bytes(&name)))
-                    .map(Made::Unix)
-            }
-            (Spot::Socket(_), None) => Err(io::Error::from_raw_os_error(libc::ENOENT)),
-        })
-    })
-    .await
-    .map_err(|error| Status::internal(error.to_string()))?;
-    let made = match made {
-        Ok(made) => made,
-        Err(error) if refused_to_the_user(&error) => return Err(nothing_listens()),
-        Err(error) => return Err(unreachable(&error)),
-    };
-    let connection = match made {
-        Made::Tcp(stream) => stream
-            .set_nonblocking(true)
-            .and_then(|()| TcpStream::from_std(stream))
-            .map(Connection::Tcp),
-        Made::Unix(stream) => stream
-            .set_nonblocking(true)
-            .and_then(|()| UnixStream::from_std(stream))
-            .map(Connection::Unix),
-    };
-    connection.map_err(|error| unreachable(&error))
+        }
+        Spot::Socket(path) => {
+            let root = Arc::new(world_root(world).map_err(|error| unreachable(&error))?);
+            let stream = patiently(move || {
+                as_user(&user, Some(&root), || {
+                    let (_, name) = entered(&root, &path)?;
+                    unix_now(Path::new(OsStr::from_bytes(&name)))
+                })
+            })
+            .await
+            .map_err(|unmade| match unmade {
+                Unmade::Failed(error) => failed(error),
+                Unmade::NoAnswer => no_answer_from_the_socket(),
+            })?;
+            UnixStream::from_std(stream)
+                .map(Connection::Unix)
+                .map_err(|error| unreachable(&error))
+        }
+    }
 }
 
 /// A socket that names neither the user it is for nor the user it is
@@ -480,6 +490,105 @@ fn ipv6_loopback(to: Option<&Place>) -> Option<SocketAddr> {
     }
 }
 
+/// A connection to the unix socket `name`, from this thread's working
+/// directory and as this thread's user, made without waiting: one whose
+/// listener's queue is full fails at once as [`io::ErrorKind::WouldBlock`].
+fn unix_now(name: &Path) -> io::Result<std::os::unix::net::UnixStream> {
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr};
+    let socket = nix::sys::socket::socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+        None,
+    )?;
+    nix::sys::socket::connect(socket.as_raw_fd(), &UnixAddr::new(name)?)?;
+    Ok(std::os::unix::net::UnixStream::from(socket))
+}
+
+/// A connection to `address` begun as this thread's user, whose socket is that
+/// user's, without waiting for it: [`tcp_made`] waits on the runtime.
+fn tcp_begun(address: SocketAddr) -> io::Result<std::net::TcpStream> {
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, SockaddrStorage};
+    let family = match address {
+        SocketAddr::V4(_) => AddressFamily::Inet,
+        SocketAddr::V6(_) => AddressFamily::Inet6,
+    };
+    let socket = nix::sys::socket::socket(
+        family,
+        SockType::Stream,
+        SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+        None,
+    )?;
+    match nix::sys::socket::connect(socket.as_raw_fd(), &SockaddrStorage::from(address)) {
+        Ok(()) | Err(Errno::EINPROGRESS) => Ok(std::net::TcpStream::from(socket)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Waits on the runtime, until `deadline`, for a connection [`tcp_begun`]: none
+/// when the deadline comes first.
+async fn tcp_made(
+    begun: std::net::TcpStream,
+    deadline: tokio::time::Instant,
+) -> Option<io::Result<TcpStream>> {
+    let stream = match TcpStream::from_std(begun) {
+        Ok(stream) => stream,
+        Err(error) => return Some(Err(error)),
+    };
+    match tokio::time::timeout_at(deadline, stream.writable()).await {
+        Err(_) => None,
+        Ok(Err(error)) => Some(Err(error)),
+        Ok(Ok(())) => Some(match stream.take_error() {
+            Ok(Some(error)) | Err(error) => Err(error),
+            Ok(None) => Ok(stream),
+        }),
+    }
+}
+
+/// Why a connection to a socket was not made.
+enum Unmade {
+    Failed(io::Error),
+    /// The socket's listener took none within [`PATIENCE`].
+    NoAnswer,
+}
+
+fn no_answer_from_the_socket() -> Status {
+    Status::unavailable(format!(
+        "no answer from the socket within {} seconds",
+        PATIENCE.as_secs()
+    ))
+}
+
+/// Tries `attempt`, a connection that does not wait, until it is made or
+/// [`PATIENCE`] runs out: one whose listener's queue is full is tried again a
+/// moment later. Each try holds a thread for as long as a connect that does
+/// not wait takes, and none between tries, so a caller that goes ends it then
+/// and nothing of init is held for it (public 3266).
+async fn patiently<T: Send + 'static>(
+    attempt: impl Fn() -> io::Result<T> + Send + Sync + 'static,
+) -> Result<T, Unmade> {
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    let attempt = Arc::new(attempt);
+    let mut wait = Duration::from_millis(5);
+    loop {
+        let trying = Arc::clone(&attempt);
+        let tried = tokio::task::spawn_blocking(move || trying())
+            .await
+            .unwrap_or_else(|error| Err(io::Error::other(error)));
+        match tried {
+            Ok(made) => return Ok(made),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(Unmade::Failed(error)),
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(Unmade::NoAnswer);
+        }
+        tokio::time::sleep(wait.min(deadline - now)).await;
+        wait = (wait * 2).min(Duration::from_millis(100));
+    }
+}
+
 fn refused(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::ConnectionRefused
 }
@@ -515,14 +624,16 @@ pub async fn connect(
             }
         }
         Spot::Socket(path) => {
-            let stream = tokio::task::spawn_blocking(move || {
+            let stream = patiently(move || {
                 locate(world, &path)?
-                    .map(|socket| socket.connect())
+                    .map(|socket| socket.connect_now())
                     .transpose()
             })
             .await
-            .map_err(|error| Status::internal(error.to_string()))?
-            .map_err(|error| unreachable(&error))?
+            .map_err(|unmade| match unmade {
+                Unmade::Failed(error) => unreachable(&error),
+                Unmade::NoAnswer => no_answer_from_the_socket(),
+            })?
             .ok_or_else(nothing_listens)?;
             Ok(Connection::Unix(stream))
         }
