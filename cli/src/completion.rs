@@ -307,8 +307,11 @@ Register-ArgumentCompleter -Native -CommandName {names} -ScriptBlock {
         # What goes in the line is one word, read back as the value itself: the value as it is when it holds plain
         # characters alone, else a single-quoted string, each mark PowerShell reads as a single quote (' and
         # U+2018 to U+201B) doubled in it.
+        # PowerShell takes --% for its stop-parsing token and passes nothing in its place, quoted or not: a value
+        # that is --% alone could never reach vx, so it is not offered.
+        if ($value -eq '--%') { continue }
         $text = $value
-        if ($value -notmatch '^[A-Za-z0-9_./:=+-]+$') { $text = "'" + ($value -replace '[''\u2018-\u201B]', '$0$0') + "'" }
+        if ($value -notmatch '^[A-Za-z0-9_./:=+-]+\z') { $text = "'" + ($value -replace '[''\u2018-\u201B]', '$0$0') + "'" }
         [System.Management.Automation.CompletionResult]::new($text, $value, 'ParameterValue', $help)
     }
 }

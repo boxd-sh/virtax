@@ -273,6 +273,7 @@ impl Disk for Disks {
                         "n\nline",
                         "v\u{b}split",
                         "w\u{2019};New-Item made-by-a-quote;\u{2019}",
+                        "--%",
                     ],
                 ),
             ],
@@ -656,6 +657,11 @@ fn each_powershell_completes_through_the_script() {
             quoted = line.replace('\'', "''"),
         ));
     }
+    // A value that is PowerShell's stop-parsing token could never reach vx: it is not offered.
+    script.push_str(
+        "$found = TabExpansion2 -inputScript 'vx disk list --tag -' -cursorColumn 20\n\
+         'offered for -: ' + (($found.CompletionMatches | ForEach-Object { shown $_.CompletionText }) -join ' ')\n",
+    );
     for (line, _) in runs {
         script.push_str(&format!(
             "$typed = '{quoted}'\n\
@@ -703,7 +709,8 @@ fn each_powershell_completes_through_the_script() {
             String::from_utf8_lossy(&run.stderr)
         );
         let got: Vec<&str> = stdout.lines().filter(|line| !line.is_empty()).collect();
-        let wanted: Vec<&str> = lines.iter().map(|(_, wanted)| *wanted).collect();
+        let mut wanted: Vec<&str> = lines.iter().map(|(_, wanted)| *wanted).collect();
+        wanted.push("offered for -: ");
         assert_eq!(got, wanted, "{shell}");
         let matched = MATCHED_TAGS
             .lock()
