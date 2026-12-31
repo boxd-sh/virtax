@@ -8,9 +8,11 @@ NIGHTLY_NESTED_UNEQUAL and NIGHTLY_NESTED_OLDER name a worker whose VMX capabili
 the build before, where a night has them: a move there must be refused in words before the machine is held. Staging
 has neither as it is, and neither is made here.
 
-It runs on one worker, NIGHTLY_NESTED_ON (worker-1 unless given: VIRTAX_TRY_ON), as it was proven: the machine and
-the one from its point are made there, and the wake and the move, which the cluster places itself, are left out and
-said so; NIGHTLY_NESTED_ON="" runs them too, on whichever workers the cluster picks.
+It runs the whole form: the machine and the one from its point where the cluster places them, a hibernation and a
+wake, and a move between two workers: here, under the runner's lock, is where the wake and the move are proven. By
+hand on staging they are not run (a wake the cluster placed on the owner's worker would put a test machine beside
+the owner's machines). NIGHTLY_NESTED_ON=WORKER (VIRTAX_TRY_ON) keeps it on one worker, the wake and the move left
+out and said so, as the hand run of 31 Dec was.
 
 The disk is fetched from Debian's address each night, by the cluster. Where it is not ready within FETCH seconds
 (NIGHTLY_NESTED_FETCH, 1200 unless given: a slow mirror, not ours), the script is ended (its cleanup removes what it
@@ -18,7 +20,8 @@ made) and the step is skipped and said so, the figure nested_skipped 1; a failur
 
 Checked: each step's line of the script, and its verdict. Figures: boot_seconds (create to the guest counting),
 hibernate_wake_seconds, move_seconds where they ran, nested_skipped (1 or 0, lower is better). Budget: 1800 s (the
-fetch bounded at 1200, an efi boot with the guest typed in, a capture and a machine from its point).
+fetch bounded at 1200, an efi boot with the guest typed in, a capture and a machine from its point, a hibernation
+and a wake, a move).
 
     nested --out DIR --budget SECONDS --run RUN
     nested --cleanup --run RUN
@@ -62,7 +65,7 @@ def body(stage):
     environment = dict(os.environ, VX=stage.vx_program(directory), VX_CONSOLE=console_program(stage, directory),
                        VIRTAX_API="through-the-control-host", VIRTAX_API_KEY="through-the-control-host",
                        TRY_BESIDE_OTHERS="1", VIRTAX_TRY_LOCK_HELD="1", VIRTAX_TRY_PATIENCE=str(min(300, max(60, int(stage.left()) // 6))),
-                       VIRTAX_TRY_ON=os.environ.get("NIGHTLY_NESTED_ON", "worker-1"))
+                       VIRTAX_TRY_ON=os.environ.get("NIGHTLY_NESTED_ON", ""))
     for name, given in (("UNEQUAL", "NIGHTLY_NESTED_UNEQUAL"), ("OLDER", "NIGHTLY_NESTED_OLDER")):
         if os.environ.get(given):
             environment[f"VIRTAX_TRY_{name}"] = os.environ[given]
