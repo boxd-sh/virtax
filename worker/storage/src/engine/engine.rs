@@ -126,6 +126,10 @@ pub enum InUse {
     /// Its dir on this worker's disk cannot be read: nothing of it is
     /// removed until it reads.
     Unread,
+    /// A merge into it is under way here.
+    Merging,
+    /// A merge the record took: a volume's chain may name it.
+    Taken,
 }
 
 impl fmt::Display for InUse {
@@ -137,6 +141,8 @@ impl fmt::Display for InUse {
             InUse::Unread => "not read: its dir on this worker's disk cannot be read",
             InUse::Saved => "being saved to the pool",
             InUse::Brought => "being brought from the pool",
+            InUse::Merging => "being merged into here",
+            InUse::Taken => "a merge the record took",
         })
     }
 }
@@ -175,6 +181,7 @@ pub struct Engine {
     followers: Mutex<HashMap<VolumeName, Arc<follow::Follower>>>,
     doors: Mutex<HashMap<LayerName, Arc<Mutex<()>>>>,
     pushing: Mutex<Vec<Arc<Layer>>>,
+    pub(super) merges: Mutex<super::merge::Merges>,
     /// The worker's room as last answered: free, kept, the band then, and
     /// when.
     last_room: Mutex<Option<(u64, u64, u64, Instant)>>,
@@ -297,6 +304,7 @@ impl Engine {
                 source,
             })?;
         }
+        let merges = super::merge::Merges::found(&layers_root);
         let pools = super::place::Pools::new(node, segment, pools)?;
         let tight = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let writer = super::store::chunk_writer(Arc::clone(&tight));
@@ -317,6 +325,7 @@ impl Engine {
             letting_go: Mutex::new(HashMap::new()),
             doors: Mutex::new(HashMap::new()),
             pushing: Mutex::new(Vec::new()),
+            merges: Mutex::new(merges),
             last_room: Mutex::new(None),
             last_look: Mutex::new(None),
             held_strays: Mutex::default(),
@@ -4575,6 +4584,15 @@ impl Engine {
                     if self.shared.refuse_unread_store(name.as_str()).is_err() =>
                 {
                     Some(InUse::Unread)
+                }
+                LocalLayer::Disk(name) if self.is_unfinished_merge(name) => {
+                    match self.give_up_merge(name)? {
+                        Some(by) => Some(by),
+                        None => {
+                            gone.extend(self.forget_disk(name)?);
+                            None
+                        }
+                    }
                 }
                 LocalLayer::Disk(name) => {
                     gone.extend(self.forget_disk(name)?);

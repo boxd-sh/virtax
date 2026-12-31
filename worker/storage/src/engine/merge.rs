@@ -18,6 +18,7 @@
 //! record frees their places once every reader has.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -129,6 +130,17 @@ impl Engine {
             .disk(volume)
             .ok_or_else(|| EngineError::NotWarm(volume.clone()))?;
         let layers = run_in(&disk.chain(), volume, run)?;
+        let _under_way = self.merge_under_way(volume, run, into)?;
+        if let Some(places) = self.left_by_a_cut_merge(into)? {
+            tracing::info!(%volume, ?run, %into, places = places.len(), "a merge made whole before this storage server started again is told again, nothing made anew");
+            self.shared.tell(Told::Merged {
+                volume: volume.clone(),
+                run: run.to_vec(),
+                into: into.clone(),
+                places: places.clone(),
+            });
+            return Ok(places);
+        }
         if layers.iter().any(|layer| layer.phase() != Phase::Whole) {
             return Err(EngineError::Invalid(format!(
                 "a layer of the run {run:?} of volume {volume} is not whole here: it is not merged"
@@ -151,6 +163,12 @@ impl Engine {
         );
         let fresh = self.fresh_layer(into)?;
         fresh.made_by_merge();
+        // Before anything is granted to it: a merge cut from here on is
+        // found again by its mark after a restart, to be told unfinished.
+        mark_in(fresh.store.dir(), volume, run, into).map_err(|source| EngineError::Io {
+            what: format!("marking the layer {into} on this worker's disk as a merge's"),
+            source,
+        })?;
         let mut buffer = Vec::new();
         let mut data = 0u64;
         for (start, (end, zero)) in stretches {
@@ -212,6 +230,209 @@ impl Engine {
         Ok(places)
     }
 
+    /// What a merge into `into` that this storage server did not finish
+    /// before it started again left, `into` not open here: made whole in the
+    /// pool (its map written), it is opened, and its places are answered to
+    /// be told again; else every place the record holds for it by this
+    /// worker is given back and its copy on this worker's disk removed, so
+    /// that the merge is made anew from nothing.
+    fn left_by_a_cut_merge(
+        &self,
+        into: &LayerName,
+    ) -> Result<Option<Vec<(PoolName, u64)>>, EngineError> {
+        let any = super::cluster::AnyLayer::Disk(into.clone());
+        let segments = match self.shared.cluster.disk_layer(into) {
+            Ok(segments) => segments,
+            Err(Asking::No(_)) => Vec::new(),
+            Err(Asking::Unanswered(why)) => {
+                return Err(EngineError::Invalid(format!(
+                    "the places of {into} are not answered, so what a merge into it left is not known: {why}"
+                )));
+            }
+        };
+        let here = &self.shared.pools.node;
+        let mine: Vec<(PoolName, u64)> = segments
+            .iter()
+            .filter(|segment| match &segment.usage {
+                super::cluster::Use::Held { by, layer } => by == here && *layer == any,
+                super::cluster::Use::Sealed { layer } => *layer == any,
+                super::cluster::Use::Free => false,
+            })
+            .map(|segment| (segment.on.clone(), segment.at))
+            .collect();
+        if !mine.is_empty() {
+            let found = self.shared.pools.find_all(&any, &segments)?;
+            if !found.map.is_empty()
+                && let Ok(layer) = self.open_frozen(into, &segments)
+                && layer.phase() == Phase::Whole
+            {
+                layer.made_by_merge();
+                let strays: std::collections::BTreeSet<(PoolName, u64)> =
+                    found.strays.iter().cloned().collect();
+                return Ok(Some(
+                    mine.into_iter()
+                        .filter(|place| !strays.contains(place))
+                        .collect(),
+                ));
+            }
+        }
+        self.give_back_held(into, &segments);
+        self.remove_merge_dir(into)?;
+        Ok(None)
+    }
+
+    /// Holds `into` as a merge under way here until the guard is dropped,
+    /// and as unfinished until it is swapped in or given up. A merge into
+    /// it already under way refuses this one.
+    fn merge_under_way(
+        &self,
+        volume: &VolumeName,
+        run: &[LayerName],
+        into: &LayerName,
+    ) -> Result<UnderWay<'_>, EngineError> {
+        let mut merges = self.merges.lock().map_err(|_| EngineError::Stopped)?;
+        if !merges.under_way.insert(into.clone()) {
+            return Err(EngineError::Invalid(format!(
+                "a merge into {into} is under way here already"
+            )));
+        }
+        merges
+            .unfinished
+            .insert(into.clone(), (volume.clone(), run.to_vec()));
+        Ok(UnderWay {
+            engine: self,
+            into: into.clone(),
+        })
+    }
+
+    /// `into` is swapped in here, or was before: no longer a merge this
+    /// server holds unfinished. Its mark is taken away; one left by a
+    /// failure is found again at the next start and told, and its give-up
+    /// is refused as the record took it.
+    fn merge_settled(&self, into: &LayerName) {
+        let known = self
+            .merges
+            .lock()
+            .map(|mut merges| merges.unfinished.remove(into).is_some())
+            .unwrap_or(false);
+        let dir = super::store::LayerStore::dir_of(&self.shared.layers_root, into.as_str());
+        match std::fs::remove_file(dir.join(MERGE_MARK)) {
+            Ok(()) => {
+                if let Err(error) = super::store::sync_dir(&dir) {
+                    tracing::warn!(layer = %into, %error, "the removal of a merged layer's mark was not made safe: it is told unfinished after a restart, and its give-up refused");
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(layer = %into, %error, known, "a merged layer's mark was not removed: it is told unfinished after a restart, and its give-up refused");
+            }
+        }
+    }
+
+    /// The merges this server holds unfinished, as every Sizes says them.
+    pub fn unfinished_merges(&self) -> Vec<crate::UnfinishedMerge> {
+        self.merges
+            .lock()
+            .map(|merges| {
+                merges
+                    .unfinished
+                    .iter()
+                    .map(|(into, (volume, run))| crate::UnfinishedMerge {
+                        volume: volume.to_string(),
+                        run: run.iter().map(ToString::to_string).collect(),
+                        into: into.to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether `into` is a merge this server holds unfinished: an
+    /// OrderForget of it gives it up.
+    pub(super) fn is_unfinished_merge(&self, into: &LayerName) -> bool {
+        self.merges
+            .lock()
+            .is_ok_and(|merges| merges.unfinished.contains_key(into))
+    }
+
+    /// Gives up the unfinished merge into `into`, as an OrderForget of it
+    /// orders: every place the record holds for it by this worker is told
+    /// given back; the caller then removes its copy on this worker's disk,
+    /// whose mark a restart between the two finds again. Refused, with nothing
+    /// touched, while a merge into it is under way, or once the record has
+    /// taken it (a place of it sealed): the record's chain may name it.
+    pub(super) fn give_up_merge(
+        &self,
+        into: &LayerName,
+    ) -> Result<Option<super::engine::InUse>, EngineError> {
+        if self
+            .merges
+            .lock()
+            .map_err(|_| EngineError::Stopped)?
+            .under_way
+            .contains(into)
+        {
+            return Ok(Some(super::engine::InUse::Merging));
+        }
+        let segments = match self.shared.cluster.disk_layer(into) {
+            Ok(segments) => segments,
+            Err(Asking::No(_)) => Vec::new(),
+            Err(Asking::Unanswered(why)) => {
+                return Err(EngineError::Invalid(format!(
+                    "the places of {into} are not answered, so its merge is not given up: {why}"
+                )));
+            }
+        };
+        let any = super::cluster::AnyLayer::Disk(into.clone());
+        if segments.iter().any(|segment| {
+            matches!(&segment.usage, super::cluster::Use::Sealed { layer } if *layer == any)
+        }) {
+            tracing::info!(layer = %into, "a merge the record took is not given up");
+            return Ok(Some(super::engine::InUse::Taken));
+        }
+        self.give_back_held(into, &segments);
+        if let Ok(mut merges) = self.merges.lock() {
+            merges.unfinished.remove(into);
+        }
+        tracing::info!(layer = %into, "an unfinished merge is given up: its places given back and its layer removed from this worker's disk");
+        Ok(None)
+    }
+
+    /// Tells given back every place the record holds for `into` by this
+    /// worker.
+    fn give_back_held(&self, into: &LayerName, segments: &[super::cluster::Segment]) {
+        let any = super::cluster::AnyLayer::Disk(into.clone());
+        let here = &self.shared.pools.node;
+        let held: Vec<(PoolName, u64)> = segments
+            .iter()
+            .filter(|segment| matches!(&segment.usage, super::cluster::Use::Held { by, layer } if by == here && *layer == any))
+            .map(|segment| (segment.on.clone(), segment.at))
+            .collect();
+        if !held.is_empty() {
+            tracing::info!(layer = %into, places = held.len(), "the places a merge's layer left unfinished holds are given back");
+            self.shared.tell(Told::GivenBack {
+                layer: any,
+                segments: held,
+            });
+        }
+    }
+
+    /// Removes `into`'s dir on this worker's disk, the layer not open here.
+    fn remove_merge_dir(&self, into: &LayerName) -> Result<(), EngineError> {
+        let dir = super::store::LayerStore::dir_of(&self.shared.layers_root, into.as_str());
+        if !dir.exists() {
+            return Ok(());
+        }
+        if let Err(error) = super::store::remove_link(&dir) {
+            tracing::warn!(layer = %into, %error, "the link of a merge's layer left unfinished was not removed");
+        }
+        crate::durable::dir_removed(&dir);
+        std::fs::remove_dir_all(&dir).map_err(|source| EngineError::Io {
+            what: format!("removing the unfinished merge {into} from this worker's disk"),
+            source,
+        })
+    }
+
     /// Puts `into` in the place of `run` in `volume`'s chain here, as the
     /// record has it, and tells it replaced once no read here holds the run:
     /// a read under way ends on the layers it began on, and the layers of the
@@ -236,6 +457,7 @@ impl Engine {
             return Ok(());
         }
         let Some(disk) = self.disk(volume) else {
+            self.merge_settled(into);
             match self.unfollow_chain(volume, run) {
                 Some(follow) => {
                     tracing::info!(%volume, ?run, "a follow naming layers a merge replaced is let go of, to be made again from the record");
@@ -249,6 +471,7 @@ impl Engine {
         };
         let chain = disk.chain();
         if chain.frozen.iter().any(|layer| layer.name == *into) {
+            self.merge_settled(into);
             self.tell_replaced(volume, into);
             return Ok(());
         }
@@ -287,6 +510,7 @@ impl Engine {
         let old = Arc::downgrade(&chain);
         drop(chain);
         disk.replace(Chain::new(live, frozen));
+        self.merge_settled(into);
         tracing::info!(%volume, ?run, %into, "a merged layer takes the place of the layers it was made of in a volume's chain, as the record has");
         let follow = self.unfollow_chain(volume, run);
         if follow.is_some() {
@@ -510,4 +734,95 @@ mod tests {
             [(0, (5, false)), (5, (45, true)), (45, (50, false))]
         );
     }
+}
+
+/// The file in a merged layer's dir on this worker's disk that says whose
+/// merge it is: an [`crate::UnfinishedMerge`], until it is swapped in here.
+const MERGE_MARK: &str = "merge";
+
+/// What this engine holds of its merges.
+#[derive(Debug, Default)]
+pub(super) struct Merges {
+    /// The layers a merge is being made into now.
+    under_way: BTreeSet<LayerName>,
+    /// Each merge begun here and not swapped in nor given up: its volume
+    /// and its run.
+    unfinished: BTreeMap<LayerName, (VolumeName, Vec<LayerName>)>,
+}
+
+impl Merges {
+    /// The merges the marks under `layers_root` say: those a restart cut,
+    /// or that ended and were not swapped in here.
+    pub(super) fn found(layers_root: &Path) -> Self {
+        let mut unfinished = BTreeMap::new();
+        let Ok(dirs) = std::fs::read_dir(layers_root) else {
+            return Self::default();
+        };
+        for dir in dirs.flatten() {
+            let path = dir.path().join(MERGE_MARK);
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            match <crate::UnfinishedMerge as prost::Message>::decode(bytes.as_slice()) {
+                Ok(mark) => {
+                    tracing::info!(volume = %mark.volume, into = %mark.into, "a merge this server did not finish is found on its disk: told unfinished");
+                    unfinished.insert(
+                        LayerName::from(mark.into.as_str()),
+                        (
+                            VolumeName::from(mark.volume.as_str()),
+                            mark.run
+                                .iter()
+                                .map(|name| LayerName::from(name.as_str()))
+                                .collect(),
+                        ),
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(mark = %path.display(), %error, "a merge's mark does not read: it is not told");
+                }
+            }
+        }
+        Self {
+            under_way: BTreeSet::new(),
+            unfinished,
+        }
+    }
+}
+
+/// Clears a merge under way as it ends, whichever way.
+pub(super) struct UnderWay<'a> {
+    engine: &'a Engine,
+    into: LayerName,
+}
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut merges) = self.engine.merges.lock() {
+            merges.under_way.remove(&self.into);
+        }
+    }
+}
+
+/// Writes `into`'s mark in its dir, made safe.
+fn mark_in(
+    dir: &Path,
+    volume: &VolumeName,
+    run: &[LayerName],
+    into: &LayerName,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mark = crate::UnfinishedMerge {
+        volume: volume.to_string(),
+        run: run.iter().map(ToString::to_string).collect(),
+        into: into.to_string(),
+    };
+    let path = dir.join(MERGE_MARK);
+    let temporary = dir.join(format!("{MERGE_MARK}.new"));
+    std::fs::File::create(&temporary)
+        .and_then(|mut file| {
+            file.write_all(&prost::Message::encode_to_vec(&mark))?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temporary, &path))
+        .and_then(|()| super::store::sync_dir(dir))
 }
