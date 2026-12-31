@@ -67,6 +67,30 @@ fn answered(to: SocketAddrV4) -> Option<String> {
     })
 }
 
+/// The host's route to `address`, once it goes over the cluster's network, or
+/// what `ip route get` last said when it does not within PATIENCE: the
+/// ingress node applies its routes in a thread of its own, its first apply a
+/// moment after its start, as `answered` waits for the machine.
+fn route_to(address: Ipv4Addr) -> String {
+    let until = std::time::Instant::now() + PATIENCE;
+    loop {
+        let output = Command::new("ip")
+            .args(["route", "get", &address.to_string()])
+            .output()
+            .expect("ip runs");
+        let said = match output.status.success() {
+            true => String::from_utf8_lossy(&output.stdout).into_owned(),
+            false => String::from_utf8_lossy(&output.stderr).into_owned(),
+        };
+        if (output.status.success() && said.contains("dev virtax-net0"))
+            || std::time::Instant::now() >= until
+        {
+            return said;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// A machine: a namespace of its own behind a veth that stands for its tap,
 /// its hardware address made of its address as its vmm makes it, answering
 /// `word` on its port SERVED.
@@ -303,7 +327,7 @@ fn an_ingress_node_given_no_edge_card_reaches_the_machines_it_serves() {
                         .status()
                         .is_ok_and(|status| status.success())
                 });
-                let route = run("ip", &["route", "get", &MACHINE.to_string()]);
+                let route = route_to(MACHINE);
                 let reached = answered(SocketAddrV4::new(MACHINE, SERVED));
                 stop.cancel();
                 drop(carried.join());
