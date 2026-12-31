@@ -227,12 +227,21 @@ fn disk(
 
 struct Disks;
 
+/// Each tag a listing of disks was asked to match, as the fake received it.
+static MATCHED_TAGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 #[async_trait]
 impl Disk for Disks {
     async fn list(
         &self,
-        _: Request<virtax_control_api::disk::ListRequest>,
+        request: Request<virtax_control_api::disk::ListRequest>,
     ) -> Result<Response<virtax_control_api::disk::ListAnswer>, Status> {
+        if let Some(matching) = &request.get_ref().matching {
+            MATCHED_TAGS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(matching.tags.iter().cloned());
+        }
         Ok(Response::new(virtax_control_api::disk::ListAnswer {
             disks: vec![
                 disk(
@@ -263,6 +272,7 @@ impl Disk for Disks {
                         "r=~root",
                         "n\nline",
                         "v\u{b}split",
+                        "w\u{2019};New-Item made-by-a-quote;\u{2019}",
                     ],
                 ),
             ],
@@ -600,15 +610,58 @@ fn each_powershell_completes_through_the_script() {
             "s-12ab/token{s-12ab/token}",
         ),
         ("vx disk get '' ; vx completion f", "fish{fish}"),
+        // A value that holds anything but plain characters is one single-quoted word, each single quote in it doubled.
+        ("vx disk list --tag x", "'x*'{x*}"),
+        ("vx disk list --tag j", "'j b'{j b}"),
+        ("vx disk list --tag ~n", "'~nobody'{~nobody}"),
+        (
+            "vx disk list --tag w",
+            "'w\\u2019\\u2019;New-Item made-by-a-quote;\\u2019\\u2019'{w\\u2019;New-Item made-by-a-quote;\\u2019}",
+        ),
     ];
+    // Each completed line is run too, here among files a bare * would match: the value reaches vx whole, and nothing
+    // in it runs.
+    let runs = [
+        ("vx disk list --tag x", "x*"),
+        ("vx disk list --tag j", "j b"),
+        ("vx disk list --tag ~n", "~nobody"),
+        (
+            "vx disk list --tag w",
+            "w\u{2019};New-Item made-by-a-quote;\u{2019}",
+        ),
+        ("vx disk list --tag q", "q;touch made-by-semicolon"),
+        ("vx disk list --tag k", "k$(touch made-by-substitution)"),
+    ];
+    let here = std::env::temp_dir().join("vx-completion-powershell-here");
+    std::fs::create_dir_all(&here).expect("a directory");
+    for file in ["xa", "xb"] {
+        std::fs::write(here.join(file), b"").expect("a file");
+    }
+    let made = [
+        "made-by-a-quote",
+        "made-by-semicolon",
+        "made-by-substitution",
+    ]
+    .map(|file| here.join(file));
+    // What is shown is plain ASCII, whatever the console's encoding: any other character as \uXXXX.
     let mut script = String::from(
-        "$ErrorActionPreference = 'Stop'\n& $env:VX_UNDER_TEST completion powershell | Out-String | Invoke-Expression\n",
+        "$ErrorActionPreference = 'Stop'\n& $env:VX_UNDER_TEST completion powershell | Out-String | Invoke-Expression\n\
+         function shown($text) { -join ($text.ToCharArray() | ForEach-Object { if ([int]$_ -ge 32 -and [int]$_ -lt 127) { $_ } else { '\\u{0:X4}' -f [int]$_ } }) }\n",
     );
     for (line, _) in lines {
         script.push_str(&format!(
             "$found = TabExpansion2 -inputScript '{quoted}' -cursorColumn {}\n\
-             ($found.CompletionMatches | ForEach-Object {{ $_.CompletionText + '{{' + $_.ToolTip + '}}' }}) -join ' '\n",
+             ($found.CompletionMatches | ForEach-Object {{ (shown $_.CompletionText) + '{{' + (shown $_.ToolTip) + '}}' }}) -join ' '\n",
             line.len(),
+            quoted = line.replace('\'', "''"),
+        ));
+    }
+    for (line, _) in runs {
+        script.push_str(&format!(
+            "$typed = '{quoted}'\n\
+             $found = TabExpansion2 -inputScript $typed -cursorColumn $typed.Length\n\
+             $completed = $typed.Substring(0, $found.ReplacementIndex) + $found.CompletionMatches[0].CompletionText + $typed.Substring($found.ReplacementIndex + $found.ReplacementLength)\n\
+             try {{ $null = Invoke-Expression $completed 2>$null }} catch {{}}\n",
             quoted = line.replace('\'', "''"),
         ));
     }
@@ -617,7 +670,15 @@ fn each_powershell_completes_through_the_script() {
     let file = home.join("completes.ps1");
     std::fs::write(&file, &script).expect("the script is written");
     for shell in shells {
+        for file in &made {
+            let _ = std::fs::remove_file(file);
+        }
+        MATCHED_TAGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         let run = Command::new(shell)
+            .current_dir(&here)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -644,6 +705,23 @@ fn each_powershell_completes_through_the_script() {
         let got: Vec<&str> = stdout.lines().filter(|line| !line.is_empty()).collect();
         let wanted: Vec<&str> = lines.iter().map(|(_, wanted)| *wanted).collect();
         assert_eq!(got, wanted, "{shell}");
+        let matched = MATCHED_TAGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for (line, value) in runs {
+            assert!(
+                matched.iter().any(|tag| tag == value),
+                "{shell}: {line:?} completed and run did not reach vx as {value:?}: {matched:?}"
+            );
+        }
+        for file in &made {
+            assert!(
+                !file.exists(),
+                "{shell}: a completed value ran a command: {} was made",
+                file.display()
+            );
+        }
     }
 }
 

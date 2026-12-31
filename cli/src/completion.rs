@@ -304,8 +304,11 @@ Register-ArgumentCompleter -Native -CommandName {names} -ScriptBlock {
         if (-not $line) { continue }
         $value, $help = "$line" -split "`t", 2
         if (-not $help) { $help = $value }
+        # What goes in the line is one word, read back as the value itself: the value as it is when it holds plain
+        # characters alone, else a single-quoted string, each mark PowerShell reads as a single quote (' and
+        # U+2018 to U+201B) doubled in it.
         $text = $value
-        if ($value -match '[\s''"`$;,(){}|&<>]|^[@#]') { $text = "'" + ($value -replace "'", "''") + "'" }
+        if ($value -notmatch '^[A-Za-z0-9_./:=+-]+$') { $text = "'" + ($value -replace '[''\u2018-\u201B]', '$0$0') + "'" }
         [System.Management.Automation.CompletionResult]::new($text, $value, 'ParameterValue', $help)
     }
 }
