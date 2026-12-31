@@ -996,6 +996,31 @@ impl Network {
         self.again.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Writes the outside card's translation for every net it has and every
+    /// one of `routes` it lacks, the cluster's own alone, when any is lacking:
+    /// before the programs carry them. A failure leaves the programs as they
+    /// were.
+    fn translate_first(&mut self, routes: &[NetRoute]) -> Result<(), Error> {
+        if self.settings.outside.is_none() {
+            return Ok(());
+        }
+        let written = self.translated.clone().unwrap_or_default();
+        let new: Vec<Ipv4Addr> = routes
+            .iter()
+            .filter(|net| net.scope == Scope::Cluster && !written.contains(&net.address))
+            .map(|net| net.address)
+            .collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let both: BTreeSet<Ipv4Addr> = written.into_iter().chain(new).collect();
+        self.translated = None;
+        self.translations += 1;
+        outside::translate(both.iter().copied())?;
+        self.translated = Some(both);
+        Ok(())
+    }
+
     /// Has the device `name` of `index`, just set up, looked at again soon,
     /// as [`HARDWARE_SOON`] has it: a tap takes no hardware address at its
     /// making, so udev may write its own over the one given after, and
@@ -1763,6 +1788,9 @@ impl Network {
             .map(|address| (address.octets(), 1))
             .collect();
         self.forget_the_hosts_tracking(&routes.nets, &routes.held, &mut nets);
+        // The translation takes a new net before the programs carry it, and
+        // lets one go only after them, below.
+        self.translate_first(&routes.nets)?;
         bring(&mut self.ebpf, names::NETS, &nets, entries::replaces)?;
         let own: Vec<NetRoute> = routes
             .nets
