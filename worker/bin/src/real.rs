@@ -5641,6 +5641,7 @@ mod tests {
             })),
         };
         let resolved = reported(R::Resolved(cluster::reported::Resolved {
+            conversion: 0,
             disk: "dsk_a".into(),
             digest: "sha256:ab".into(),
         }));

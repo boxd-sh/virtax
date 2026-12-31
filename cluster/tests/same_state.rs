@@ -1115,6 +1115,86 @@ fn from_the_fifth_rules_every_zone_s_records_stand_in_the_order_of_their_keys() 
     assert!(zoned > 0, "the logs make zones of several records");
 }
 
+/// A log at the newest rules this build applies takes its merge of a disk's
+/// frozen layers and both its let-goes, refuses the merge over the live
+/// layer, and makes its image of an older conversion anew once: what the
+/// generator makes of the seventeenth rules is applied, not only made.
+#[test]
+fn a_log_at_the_newest_rules_takes_its_merges_and_makes_an_older_image_anew() {
+    let rules = virtax_cluster::APPLIES.to;
+    for seed in SEEDS {
+        let mut state = adapter::hold_whole(&generator::start(rules, seed));
+        let mut seen: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
+        for change in generator::generated(seed, steps(seed), rules) {
+            let kind = kind(&change);
+            let outcome = adapter::apply(&mut state, change);
+            if kind == "Reported::Merged" || kind == "Reported::LetGo" {
+                let counted = seen.entry(kind).or_default();
+                match outcome {
+                    Outcome::Done(_) => counted.0 += 1,
+                    Outcome::Refused(_) => counted.1 += 1,
+                }
+            }
+        }
+        assert_eq!(
+            seen.get("Reported::Merged"),
+            Some(&(1, 1)),
+            "seed {seed}: one merge taken, one over the live layer refused"
+        );
+        assert_eq!(
+            seen.get("Reported::LetGo"),
+            Some(&(2, 0)),
+            "seed {seed}: the let-go and the one that finds no row"
+        );
+        assert_eq!(
+            state
+                .table::<virtax_cluster::state::Replacements>()
+                .in_order()
+                .count(),
+            0,
+            "seed {seed}: no row waits once its reader let go"
+        );
+        if seed != 9 {
+            continue;
+        }
+        let image = state
+            .table::<virtax_cluster::state::Images>()
+            .get(&format!("sha256:{}", "d".repeat(64)))
+            .cloned()
+            .expect("the image the start made");
+        assert_eq!(
+            (image.generation, image.made, image.maker.as_str()),
+            (2, false, "dconv-anew"),
+            "seed {seed}: the image made before conversions were said is made anew once, by the newer"
+        );
+        let disk = |id: &str| {
+            let bottom = state
+                .table::<virtax_cluster::state::Volumes>()
+                .get(&String::from(id))
+                .and_then(|volume| volume.chain.first())
+                .map(|layer| layer.layer.clone());
+            let disk = state
+                .table::<virtax_cluster::state::Disks>()
+                .get(&String::from(id))
+                .cloned()
+                .expect("the disk");
+            (bottom, disk.ready, disk.failed)
+        };
+        assert_eq!(
+            disk("dimage-d"),
+            (Some(String::from("imaged-1")), true, None),
+            "seed {seed}: the start's disk keeps the old block, ready and not failed"
+        );
+        for id in ["dconv-anew", "dconv-after", "dconv-older"] {
+            assert_eq!(
+                disk(id),
+                (Some(image.layer.clone()), false, None),
+                "seed {seed}: {id} is on the new block, waiting for its make"
+            );
+        }
+    }
+}
+
 /// What the state keeps and the log holds is what reached.list names, and
 /// nothing else, however deep: a message new to either fails here until it
 /// is put on the list by hand. What the cluster's hosts say of a connected

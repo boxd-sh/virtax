@@ -979,6 +979,7 @@ fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
                         base: format!("{disk}-base"),
                     }),
                     reported(Reported::Ready(virtax_cluster::proto::ReadyDisk {
+                        conversion: 0,
                         layer: String::new(),
                         disk: disk.clone(),
                         size: 0,

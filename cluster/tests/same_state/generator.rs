@@ -1011,6 +1011,10 @@ fn logged(
         log.raised();
     }
     log.coverage();
+    if virtax_cluster::rules::seventeenth_number(log.rules) {
+        log.merges_said();
+        log.images_made_anew();
+    }
     if log.rules >= 7 {
         log.covered_two_scopes();
     }
@@ -2152,6 +2156,124 @@ impl Log {
     /// down to 8 GiB, the larger is asked to start and waits for its disk,
     /// which w1 lets go: it waits for room. And w2 drains, its machine asked
     /// to move off it.
+    /// From the seventeenth rules: a machine on w1 whose disk has two frozen
+    /// layers, each whole in two places of its own, merged into one whole in
+    /// two others, then let go; a merge over the live layer is refused, and
+    /// a second let-go finds no row. No dice are rolled, so a log goes on as
+    /// it would without it.
+    fn merges_said(&mut self) {
+        let i = self.disks;
+        self.disks += 1;
+        let m = self.machines;
+        self.machines += 1;
+        let (disk, machine, on) = (format!("d{i}"), format!("m{m}"), "w1");
+        self.push(C::CreateDisk(proto::CreateDisk {
+            id: disk.clone(),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: format!("{disk}-live"),
+            base: format!("{disk}-base"),
+        }));
+        self.report(Reported::Ready(proto::ReadyDisk {
+            disk: disk.clone(),
+            size: 0,
+            says: None,
+            ..Default::default()
+        }));
+        self.push(C::CreateMachine(proto::CreateMachine {
+            id: machine.clone(),
+            made: None,
+            start: Some(model::Start {
+                from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
+                    disk: disk.clone(),
+                    size: Some(model::Size {
+                        cpus: 1,
+                        memory: 1 << 30,
+                        most: None,
+                    }),
+                })),
+            }),
+            described: None,
+            devices: Vec::new(),
+            on: String::from(on),
+        }));
+        self.transition(&machine, model::Phase::Running, on);
+        let mut run = Vec::new();
+        for (from, (layer, next)) in [(0, ("live", "l2")), (2, ("l2", "l3"))] {
+            let layer = format!("{disk}-{layer}");
+            let places = self.own_places(i, from, 2);
+            self.grant_these(disk_layer(&layer), on, places.clone());
+            self.report(Reported::Frozen(proto::reported::Frozen {
+                frozen: disk.clone(),
+                live: format!("{disk}-{next}"),
+            }));
+            self.stamped(
+                on,
+                Reported::Whole(disk_layer(&layer)),
+                Some(proto::Places {
+                    places: places.iter().map(Log::at).collect(),
+                }),
+            );
+            run.push(layer);
+        }
+        let into = format!("{disk}-merged");
+        let places = self.own_places(i, 4, 1);
+        self.grant_these(disk_layer(&into), on, places.clone());
+        self.stamped(
+            on,
+            Reported::Merged(proto::Merged {
+                run,
+                into: into.clone(),
+                places: Some(proto::Places {
+                    places: places.iter().map(Log::at).collect(),
+                }),
+            }),
+            None,
+        );
+        self.stamped(
+            on,
+            Reported::Merged(proto::Merged {
+                run: vec![into.clone(), format!("{disk}-l3")],
+                into: format!("{disk}-merged-again"),
+                places: Some(proto::Places::default()),
+            }),
+            None,
+        );
+        for _ in 0..2 {
+            self.stamped(on, Reported::LetGo(into.clone()), None);
+        }
+    }
+
+    /// From the seventeenth rules: disks resolved to the image seed 9 starts
+    /// with made (`settled_image`, made before conversions were said): the
+    /// first, by a newer conversion (2), makes it anew and is its maker; the
+    /// next, by the same, and one by an older conversion (1) wait for it. The
+    /// start's own disk keeps the old block. On a start with no such image,
+    /// the first makes the image as a new one. No dice are rolled.
+    fn images_made_anew(&mut self) {
+        let digest = format!("sha256:{}", "d".repeat(64));
+        for (name, conversion) in [("anew", 2), ("after", 2), ("older", 1)] {
+            let disk = format!("dconv-{name}");
+            self.push(C::DiskFromImage(proto::DiskFromImage {
+                architecture: None,
+                id: disk.clone(),
+                made: None,
+                image: String::from("registry.example/imaged:1"),
+                credentials: None,
+                described: None,
+                live: format!("{disk}-live"),
+                credential: String::new(),
+            }));
+            self.report(Reported::Resolved(proto::reported::Resolved {
+                conversion,
+                disk,
+                digest: digest.clone(),
+            }));
+        }
+    }
+
     fn no_room_said(&mut self) {
         // Every worker the log may have joined says its memory: one that
         // says none would take any machine. A name that is no member is
@@ -2602,6 +2724,7 @@ impl Log {
                 let at = self.dice.roll(self.from_image.len() as u64) as usize;
                 let (disk, image) = self.from_image[at].clone();
                 self.report(Reported::Resolved(proto::reported::Resolved {
+                    conversion: 0,
                     disk,
                     digest: format!("sha256:{image:064x}"),
                 }));
@@ -3159,6 +3282,7 @@ fn stuck_images(beside: &mut Beside, names: &[&str]) {
         let layer = format!("image{name}-1");
         let disk = format!("dimage-{name}");
         beside.images.push(proto::ImageLayer {
+            conversion: 0,
             digest: digest.clone(),
             generation: 1,
             layer: layer.clone(),
@@ -3207,6 +3331,7 @@ fn settled_image(beside: &mut Beside, name: &str) {
     let layer = format!("image{name}-1");
     let disk = format!("dimage-{name}");
     beside.images.push(proto::ImageLayer {
+        conversion: 0,
         digest,
         generation: 1,
         layer: layer.clone(),
@@ -3283,14 +3408,6 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
     reason = "read by same_state alone of the generator's users"
 )]
 pub const NOT_MADE: &[(&str, &str)] = &[
-    (
-        "Reported::Merged",
-        "of the seventeenth rules, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before; apply's merged_tests apply it",
-    ),
-    (
-        "Reported::LetGo",
-        "of the seventeenth rules, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before; apply's merged_tests apply it",
-    ),
     (
         "Reported::HoldsNothing",
         "of the tenth rules, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before",
@@ -4022,6 +4139,7 @@ impl Log {
         }));
         let stem = format!("c0ffee{round:018x}");
         self.report(Reported::Resolved(proto::reported::Resolved {
+            conversion: 0,
             disk,
             digest: format!("sha256:{stem}{:040x}", 0),
         }));
@@ -5352,6 +5470,7 @@ impl Log {
         for (disk, image, digest) in &pair {
             made_from(self, disk, image);
             self.report(Reported::Resolved(proto::reported::Resolved {
+                conversion: 0,
                 disk: disk.clone(),
                 digest: digest.clone(),
             }));
@@ -5379,6 +5498,7 @@ impl Log {
         for disk in &makers {
             made_from(self, disk, &image);
             self.report(Reported::Resolved(proto::reported::Resolved {
+                conversion: 0,
                 disk: disk.clone(),
                 digest: shared.clone(),
             }));

@@ -48,6 +48,7 @@ fn machine(n: usize) -> Vec<Change> {
             base: format!("{disk}-base"),
         })),
         report(reported::Reported::Ready(proto::ReadyDisk {
+            conversion: 0,
             layer: String::new(),
             disk: disk.clone(),
             size: 0,

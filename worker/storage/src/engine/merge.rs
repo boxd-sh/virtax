@@ -435,34 +435,47 @@ impl Engine {
 
     /// Puts `into` in the place of `run` in `volume`'s chain here, as the
     /// record has it, and tells it replaced once no read here holds the run:
-    /// a read under way ends on the layers it began on. `into` is the merge
-    /// made here, or opened from the places the record has for it. A volume
-    /// not open here, or whose chain has `into` already, is told replaced at
-    /// once, so that an order given again is answered the same. Refused,
-    /// nothing changed, when the chain has the run neither as given nor
-    /// replaced.
+    /// a read under way ends on the layers it began on, and the layers of the
+    /// run that nothing here uses any more are then given up. `into` is the
+    /// merge made here, or opened from the places the record has for it.
+    ///
+    /// A volume not open here is told replaced at once, unless it is
+    /// followed here naming the run: the follow is let go of, to be made
+    /// again from the record, and told replaced once no read of it is under
+    /// way. A chain that has `into` already is told replaced at once, so
+    /// that an order given again, as after a restart, is answered the same;
+    /// while a swap of it still waits for a read, the order given again is
+    /// answered by that swap, once. Refused, nothing changed, when the chain
+    /// has the run neither as given nor replaced.
     pub fn replace(
-        &self,
+        self: &Arc<Self>,
         volume: &VolumeName,
         run: &[LayerName],
         into: &LayerName,
     ) -> Result<(), EngineError> {
-        let replaced = || Told::Replaced {
-            volume: volume.clone(),
-            into: into.clone(),
-        };
+        if self.swaps().contains(&(volume.clone(), into.clone())) {
+            return Ok(());
+        }
         let Some(disk) = self.disk(volume) else {
             self.merge_settled(into);
-            self.shared.tell(replaced());
-            return Ok(());
+            match self.unfollow_chain(volume, run) {
+                Some(follow) => {
+                    tracing::info!(%volume, ?run, "a follow naming layers a merge replaced is let go of, to be made again from the record");
+                    return self.replaced_once_unread(volume, into, None, Some(follow), Vec::new());
+                }
+                None => {
+                    self.tell_replaced(volume, into);
+                    return Ok(());
+                }
+            }
         };
         let chain = disk.chain();
         if chain.frozen.iter().any(|layer| layer.name == *into) {
             self.merge_settled(into);
-            self.shared.tell(replaced());
+            self.tell_replaced(volume, into);
             return Ok(());
         }
-        run_in(&chain, volume, run)?;
+        let layers = run_in(&chain, volume, run)?;
         let merged = match self.known(into) {
             Some(merged) => merged,
             None => {
@@ -499,19 +512,72 @@ impl Engine {
         disk.replace(Chain::new(live, frozen));
         self.merge_settled(into);
         tracing::info!(%volume, ?run, %into, "a merged layer takes the place of the layers it was made of in a volume's chain, as the record has");
-        if self.unfollow_chain(volume, run) {
+        let follow = self.unfollow_chain(volume, run);
+        if follow.is_some() {
             tracing::info!(%volume, ?run, "a follow naming layers a merge replaced is let go of, to be made again from the record");
         }
+        self.replaced_once_unread(volume, into, Some(old), follow, layers)
+    }
+
+    fn swaps(&self) -> std::sync::MutexGuard<'_, BTreeSet<(VolumeName, LayerName)>> {
+        self.swapping
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn tell_replaced(&self, volume: &VolumeName, into: &LayerName) {
+        self.shared.tell(Told::Replaced {
+            volume: volume.clone(),
+            into: into.clone(),
+        });
+    }
+
+    /// Tells `volume` replaced by `into` once no read holds `old`, the chain
+    /// a swap replaced, nor `follow`, the follow it let go of: the layers of
+    /// the run and of the follow that nothing here uses any more are given
+    /// up first. A storage server that stops meanwhile tells nothing: the
+    /// order is given again once it is started again, and finds the chain
+    /// as the record has it.
+    fn replaced_once_unread(
+        self: &Arc<Self>,
+        volume: &VolumeName,
+        into: &LayerName,
+        old: Option<Weak<Chain>>,
+        follow: Option<super::engine::Unfollowed>,
+        mut layers: Vec<Arc<Layer>>,
+    ) -> Result<(), EngineError> {
+        let key = (volume.clone(), into.clone());
+        self.swaps().insert(key.clone());
+        if let Some(follow) = &follow {
+            layers.extend(follow.layers.iter().cloned());
+        }
+        let engine = Arc::downgrade(self);
         let shared = Arc::clone(&self.shared);
-        let told = replaced();
-        let (volume, into) = (volume.clone(), into.clone());
         let spawned = self
             .shared
             .spawn(format!("virtax-replaced-{into}"), move || {
-                until_unread(&old, &volume, &into);
-                shared.tell(told);
+                let unread = until_unread(
+                    &|| {
+                        old.as_ref().is_some_and(|old| old.strong_count() > 0)
+                            || follow.as_ref().is_some_and(|follow| follow.read())
+                    },
+                    &|| shared.is_stopped(),
+                    &key.0,
+                    &key.1,
+                );
+                let Some(engine) = engine.upgrade() else {
+                    return;
+                };
+                if unread {
+                    if let Err(error) = engine.give_up_unused(&layers) {
+                        tracing::warn!(volume = %key.0, into = %key.1, %error, "the layers a merge replaced were not given up here");
+                    }
+                    engine.tell_replaced(&key.0, &key.1);
+                }
+                engine.swaps().remove(&key);
             });
         if !spawned {
+            self.swaps().remove(&(volume.clone(), into.clone()));
             return Err(EngineError::Stopped);
         }
         Ok(())
@@ -575,16 +641,26 @@ fn run_in(
     Ok(layers)
 }
 
-/// Waits until no read holds `old`, the chain a swap replaced.
-fn until_unread(old: &Weak<Chain>, volume: &VolumeName, into: &LayerName) {
+/// Waits until `held` says no read holds what a swap replaced: true, or
+/// false once `stopped` says the storage server stops.
+fn until_unread(
+    held: &dyn Fn() -> bool,
+    stopped: &dyn Fn() -> bool,
+    volume: &VolumeName,
+    into: &LayerName,
+) -> bool {
     let mut said = Instant::now();
-    while old.strong_count() > 0 {
+    while held() {
+        if stopped() {
+            return false;
+        }
         if said.elapsed() >= SAY_AFTER {
             tracing::warn!(%volume, %into, "a read here still holds the layers a merge replaced: they are not let go of until it ends");
             said = Instant::now();
         }
         std::thread::sleep(LOOK);
     }
+    true
 }
 
 #[cfg(test)]
@@ -617,7 +693,12 @@ mod tests {
             drop(old);
         });
         let since = Instant::now();
-        until_unread(&weak, &VolumeName::from("v"), &LayerName::from("m"));
+        assert!(until_unread(
+            &|| weak.strong_count() > 0,
+            &|| false,
+            &VolumeName::from("v"),
+            &LayerName::from("m")
+        ));
         assert!(since.elapsed() >= Duration::from_millis(190));
         held.join().expect("the reader");
     }

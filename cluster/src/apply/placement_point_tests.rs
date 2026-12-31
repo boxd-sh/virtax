@@ -569,8 +569,8 @@ fn reached(state: &mut State, id: &str, phase: Phase) {
 #[test]
 fn from_the_sixteenth_rules_a_machine_asked_to_stop_holds_its_memory_until_it_has() {
     for (rules, held) in [(15, false), (16, true)] {
-        // Every build applies 15 until rules 16 are declared: the state takes
-        // the rules once its worker has joined.
+        // The state starts below the sixteenth rules and takes the rules
+        // once its worker has joined.
         let mut state = at(15);
         worker(&mut state, 8 * GIB, 0, false);
         state.set_rules(rules);
@@ -611,8 +611,8 @@ fn from_the_sixteenth_rules_a_machine_asked_to_stop_holds_its_memory_until_it_ha
 #[test]
 fn from_the_sixteenth_rules_a_hibernation_holds_its_room_and_one_called_off_finds_it() {
     for (rules, held) in [(15, false), (16, true)] {
-        // Every build applies 15 until rules 16 are declared: the state takes
-        // the rules once its worker has joined.
+        // The state starts below the sixteenth rules and takes the rules
+        // once its worker has joined.
         let mut state = at(15);
         worker(&mut state, 8 * GIB, 0, false);
         state.set_rules(rules);
