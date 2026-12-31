@@ -138,3 +138,12 @@ message MachineRegion {
   uint64 size = 3;
   repeated string layers = 4;
 }
+
+// From rules 17: the frozen layers a merge replaced by `into`, kept for the
+// workers that may still read them, until each has said it reads them no
+// more: their places are given back once no reader is left.
+message Replaced {
+  string into = 1;
+  repeated string run = 2;
+  repeated string readers = 3;
+}

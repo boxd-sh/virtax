@@ -109,6 +109,7 @@ virtax.cluster.MachineRegion
 virtax.cluster.Making
 virtax.cluster.Member
 virtax.cluster.MemoryRegion
+virtax.cluster.Merged
 virtax.cluster.MoveMachine
 virtax.cluster.NewDevice
 virtax.cluster.NewNet

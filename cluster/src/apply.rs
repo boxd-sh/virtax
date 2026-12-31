@@ -5812,7 +5812,9 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             Reported::HoldsNothing(_)
             | Reported::Reached(_)
             | Reported::Lost(_)
-            | Reported::Found(_),
+            | Reported::Found(_)
+            | Reported::Merged(_)
+            | Reported::LetGo(_),
         )
         | None => Err(malformed("what was reported")),
     }
@@ -6757,6 +6759,9 @@ mod granted_set_tests;
 pub mod lost;
 
 mod holds_nothing;
+
+#[cfg(test)]
+mod merged_tests;
 mod reached;
 #[cfg(test)]
 mod reached_tests;
