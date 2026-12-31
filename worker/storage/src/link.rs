@@ -685,6 +685,7 @@ impl Link {
             answers_known_store: true,
             keeps_pins: true,
             lets_go: true,
+            brings_runs: true,
         };
         let mut state = self.state();
         state.said.sizes = Some(told.clone());

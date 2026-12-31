@@ -7,12 +7,13 @@ use virtax_host_module::MemoryLayerName;
 use virtax_machine::VolumeName;
 
 use crate::blocks::Blocks;
+use crate::engine::Wanted;
 use crate::engine::{
     AnyLayer, DropFor, Engine, EngineError, LayerName, LocalLayer, PointId, PoolName, Refused,
     SeenFile, Tail, Told,
 };
 use crate::link::Link;
-use crate::memory::Module;
+use crate::memory::{LayerState, Module};
 use crate::wire::{self, Order};
 
 /// How often the places of an order to delete still running are said
@@ -64,7 +65,7 @@ enum Job {
         layers: Vec<LayerName>,
     },
     Save(MemoryLayerName),
-    Bring(MemoryLayerName),
+    Bring(MemoryLayerName, Wanted),
     Keep {
         point: PointId,
         state: Vec<u8>,
@@ -138,7 +139,7 @@ impl Job {
             | Self::TakeOver { volume, .. }
             | Self::Unfollow(volume)
             | Self::KeepLog { volume, .. } => Subject::Volume(volume.clone()),
-            Self::Save(layer) | Self::Bring(layer) => Subject::Memory(layer.clone()),
+            Self::Save(layer) | Self::Bring(layer, _) => Subject::Memory(layer.clone()),
             Self::Keep { point, .. } | Self::Fetch { point, .. } => Subject::Point(point.clone()),
             Self::Forget(_) | Self::Local | Self::KnownStore { .. } => Subject::Local,
         }
@@ -175,9 +176,9 @@ impl Job {
                 Self::Save(layer) => crate::ordered::Order::Save(crate::OrderSave {
                     layer: layer.as_str().to_owned(),
                 }),
-                Self::Bring(layer) => crate::ordered::Order::Bring(crate::OrderBring {
-                    layers: vec![layer.as_str().to_owned()],
-                }),
+                Self::Bring(layer, wanted) => {
+                    crate::ordered::Order::Bring(bring_out(layer, wanted))
+                }
                 Self::Keep { point, state, seen } => {
                     crate::ordered::Order::Keep(crate::OrderKeep {
                         point: point.as_str().to_owned(),
@@ -283,7 +284,7 @@ impl Job {
             Self::Freeze { .. } => Some("freeze"),
             Self::Unchain { .. } => Some("unchain"),
             Self::Save(_) => Some("save"),
-            Self::Bring(_) => Some("bring"),
+            Self::Bring(..) => Some("bring"),
             Self::Keep { .. } => Some("keep"),
             Self::Fetch { .. } => Some("fetch"),
             Self::Drop { .. } => Some("drop"),
@@ -320,6 +321,43 @@ struct QueuedJob {
 /// that pass, as from a module of a build before, which answers EFBIG for
 /// both.
 pub const NO_ROOM: i32 = libc::ENOSPC;
+
+/// Whether `a` and `b` name the same layers, in any order.
+fn same_layers(a: &[MemoryLayerName], b: &[MemoryLayerName]) -> bool {
+    fn set(names: &[MemoryLayerName]) -> std::collections::BTreeSet<&str> {
+        names.iter().map(MemoryLayerName::as_str).collect()
+    }
+    set(a) == set(b)
+}
+
+/// The order that brings `layer` as `wanted` says, as the wire has it.
+fn bring_out(layer: &MemoryLayerName, wanted: &Wanted) -> crate::OrderBring {
+    let names =
+        |names: &[MemoryLayerName]| names.iter().map(|name| name.as_str().to_owned()).collect();
+    let of =
+        |runs: &[virtax_host_module::Pages], covered_by: &[MemoryLayerName]| crate::OrderBring {
+            layers: Vec::new(),
+            of: vec![crate::BringOf {
+                layer: layer.as_str().to_owned(),
+                runs: runs
+                    .iter()
+                    .map(|run| crate::PageRun {
+                        from: run.from.0,
+                        size: run.size.0,
+                    })
+                    .collect(),
+                covered_by: names(covered_by),
+            }],
+        };
+    match wanted {
+        Wanted::Whole | Wanted::Lacking(_) => crate::OrderBring {
+            layers: vec![layer.as_str().to_owned()],
+            of: Vec::new(),
+        },
+        Wanted::Runs { runs, covered_by } => of(runs, covered_by),
+        Wanted::Uncovered(covered_by) => of(&[], covered_by),
+    }
+}
 
 /// Whether `error` is the host module's answer to a hand-in's write that it
 /// has no room for the memory ([`NO_ROOM`]): told by its errno, never by
@@ -380,6 +418,9 @@ pub struct Orders {
     /// Where each volume followed here was last read up to, for the bytes a
     /// switch's follow reads.
     followed_at: Mutex<HashMap<VolumeName, u64>>,
+    /// Whether a bring in part was made whole for a module that holds no
+    /// layer in part, said once.
+    whole_for_the_module: std::sync::atomic::AtomicBool,
 }
 
 impl Orders {
@@ -397,6 +438,7 @@ impl Orders {
             queues: Mutex::new(HashMap::new()),
             keeps_refused: Mutex::new(std::collections::HashSet::new()),
             followed_at: Mutex::new(HashMap::new()),
+            whole_for_the_module: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -442,7 +484,10 @@ impl Orders {
             }],
             Order::Unchain { volume, layers } => vec![Job::Unchain { volume, layers }],
             Order::Save(layer) => vec![Job::Save(layer)],
-            Order::Bring(layers) => layers.into_iter().map(Job::Bring).collect(),
+            Order::Bring(layers) => layers
+                .into_iter()
+                .map(|(layer, wanted)| Job::Bring(layer, wanted))
+                .collect(),
             Order::Keep { point, state, seen } => {
                 self.engine.keep_ordered(&point);
                 vec![Job::Keep { point, state, seen }]
@@ -590,7 +635,7 @@ impl Orders {
                 Ok(Err(error @ Failed::Engine(EngineError::Unread(_)))) => {
                     self.link.failed_said(job.ordered(), causes(&error));
                 }
-                Ok(Err(error)) if matches!(job, Job::Bring(_)) && no_room(&error) => {
+                Ok(Err(error)) if matches!(job, Job::Bring(..)) && no_room(&error) => {
                     self.link.failed_for_room(job.ordered(), causes(&error));
                 }
                 Ok(Err(error)) => self.link.failed_as(
@@ -629,6 +674,40 @@ impl Orders {
 
     /// Carries out `job`, which waited `waited` behind its subject's jobs
     /// before it began.
+    /// What to bring of `layer`, as the module holds it: a layer held in
+    /// part is filled (what its coverers hold), unless it is held in part
+    /// covered as asked already (None: nothing to bring); a module that
+    /// holds no layer in part is brought every layer whole, said once.
+    fn as_the_module_holds(&self, layer: &MemoryLayerName, wanted: &Wanted) -> Option<Wanted> {
+        let asked_covered = match wanted {
+            Wanted::Whole | Wanted::Lacking(_) => None,
+            Wanted::Uncovered(covered_by) | Wanted::Runs { covered_by, .. } => Some(covered_by),
+        };
+        match self.module.state(layer) {
+            Ok(LayerState::InPart(held)) => match asked_covered {
+                Some(asked) if same_layers(asked, &held) => None,
+                _ => Some(Wanted::Lacking(held)),
+            },
+            Ok(LayerState::Whole | LayerState::Receiving | LayerState::Absent) => {
+                Some(wanted.clone())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                if asked_covered.is_some()
+                    && !self
+                        .whole_for_the_module
+                        .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    tracing::info!(%layer, "the host module holds no layer of memory in part: layers asked for in part are brought whole");
+                }
+                Some(Wanted::Whole)
+            }
+            Err(error) => {
+                tracing::warn!(%layer, %error, "the host module does not say how it holds a layer of memory: it is brought whole");
+                Some(Wanted::Whole)
+            }
+        }
+    }
+
     fn carry_out(&self, job: &Job, waited: std::time::Duration) -> Result<(), Failed> {
         match job {
             Job::Warm {
@@ -837,7 +916,12 @@ impl Orders {
                         .refused(Job::Forget(kept).ordered(), in_use(&refused));
                 }
             }
-            Job::Bring(layer) => {
+            Job::Bring(layer, wanted) => {
+                let Some(wanted) = self.as_the_module_holds(layer, wanted) else {
+                    tracing::info!(%layer, "the layer of memory is here in part already, covered as asked; it is not brought again");
+                    self.link.tell(Told::Here(layer.clone()));
+                    return Ok(());
+                };
                 let sink = match self.module.incoming(layer) {
                     Ok(sink) => sink,
                     Err(refused)
@@ -850,7 +934,7 @@ impl Orders {
                     }
                     Err(refused) => return Err(Failed::Module(refused)),
                 };
-                self.engine.bring_memory(layer, sink.as_ref())?;
+                self.engine.bring_memory_as(layer, sink.as_ref(), &wanted)?;
                 tracing::info!(%layer, "brought");
                 self.link.tell(Told::Here(layer.clone()));
             }
@@ -1059,7 +1143,7 @@ mod tests {
         ));
         let orders = Orders::new(engine, link.clone(), Arc::new(HeldWhole), blocks);
         let layer = MemoryLayerName::try_from("mem_here".to_owned()).unwrap();
-        orders.order(Order::Bring(vec![layer.clone()]));
+        orders.order(Order::Bring(vec![(layer.clone(), Wanted::Whole)]));
         let started = Instant::now();
         while !link.said_here(&layer) {
             assert!(
@@ -1070,5 +1154,147 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(link.failures().is_empty(), "{:?}", link.failures());
+    }
+
+    /// A module that holds every layer as `state` says, or says nothing of
+    /// how it holds one (a module of a build before) when it is None.
+    struct Holding(Option<LayerState>);
+
+    impl Module for Holding {
+        fn outgoing(&self, _: &MemoryLayerName) -> std::io::Result<Box<dyn PageSource>> {
+            Ok(Box::new(NoPages))
+        }
+
+        fn incoming(&self, _: &MemoryLayerName) -> std::io::Result<Box<dyn PageSink>> {
+            Err(std::io::Error::other("no memory comes in here"))
+        }
+
+        fn state(&self, _: &MemoryLayerName) -> std::io::Result<LayerState> {
+            self.0
+                .clone()
+                .ok_or_else(|| std::io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    fn orders_over(module: Holding) -> (tempfile::TempDir, Arc<Orders>) {
+        let directory = tempfile::tempdir().unwrap();
+        let link = Link::new();
+        let engine = Engine::new(EngineConfig {
+            node: NodeName::from("worker-test"),
+            local: directory.path().to_path_buf(),
+            pools: HashMap::new(),
+            chunk: crate::engine::CHUNK,
+            segment: crate::engine::SEGMENT,
+            cluster: link.clone(),
+            pieces: 4,
+        })
+        .unwrap();
+        let blocks = Arc::new(Blocks::new(
+            engine.clone(),
+            link.clone(),
+            vhost::Watcher::start(Arc::new(Plenty), vhost::BUDGET).unwrap(),
+            directory.path().join("vhost"),
+            1,
+        ));
+        let orders = Orders::new(engine, link, Arc::new(module), blocks);
+        (directory, orders)
+    }
+
+    fn layer(name: &str) -> MemoryLayerName {
+        MemoryLayerName::try_from(name.to_owned()).unwrap()
+    }
+
+    #[test]
+    fn a_module_that_holds_no_layer_in_part_is_brought_every_layer_whole() {
+        let (_directory, orders) = orders_over(Holding(None));
+        for asked in [
+            Wanted::Uncovered(vec![layer("mem_top")]),
+            Wanted::Runs {
+                runs: vec![crate::engine::Pages {
+                    from: virtax_machine::Bytes(0),
+                    size: virtax_machine::Bytes(4096),
+                }],
+                covered_by: vec![layer("mem_top")],
+            },
+            Wanted::Whole,
+        ] {
+            assert_eq!(
+                orders.as_the_module_holds(&layer("mem_low"), &asked),
+                Some(Wanted::Whole),
+                "{asked:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_layer_the_module_holds_in_part_is_filled_unless_it_is_covered_as_asked() {
+        let held = vec![layer("mem_mid"), layer("mem_top")];
+        let (_directory, orders) = orders_over(Holding(Some(LayerState::InPart(held.clone()))));
+        let low = layer("mem_low");
+        assert_eq!(
+            orders.as_the_module_holds(&low, &Wanted::Whole),
+            Some(Wanted::Lacking(held.clone())),
+            "asked whole: what its coverers hold is brought, and it ends whole"
+        );
+        assert_eq!(
+            orders.as_the_module_holds(
+                &low,
+                &Wanted::Uncovered(vec![layer("mem_top"), layer("mem_mid")])
+            ),
+            None,
+            "covered as asked, in any order: nothing to bring"
+        );
+        assert_eq!(
+            orders.as_the_module_holds(&low, &Wanted::Uncovered(vec![layer("mem_top")])),
+            Some(Wanted::Lacking(held)),
+            "covered by others than asked: made whole"
+        );
+        let (_directory, whole) = orders_over(Holding(Some(LayerState::Absent)));
+        let asked = Wanted::Uncovered(vec![layer("mem_top")]);
+        assert_eq!(whole.as_the_module_holds(&low, &asked), Some(asked));
+    }
+
+    #[test]
+    fn an_order_to_bring_in_part_goes_over_the_wire_and_back_as_it_was() {
+        let runs = vec![crate::engine::Pages {
+            from: virtax_machine::Bytes(8192),
+            size: virtax_machine::Bytes(4096),
+        }];
+        for wanted in [
+            Wanted::Whole,
+            Wanted::Uncovered(vec![layer("mem_top")]),
+            Wanted::Runs {
+                runs: runs.clone(),
+                covered_by: vec![layer("mem_top")],
+            },
+            Wanted::Runs {
+                runs: runs.clone(),
+                covered_by: Vec::new(),
+            },
+        ] {
+            let ordered = Job::Bring(layer("mem_low"), wanted.clone()).ordered();
+            assert_eq!(
+                wire::order(ordered).expect("read"),
+                Order::Bring(vec![(layer("mem_low"), wanted)])
+            );
+        }
+        let crooked = crate::Ordered {
+            order: Some(crate::ordered::Order::Bring(crate::OrderBring {
+                layers: Vec::new(),
+                of: vec![crate::BringOf {
+                    layer: "mem_low".to_owned(),
+                    runs: vec![crate::PageRun {
+                        from: 100,
+                        size: 4096,
+                    }],
+                    covered_by: Vec::new(),
+                }],
+            })),
+            ..Default::default()
+        };
+        assert!(
+            wire::order(crooked).is_err(),
+            "a run that is not whole pages is refused"
+        );
     }
 }

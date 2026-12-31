@@ -3220,6 +3220,7 @@ impl StorageLink for FakeStorage {
                     answers_known_store: false,
                     keeps_pins: false,
                     lets_go,
+                    brings_runs: false,
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;

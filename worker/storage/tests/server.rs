@@ -730,6 +730,7 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
 
     worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
         layers: vec!["point-1".to_owned()],
+        of: Vec::new(),
     }));
     let asked = worker.asked().await;
     assert_eq!(
@@ -1323,6 +1324,7 @@ async fn a_layer_of_memory_goes_from_the_module_to_the_pool_and_back_into_the_mo
     control.receive(&shared, size).unwrap().unwrap();
     worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
         layers: vec![shared.as_str().to_owned()],
+        of: Vec::new(),
     }));
     assert_eq!(
         worker.told().await,
@@ -1494,6 +1496,7 @@ async fn a_layer_of_memory_and_a_frozen_layer_of_a_disk_go_into_the_pool_and_mem
             let started = tokio::time::Instant::now();
             worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
                 layers: vec![layer.clone()],
+                of: Vec::new(),
             }));
             assert_eq!(
                 worker.told().await,

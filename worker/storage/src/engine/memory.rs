@@ -17,6 +17,7 @@ use super::format::{
 use super::pin::Said;
 use super::place::{PoolPlace, Stream, flush_all};
 use super::pool::{FilePool, PoolIo};
+use super::runs;
 use super::store::escaped;
 use super::{EngineError, PageSink, PageSource};
 
@@ -144,6 +145,38 @@ impl Runs {
     fn piece_len(&self, piece: u64) -> u64 {
         PIECE.min(self.total - piece * PIECE)
     }
+}
+
+/// What of a layer of memory a bring hands in, and how it ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wanted {
+    /// Every page, finished whole.
+    Whole,
+    /// The layer's pages within `runs` (one it does not hold is passed
+    /// over), finished covered by `covered_by`, or whole when there are none.
+    Runs {
+        runs: Vec<Pages>,
+        covered_by: Vec<MemoryLayerName>,
+    },
+    /// The pages the layers named do not hold, as their indexes say,
+    /// finished covered by them.
+    Uncovered(Vec<MemoryLayerName>),
+    /// The pages the layers named hold, as their indexes say: what a layer
+    /// held in part, covered by them, lacks. Finished whole.
+    Lacking(Vec<MemoryLayerName>),
+}
+
+/// How a bring ends.
+enum Ending<'a> {
+    Whole,
+    Covered(&'a [MemoryLayerName]),
+}
+
+/// What of a layer a bring hands in (None: all of it), as sorted and joined
+/// byte ranges of the region, and how it ends.
+struct Chosen<'a> {
+    pages: Option<Vec<(u64, u64)>>,
+    ending: Ending<'a>,
 }
 
 fn check_pages(layer: &MemoryLayerName, pages: &[Pages]) -> Result<(), EngineError> {
@@ -717,6 +750,17 @@ impl Engine {
         layer: &MemoryLayerName,
         sink: &dyn PageSink,
     ) -> Result<(), EngineError> {
+        self.bring_memory_as(layer, sink, &Wanted::Whole)
+    }
+
+    /// Brings of `layer` into `sink` what `wanted` says, reading of its data
+    /// only the pieces that hold it.
+    pub fn bring_memory_as(
+        &self,
+        layer: &MemoryLayerName,
+        sink: &dyn PageSink,
+        wanted: &Wanted,
+    ) -> Result<(), EngineError> {
         let _bringing = self.working_on(layer, InUse::Brought)?;
         let started = Instant::now();
         if let Some((places, (header, index))) = self.local_memory(layer) {
@@ -726,6 +770,7 @@ impl Engine {
                 &places,
                 header,
                 index,
+                wanted,
                 "this worker's disk",
                 started,
             ) {
@@ -748,7 +793,65 @@ impl Engine {
         let segments = self.shared.cluster.layer(layer)?;
         let places = self.shared.find(&any, &segments)?.memory;
         let (header, index) = self.whole_index(layer, &places)?;
-        self.bring_from(layer, sink, &places, header, index, "the pool", started)
+        self.bring_from(
+            layer, sink, &places, header, index, wanted, "the pool", started,
+        )
+    }
+
+    /// The runs `layer` holds, as its index says: from the copy a pin keeps
+    /// here, else from the pool, its header and index alone.
+    fn index_runs(&self, layer: &MemoryLayerName) -> Result<Vec<(u64, u64)>, EngineError> {
+        if let Some((_, (_, index))) = self.local_memory(layer) {
+            return Ok(runs::ranges(&index.pages));
+        }
+        let any = AnyLayer::Memory(layer.clone());
+        let segments = self.shared.cluster.layer(layer)?;
+        let places = self.shared.find(&any, &segments)?.memory;
+        let (_, index) = self.whole_index(layer, &places)?;
+        Ok(runs::ranges(&index.pages))
+    }
+
+    /// The part of the layer holding `held` that `wanted` asks for (None:
+    /// all of it), and how its bring ends.
+    fn chosen<'a>(&self, held: &[Pages], wanted: &'a Wanted) -> Result<Chosen<'a>, EngineError> {
+        let held = runs::ranges(held);
+        let of = |names: &[MemoryLayerName]| -> Result<Vec<(u64, u64)>, EngineError> {
+            let each = names
+                .iter()
+                .map(|name| self.index_runs(name))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(runs::union(&each))
+        };
+        let (chosen, covered_by) = match wanted {
+            Wanted::Whole => {
+                return Ok(Chosen {
+                    pages: None,
+                    ending: Ending::Whole,
+                });
+            }
+            Wanted::Runs { runs, covered_by } => (
+                runs::within(&held, &runs::ranges(runs)),
+                covered_by.as_slice(),
+            ),
+            Wanted::Uncovered(covered_by) => (
+                runs::outside(&held, &of(covered_by)?),
+                covered_by.as_slice(),
+            ),
+            Wanted::Lacking(covered_by) => {
+                return Ok(Chosen {
+                    pages: Some(runs::within(&held, &of(covered_by)?)),
+                    ending: Ending::Whole,
+                });
+            }
+        };
+        let ending = match covered_by.is_empty() || chosen == held {
+            true => Ending::Whole,
+            false => Ending::Covered(covered_by),
+        };
+        Ok(Chosen {
+            pages: Some(chosen),
+            ending,
+        })
     }
 
     /// Brings `layer`, read from `places` with its `header` and `index`, into
@@ -761,10 +864,15 @@ impl Engine {
         places: &BTreeMap<u32, PoolPlace>,
         header: MemoryHeader,
         index: MemoryIndex,
+        wanted: &Wanted,
         from: &str,
         started: Instant,
     ) -> Result<(), EngineError> {
         let any = AnyLayer::Memory(layer.clone());
+        let Chosen {
+            pages: chosen,
+            ending,
+        } = self.chosen(&index.pages, wanted)?;
         let layout = Stream {
             segment: self.shared.segment,
         };
@@ -775,6 +883,21 @@ impl Engine {
             )
         })?;
         let pieces = runs.total.div_ceil(PIECE);
+        // The pieces holding a page asked for, in order: every piece when
+        // the whole layer is.
+        let read: Vec<u64> = (0..pieces)
+            .filter(|piece| {
+                chosen.as_ref().is_none_or(|chosen| {
+                    runs.parts(piece * PIECE, runs.piece_len(*piece))
+                        .into_iter()
+                        .any(|(at, _, part)| !runs::clipped(chosen, at, part as u64).is_empty())
+                })
+            })
+            .collect();
+        let handed = chosen
+            .as_ref()
+            .map_or(runs.total, |chosen| runs::bytes(chosen));
+        let chosen = &chosen;
         let crcs = &index.crcs;
         let runs = &runs;
         let any = &any;
@@ -813,6 +936,15 @@ impl Engine {
                             let handed = if data_crc(&data) == crcs[piece as usize] {
                                 runs.parts(piece * PIECE, data.len() as u64)
                                     .into_iter()
+                                    .flat_map(|(from, offset, part)| match chosen {
+                                        None => vec![(from, offset, part)],
+                                        Some(chosen) => runs::clipped(chosen, from, part as u64)
+                                            .into_iter()
+                                            .map(|(skip, len)| {
+                                                (from + skip, offset + skip as usize, len as usize)
+                                            })
+                                            .collect(),
+                                    })
                                     .try_for_each(|(from, offset, part)| {
                                         sink.write(from, &data[offset..offset + part]).map_err(
                                             |source| EngineError::Io {
@@ -847,8 +979,9 @@ impl Engine {
             let mut landed = 0u64;
             let mut failure = None;
             loop {
-                while failure.is_none() && issued < pieces && issued - landed < BRING_IN_FLIGHT {
-                    let piece = issued;
+                let count = read.len() as u64;
+                while failure.is_none() && issued < count && issued - landed < BRING_IN_FLIGHT {
+                    let piece = read[issued as usize];
                     let len = runs.piece_len(piece);
                     let spans = layout.spans(header.data_at + piece * PIECE, len);
                     if let [(ordinal, within, span)] = spans[..]
@@ -973,13 +1106,20 @@ impl Engine {
             return Err(failure);
         }
         let finishing = Instant::now();
-        sink.finish().map_err(|source| EngineError::Io {
+        let covered_by = match ending {
+            Ending::Whole => sink.finish().map(|()| &[][..]),
+            Ending::Covered(covered_by) => sink.finish_covered(covered_by).map(|()| covered_by),
+        }
+        .map_err(|source| EngineError::Io {
             what: format!("finishing layer of memory {layer}"),
             source,
         })?;
         tracing::info!(
             %layer,
-            bytes = runs.total,
+            bytes = handed,
+            of = runs.total,
+            pieces_read = read.len(),
+            ?covered_by,
             took = ?started.elapsed(),
             pool_wait_ms = pool.ms(BRING_WRITERS),
             module_write_ms = module.ms(BRING_WRITERS),

@@ -11,6 +11,22 @@ use crate::engine::{PageSink, PageSource};
 pub trait Module: Send + Sync {
     fn outgoing(&self, layer: &MemoryLayerName) -> io::Result<Box<dyn PageSource>>;
     fn incoming(&self, layer: &MemoryLayerName) -> io::Result<Box<dyn PageSink>>;
+    /// How the module holds `layer`. Unsupported for a module that holds no
+    /// layer in part (a build before): every layer is brought whole there.
+    fn state(&self, layer: &MemoryLayerName) -> io::Result<LayerState> {
+        let _ = layer;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// How the host module holds a layer of memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayerState {
+    Whole,
+    /// Lacking the pages these layers hold.
+    InPart(Vec<MemoryLayerName>),
+    Receiving,
+    Absent,
 }
 
 pub struct HostModule {
