@@ -80,6 +80,7 @@ pub(super) fn at(rules: u32, workers: &[&str]) -> State {
         &mut state,
         change(Change::Reported(proto::Reported {
             reported: Some(Reported::Ready(proto::ReadyDisk {
+                conversion: 0,
                 layer: String::new(),
                 disk: String::from("d1"),
                 size: 0,

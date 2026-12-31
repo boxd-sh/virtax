@@ -43,6 +43,7 @@ fn from_image(state: &mut State, disk: &str) {
     let resolved = applied(
         state,
         reported(Reported::Resolved(proto::reported::Resolved {
+            conversion: 0,
             disk: String::from(disk),
             digest: String::from(DIGEST),
         })),
@@ -65,6 +66,7 @@ fn ready(state: &mut State, disk: &str, layer: &str) -> Outcome {
     applied(
         state,
         reported(Reported::Ready(proto::ReadyDisk {
+            conversion: 0,
             disk: String::from(disk),
             size: 4096,
             says: None,

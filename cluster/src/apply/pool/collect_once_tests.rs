@@ -299,6 +299,7 @@ fn made(n: u64) -> [Change; 4] {
             base: format!("{disk}-base"),
         }),
         reported(Reported::Ready(proto::ReadyDisk {
+            conversion: 0,
             layer: String::new(),
             disk: disk.clone(),
             size: 0,

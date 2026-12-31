@@ -3,6 +3,11 @@ mod e2fsprogs;
 mod files;
 mod go;
 
+/// The version of the conversion of an image's layers into its files: raised
+/// whenever the same layers come to give other files. 2 removes from a
+/// directory a layer made again what a layer below it removed.
+pub const CONVERSION: u32 = 2;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;

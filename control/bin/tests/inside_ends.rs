@@ -283,6 +283,7 @@ async fn reached(last: u8) -> Reached {
         .expect("a disk")
         .into_inner();
     report(reported::Reported::Ready(ReadyDisk {
+        conversion: 0,
         layer: String::new(),
         disk: made.id.clone(),
         size: 0,
