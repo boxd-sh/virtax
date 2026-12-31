@@ -129,6 +129,16 @@ impl Engine {
             .disk(volume)
             .ok_or_else(|| EngineError::NotWarm(volume.clone()))?;
         let layers = run_in(&disk.chain(), volume, run)?;
+        if let Some(places) = self.left_by_a_cut_merge(into)? {
+            tracing::info!(%volume, ?run, %into, places = places.len(), "a merge made whole before this storage server started again is told again, nothing made anew");
+            self.shared.tell(Told::Merged {
+                volume: volume.clone(),
+                run: run.to_vec(),
+                into: into.clone(),
+                places: places.clone(),
+            });
+            return Ok(places);
+        }
         if layers.iter().any(|layer| layer.phase() != Phase::Whole) {
             return Err(EngineError::Invalid(format!(
                 "a layer of the run {run:?} of volume {volume} is not whole here: it is not merged"
@@ -210,6 +220,78 @@ impl Engine {
             places: places.clone(),
         });
         Ok(places)
+    }
+
+    /// What a merge into `into` that this storage server did not finish
+    /// before it started again left, `into` not open here: made whole in the
+    /// pool (its map written), it is opened, and its places are answered to
+    /// be told again; else every place the record holds for it by this
+    /// worker is given back and its copy on this worker's disk removed, so
+    /// that the merge is made anew from nothing.
+    fn left_by_a_cut_merge(
+        &self,
+        into: &LayerName,
+    ) -> Result<Option<Vec<(PoolName, u64)>>, EngineError> {
+        let any = super::cluster::AnyLayer::Disk(into.clone());
+        let segments = match self.shared.cluster.disk_layer(into) {
+            Ok(segments) => segments,
+            Err(Asking::No(_)) => Vec::new(),
+            Err(Asking::Unanswered(why)) => {
+                return Err(EngineError::Invalid(format!(
+                    "the places of {into} are not answered, so what a merge into it left is not known: {why}"
+                )));
+            }
+        };
+        let here = &self.shared.pools.node;
+        let mine: Vec<(PoolName, u64)> = segments
+            .iter()
+            .filter(|segment| match &segment.usage {
+                super::cluster::Use::Held { by, layer } => by == here && *layer == any,
+                super::cluster::Use::Sealed { layer } => *layer == any,
+                super::cluster::Use::Free => false,
+            })
+            .map(|segment| (segment.on.clone(), segment.at))
+            .collect();
+        if !mine.is_empty() {
+            let found = self.shared.pools.find_all(&any, &segments)?;
+            if !found.map.is_empty()
+                && let Ok(layer) = self.open_frozen(into, &segments)
+                && layer.phase() == Phase::Whole
+            {
+                layer.made_by_merge();
+                let strays: std::collections::BTreeSet<(PoolName, u64)> =
+                    found.strays.iter().cloned().collect();
+                return Ok(Some(
+                    mine.into_iter()
+                        .filter(|place| !strays.contains(place))
+                        .collect(),
+                ));
+            }
+        }
+        let dir = super::store::LayerStore::dir_of(&self.shared.layers_root, into.as_str());
+        if dir.exists() {
+            if let Err(error) = super::store::remove_link(&dir) {
+                tracing::warn!(layer = %into, %error, "the link of a merge's layer left half made was not removed");
+            }
+            crate::durable::dir_removed(&dir);
+            std::fs::remove_dir_all(&dir).map_err(|source| EngineError::Io {
+                what: format!("removing the half made merge {into} from this worker's disk"),
+                source,
+            })?;
+        }
+        let held: Vec<(PoolName, u64)> = segments
+            .iter()
+            .filter(|segment| matches!(&segment.usage, super::cluster::Use::Held { by, layer } if by == here && *layer == any))
+            .map(|segment| (segment.on.clone(), segment.at))
+            .collect();
+        if !held.is_empty() {
+            tracing::info!(layer = %into, places = held.len(), "a merge's layer left half made before this storage server started again is given back, to be made anew");
+            self.shared.tell(Told::GivenBack {
+                layer: any,
+                segments: held,
+            });
+        }
+        Ok(None)
     }
 
     /// Puts `into` in the place of `run` in `volume`'s chain here, as the

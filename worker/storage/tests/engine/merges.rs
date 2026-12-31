@@ -232,3 +232,188 @@ fn a_disk_written_all_through_a_merge_and_its_swap_reads_as_written() {
     model.lock().expect("model").check(&disk);
     let _ = engine.stop();
 }
+
+/// The places the record has for `layer`, by their use.
+fn uses_of(place: &Place, layer: &str) -> Vec<((PoolName, u64), bool)> {
+    let layer = AnyLayer::Disk(name(layer));
+    let state = place.record.state.lock().expect("record");
+    state
+        .segments
+        .iter()
+        .filter(|segment| segment.layer() == Some(&layer))
+        .map(|segment| {
+            (
+                (segment.on.clone(), segment.at),
+                matches!(segment.usage, Use::Sealed { .. }),
+            )
+        })
+        .collect()
+}
+
+/// The places of `layer` told given back.
+fn given_back(place: &Place, layer: &str) -> BTreeSet<(PoolName, u64)> {
+    place
+        .record
+        .told()
+        .into_iter()
+        .filter_map(|told| match told {
+            Told::GivenBack {
+                layer: AnyLayer::Disk(given),
+                segments,
+            } if given == name(layer) => Some(segments),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// The volume's record as the three freezes left it, for a worker that
+/// starts again: the run in its chain, or `merged` in its place.
+fn chain_again(place: &Place, size: u64, merged: bool) {
+    let frozen: &[&str] = match merged {
+        true => &["v-0", "m-1"],
+        false => &["v-0", "v-1", "v-2"],
+    };
+    place
+        .record
+        .put("v", size, frozen, Some("v-3"), Some("worker-0"));
+}
+
+/// Cut while it writes its layer (the layer never whole), and the storage
+/// server started again: the merge ordered again gives back every place the
+/// cut one held, makes its layer anew and is told once, and the disk reads
+/// as written through it.
+#[test]
+fn a_merge_cut_before_its_layer_is_whole_is_made_anew_after_a_restart_its_places_given_back() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let (engine, _, _, model) = three_frozen(&place, size);
+    let run = vec![name("v-1"), name("v-2")];
+    virtax_storage::engine::hold_whole_under(place.dir.path(), true);
+    assert!(
+        engine.merge(&volume(), &run, &name("m-1")).is_err(),
+        "a merge whose layer is not whole is not told merged"
+    );
+    virtax_storage::engine::hold_whole_under(place.dir.path(), false);
+    assert!(merged(&place, "m-1").is_empty());
+    let cut: BTreeSet<(PoolName, u64)> = uses_of(&place, "m-1")
+        .into_iter()
+        .map(|(at, sealed)| {
+            assert!(!sealed, "nothing of a merge never told is sealed");
+            at
+        })
+        .collect();
+    assert!(!cut.is_empty(), "the cut merge held places");
+    let _ = engine.stop();
+    drop(engine);
+    chain_again(&place, size, false);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume()).expect("warm after the restart");
+    let places = engine
+        .merge(&volume(), &run, &name("m-1"))
+        .expect("the merge ordered again");
+    assert_eq!(
+        given_back(&place, "m-1"),
+        cut,
+        "every place the cut merge held is given back"
+    );
+    assert_eq!(merged(&place, "m-1").len(), 1, "told merged once");
+    engine
+        .replace(&volume(), &run, &name("m-1"))
+        .expect("the swap");
+    until_replaced(&place, "m-1", 1);
+    assert!(!places.is_empty());
+    model.check(&disk);
+    let _ = engine.stop();
+}
+
+/// Whole and told merged, the record not having taken it (its places still
+/// held), and the storage server started again: the merge ordered again
+/// opens the layer from the pool and tells the same places, making nothing
+/// and giving nothing back.
+#[test]
+fn a_merge_whole_whose_word_was_not_taken_is_told_again_after_a_restart_with_the_same_places() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let (engine, _, _, model) = three_frozen(&place, size);
+    let run = vec![name("v-1"), name("v-2")];
+    let places: BTreeSet<(PoolName, u64)> = engine
+        .merge(&volume(), &run, &name("m-1"))
+        .expect("the merge")
+        .into_iter()
+        .collect();
+    let _ = engine.stop();
+    drop(engine);
+    {
+        let into = AnyLayer::Disk(name("m-1"));
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if segment.layer() == Some(&into) {
+                segment.usage = Use::Held {
+                    by: NodeName::from("worker-0"),
+                    layer: into.clone(),
+                };
+            }
+        }
+    }
+    chain_again(&place, size, false);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume()).expect("warm after the restart");
+    let again: BTreeSet<(PoolName, u64)> = engine
+        .merge(&volume(), &run, &name("m-1"))
+        .expect("the merge ordered again")
+        .into_iter()
+        .collect();
+    assert_eq!(again, places, "the same places are told");
+    assert!(
+        given_back(&place, "m-1").is_empty(),
+        "nothing is given back"
+    );
+    assert_eq!(merged(&place, "m-1").len(), 2);
+    engine
+        .replace(&volume(), &run, &name("m-1"))
+        .expect("the swap");
+    until_replaced(&place, "m-1", 1);
+    model.check(&disk);
+    let _ = engine.stop();
+}
+
+/// Taken by the record, and the storage server started again before its
+/// swap (or after it, before it was told replaced): the volume opens with
+/// the merged layer in the run's place, the swap ordered again is answered
+/// at once, and the disk reads as written.
+#[test]
+fn a_merge_the_record_took_opens_in_its_place_after_a_restart_swapped_or_not() {
+    for swapped in [false, true] {
+        let place = Place::small();
+        let size = 8 * MIB;
+        let (engine, _, _, model) = three_frozen(&place, size);
+        let run = vec![name("v-1"), name("v-2")];
+        engine
+            .merge(&volume(), &run, &name("m-1"))
+            .expect("the merge");
+        if swapped {
+            engine
+                .replace(&volume(), &run, &name("m-1"))
+                .expect("the swap");
+            until_replaced(&place, "m-1", 1);
+        }
+        let _ = engine.stop();
+        drop(engine);
+        chain_again(&place, size, true);
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&volume()).expect("warm after the restart");
+        assert_eq!(
+            engine.chain_names(&volume()),
+            Some((Some(name("v-3")), vec![name("v-0"), name("m-1")])),
+            "the volume opens with the merged layer in the run's place"
+        );
+        let told = replaced(&place, "m-1");
+        engine
+            .replace(&volume(), &run, &name("m-1"))
+            .expect("the swap ordered again");
+        until_replaced(&place, "m-1", told + 1);
+        model.check(&disk);
+        let _ = engine.stop();
+    }
+}
