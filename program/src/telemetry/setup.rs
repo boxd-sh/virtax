@@ -18,9 +18,11 @@ use opentelemetry_sdk::logs::SdkLoggerProvider;
 #[cfg(feature = "otel")]
 use opentelemetry_sdk::logs::log_processor_with_async_runtime::BatchLogProcessor;
 #[cfg(feature = "otel")]
-use opentelemetry_sdk::metrics::SdkMeterProvider;
-#[cfg(feature = "otel")]
 use opentelemetry_sdk::metrics::periodic_reader_with_async_runtime::PeriodicReader;
+#[cfg(feature = "otel")]
+use opentelemetry_sdk::metrics::{
+    Aggregation, Instrument, InstrumentKind, SdkMeterProvider, Stream,
+};
 #[cfg(feature = "otel")]
 use opentelemetry_sdk::runtime::Tokio;
 #[cfg(feature = "otel")]
@@ -368,6 +370,22 @@ where
         .with(log_layer)
 }
 
+/// Counts every histogram told in seconds in [`super::metrics::SECONDS`]
+/// rather than the SDK's own boundaries, which are made for milliseconds.
+#[cfg(feature = "otel")]
+fn in_seconds(instrument: &Instrument) -> Option<Stream> {
+    if instrument.kind() != InstrumentKind::Histogram || instrument.unit() != "s" {
+        return None;
+    }
+    Stream::builder()
+        .with_aggregation(Aggregation::ExplicitBucketHistogram {
+            boundaries: super::metrics::SECONDS.to_vec(),
+            record_min_max: true,
+        })
+        .build()
+        .ok()
+}
+
 #[cfg(feature = "otel")]
 pub fn init(
     service: Service,
@@ -429,6 +447,7 @@ pub fn init(
         let provider = SdkMeterProvider::builder()
             .with_resource(resource.clone())
             .with_reader(reader)
+            .with_view(in_seconds)
             .build();
         global::set_meter_provider(provider.clone());
         Some(provider)

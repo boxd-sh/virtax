@@ -1,3 +1,11 @@
+/// The bucket boundaries of every histogram told in seconds (unit `s`): from a
+/// tenth of a millisecond to an hour, so that a quantile is near what was
+/// measured, whether a DNS answer or a move.
+pub const SECONDS: [f64; 23] = [
+    0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
+    5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
+];
+
 pub mod spans {
     pub const MACHINE_START: &str = "virtax.machine.start";
     pub const MACHINE_CARRY_ON: &str = "virtax.machine.carry_on";
