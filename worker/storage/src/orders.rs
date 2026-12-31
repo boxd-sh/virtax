@@ -43,6 +43,9 @@ impl Drop for Ended {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Subject {
     Volume(VolumeName),
+    /// A volume's merges, one after another, apart from its other jobs: a
+    /// merge is long, and nothing the machine waits for waits for it.
+    Merging(VolumeName),
     Memory(MemoryLayerName),
     Point(PointId),
     Local,
@@ -62,6 +65,16 @@ enum Job {
     Unchain {
         volume: VolumeName,
         layers: Vec<LayerName>,
+    },
+    Merge {
+        volume: VolumeName,
+        run: Vec<LayerName>,
+        into: LayerName,
+    },
+    Replace {
+        volume: VolumeName,
+        run: Vec<LayerName>,
+        into: LayerName,
     },
     Save(MemoryLayerName),
     Bring(MemoryLayerName),
@@ -128,6 +141,7 @@ impl Job {
             Self::Warm { volume, .. }
             | Self::Freeze { volume, .. }
             | Self::Unchain { volume, .. }
+            | Self::Replace { volume, .. }
             | Self::Drop { volume, .. }
             | Self::Grow { volume, .. }
             | Self::Release(volume)
@@ -138,6 +152,7 @@ impl Job {
             | Self::TakeOver { volume, .. }
             | Self::Unfollow(volume)
             | Self::KeepLog { volume, .. } => Subject::Volume(volume.clone()),
+            Self::Merge { volume, .. } => Subject::Merging(volume.clone()),
             Self::Save(layer) | Self::Bring(layer) => Subject::Memory(layer.clone()),
             Self::Keep { point, .. } | Self::Fetch { point, .. } => Subject::Point(point.clone()),
             Self::Forget(_) | Self::Local | Self::KnownStore { .. } => Subject::Local,
@@ -170,6 +185,20 @@ impl Job {
                             .iter()
                             .map(|layer| layer.as_str().to_owned())
                             .collect(),
+                    })
+                }
+                Self::Merge { volume, run, into } => {
+                    crate::ordered::Order::Merge(crate::OrderMerge {
+                        volume: volume.as_str().to_owned(),
+                        run: run.iter().map(|layer| layer.as_str().to_owned()).collect(),
+                        into: into.as_str().to_owned(),
+                    })
+                }
+                Self::Replace { volume, run, into } => {
+                    crate::ordered::Order::Replace(crate::OrderReplace {
+                        volume: volume.as_str().to_owned(),
+                        run: run.iter().map(|layer| layer.as_str().to_owned()).collect(),
+                        into: into.as_str().to_owned(),
                     })
                 }
                 Self::Save(layer) => crate::ordered::Order::Save(crate::OrderSave {
@@ -282,6 +311,8 @@ impl Job {
             Self::Warm { .. } => Some("warm"),
             Self::Freeze { .. } => Some("freeze"),
             Self::Unchain { .. } => Some("unchain"),
+            Self::Merge { .. } => Some("merge"),
+            Self::Replace { .. } => Some("replace"),
             Self::Save(_) => Some("save"),
             Self::Bring(_) => Some("bring"),
             Self::Keep { .. } => Some("keep"),
@@ -441,6 +472,8 @@ impl Orders {
                 if_written,
             }],
             Order::Unchain { volume, layers } => vec![Job::Unchain { volume, layers }],
+            Order::Merge { volume, run, into } => vec![Job::Merge { volume, run, into }],
+            Order::Replace { volume, run, into } => vec![Job::Replace { volume, run, into }],
             Order::Save(layer) => vec![Job::Save(layer)],
             Order::Bring(layers) => layers.into_iter().map(Job::Bring).collect(),
             Order::Keep { point, state, seen } => {
@@ -690,6 +723,12 @@ impl Orders {
                 if_written: true,
             } => {
                 self.engine.freeze_if_written(volume, live.clone())?;
+            }
+            Job::Merge { volume, run, into } => {
+                self.engine.merge(volume, run, into)?;
+            }
+            Job::Replace { volume, run, into } => {
+                self.engine.replace(volume, run, into)?;
             }
             Job::Unchain { volume, layers } => {
                 self.engine.unchain(volume, layers)?;

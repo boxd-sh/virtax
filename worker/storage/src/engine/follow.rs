@@ -293,7 +293,11 @@ impl Engine {
     /// `layers`, which the record has taken out of the volume's chain: the
     /// next follow is made from the record's chain as it is, as for any
     /// other change of it. Whether one was let go of.
-    pub(super) fn unfollow_chain(&self, volume: &VolumeName, layers: &[LayerName]) -> bool {
+    pub(in crate::engine) fn unfollow_chain(
+        &self,
+        volume: &VolumeName,
+        layers: &[LayerName],
+    ) -> bool {
         let mut followers = self.followers();
         let named = followers
             .get(volume)

@@ -344,6 +344,21 @@ pub fn told(told: &Told) -> crate::Told {
                     .map(|layer| layer.as_str().to_owned())
                     .collect(),
             }),
+            Told::Merged {
+                volume,
+                run,
+                into,
+                places,
+            } => crate::told::Told::Merged(crate::TellMerged {
+                volume: volume.as_str().to_owned(),
+                run: run.iter().map(|layer| layer.as_str().to_owned()).collect(),
+                into: into.as_str().to_owned(),
+                places: places_out(Some(places)),
+            }),
+            Told::Replaced { volume, into } => crate::told::Told::Replaced(crate::TellReplaced {
+                volume: volume.as_str().to_owned(),
+                into: into.as_str().to_owned(),
+            }),
             Told::Unchained { volume, layers } => {
                 crate::told::Told::Unchained(crate::TellUnchained {
                     volume: volume.as_str().to_owned(),
@@ -500,6 +515,18 @@ pub enum Order {
         volume: VolumeName,
         layers: Vec<LayerName>,
     },
+    /// Merge the run, bottom to top, into `into` (rules 17).
+    Merge {
+        volume: VolumeName,
+        run: Vec<LayerName>,
+        into: LayerName,
+    },
+    /// Put `into` in the run's place in the volume's chain here (rules 17).
+    Replace {
+        volume: VolumeName,
+        run: Vec<LayerName>,
+        into: LayerName,
+    },
     /// Freeze the volume's live layer into `live`; with `if_written`, only
     /// if it was written since it was made, else told unwritten.
     Freeze {
@@ -584,6 +611,24 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
                 .into_iter()
                 .map(layer_name)
                 .collect::<Result<_, _>>()?,
+        }),
+        Some(crate::ordered::Order::Merge(merge)) => Ok(Order::Merge {
+            volume: volume_name(merge.volume)?,
+            run: merge
+                .run
+                .into_iter()
+                .map(layer_name)
+                .collect::<Result<_, _>>()?,
+            into: layer_name(merge.into)?,
+        }),
+        Some(crate::ordered::Order::Replace(replace)) => Ok(Order::Replace {
+            volume: volume_name(replace.volume)?,
+            run: replace
+                .run
+                .into_iter()
+                .map(layer_name)
+                .collect::<Result<_, _>>()?,
+            into: layer_name(replace.into)?,
         }),
         Some(crate::ordered::Order::Freeze(freeze)) => Ok(Order::Freeze {
             volume: volume_name(freeze.volume)?,
@@ -743,6 +788,81 @@ mod tests {
             LocalLayer::Disk(LayerName::from("v-0")),
             LocalLayer::Memory(MemoryLayerName::try_from("m-1").expect("a name")),
         ]
+    }
+
+    /// A merge and a swap name their volume, their run bottom to top and the
+    /// layer it is merged into, and their answers cross whole, the merge's
+    /// with every place of it (rules 17).
+    #[test]
+    fn a_merge_a_swap_and_their_answers_cross_the_wire_whole() {
+        let run = || vec![String::from("v-1"), String::from("v-2")];
+        let names = || vec![LayerName::from("v-1"), LayerName::from("v-2")];
+        let merge = crate::Ordered {
+            order: Some(crate::ordered::Order::Merge(crate::OrderMerge {
+                volume: String::from("v"),
+                run: run(),
+                into: String::from("m-1"),
+            })),
+            trace: None,
+        };
+        assert_eq!(
+            order(merge),
+            Ok(Order::Merge {
+                volume: VolumeName::from("v"),
+                run: names(),
+                into: LayerName::from("m-1"),
+            })
+        );
+        let replace = crate::Ordered {
+            order: Some(crate::ordered::Order::Replace(crate::OrderReplace {
+                volume: String::from("v"),
+                run: run(),
+                into: String::from("m-1"),
+            })),
+            trace: None,
+        };
+        assert_eq!(
+            order(replace),
+            Ok(Order::Replace {
+                volume: VolumeName::from("v"),
+                run: names(),
+                into: LayerName::from("m-1"),
+            })
+        );
+        let crate::told::Told::Merged(merged) = told(&Told::Merged {
+            volume: VolumeName::from("v"),
+            run: names(),
+            into: LayerName::from("m-1"),
+            places: vec![(PoolName::from("pool-a"), 64 << 20)],
+        })
+        .told
+        .expect("a tell") else {
+            panic!("told merged");
+        };
+        assert_eq!(
+            (merged.volume.as_str(), merged.run, merged.into.as_str()),
+            ("v", run(), "m-1")
+        );
+        let places = merged.places.expect("its places").places;
+        assert_eq!(
+            places
+                .iter()
+                .map(|place| (place.on.as_str(), place.at))
+                .collect::<Vec<_>>(),
+            [("pool-a", 64 << 20)]
+        );
+        let crate::told::Told::Replaced(replaced) = told(&Told::Replaced {
+            volume: VolumeName::from("v"),
+            into: LayerName::from("m-1"),
+        })
+        .told
+        .expect("a tell") else {
+            panic!("told replaced");
+        };
+        assert_eq!(
+            (replaced.volume.as_str(), replaced.into.as_str()),
+            ("v", "m-1")
+        );
     }
 
     /// A freeze says whether it waits on a write (rules 10), an order of a

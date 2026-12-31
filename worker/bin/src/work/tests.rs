@@ -2771,6 +2771,7 @@ impl FakeStorage {
                     layers: unchain.layers,
                 }))]
             }
+            O::Merge(_) | O::Replace(_) => Vec::new(),
             O::LetGo(let_go) => {
                 let mut here = self.here.lock().unwrap();
                 here.disks.push(("let go", let_go.volume.clone()));
@@ -3220,6 +3221,7 @@ impl StorageLink for FakeStorage {
                     answers_known_store: false,
                     keeps_pins: false,
                     lets_go,
+                    merges: false,
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;

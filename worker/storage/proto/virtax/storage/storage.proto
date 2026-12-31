@@ -215,6 +215,23 @@ message TellEmpty {
   repeated string layers = 1;
 }
 
+// An OrderMerge done (rules 17): `run`, bottom to top, merged into `into`,
+// a frozen layer whole in the pool in `places`, every place it is made of,
+// which this worker holds for it. It is never told whole on its own.
+message TellMerged {
+  string volume = 1;
+  repeated string run = 2;
+  string into = 3;
+  Places places = 4;
+}
+
+// An OrderReplace done (rules 17): `volume` reads through `into` here, and
+// no read here holds the layers its merge replaced any more.
+message TellReplaced {
+  string volume = 1;
+  string into = 2;
+}
+
 // An OrderUnchain done: the layers it named are in the volume's chain here
 // no more, those taken out by this order and those out already alike.
 message TellUnchained {
@@ -327,6 +344,9 @@ message TellSizes {
   // This server takes OrderLetGo. A server of a build before leaves it unset,
   // and a worker sends it none.
   bool lets_go = 7;
+  // This server takes OrderMerge and OrderReplace (rules 17). A server of a
+  // build before leaves it unset, and a worker sends it neither.
+  bool merges = 8;
 }
 
 message Told {
@@ -357,6 +377,8 @@ message Told {
     TellUnwritten unwritten = 24;
     TellUnchained unchained = 25;
     TellEmpty empty = 26;
+    TellMerged merged = 27;
+    TellReplaced replaced = 28;
   }
 }
 
@@ -525,6 +547,30 @@ message OrderUnchain {
   repeated string layers = 2;
 }
 
+// Merge `run`, frozen layers of the volume open here that lie one on the
+// other in its chain, bottom to top, into the new frozen layer `into`, made
+// from what the pool holds of them, behind the machine (rules 17). Refused,
+// nothing made, when the volume is not open here, the run is fewer than two
+// layers, does not lie in its chain as given, or one of it is not whole.
+// `into` already merged here is told again. Answered TellMerged.
+message OrderMerge {
+  string volume = 1;
+  repeated string run = 2;
+  string into = 3;
+}
+
+// Put `into` in the place of `run` in the volume's chain here, as the record
+// has it once it took a merge (rules 17): a read under way ends on the
+// layers it began on. A volume not open here, or whose chain has `into`
+// already, is answered at once. Refused, nothing changed, when the chain
+// has the run neither as given nor replaced. Answered TellReplaced once no
+// read here holds the run.
+message OrderReplace {
+  string volume = 1;
+  repeated string run = 2;
+  string into = 3;
+}
+
 message OrderFreeze {
   string volume = 1;
   string live = 2;
@@ -640,6 +686,8 @@ message Ordered {
     OrderUnpin unpin = 23;
     OrderLetGo let_go = 24;
     OrderUnchain unchain = 25;
+    OrderMerge merge = 26;
+    OrderReplace replace = 27;
   }
   optional TraceContext trace = 11;
 }
