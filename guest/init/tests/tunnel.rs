@@ -1699,3 +1699,128 @@ async fn a_tunnel_with_no_address_reaches_what_listens_on_the_ipv6_loopback_alon
     );
     drop(running);
 }
+
+/// A mount that never answers, let go when dropped, a test's panic too: its
+/// /dev/fuse closed (what waits on it fails) and the mount detached.
+struct Hung(Option<std::os::fd::OwnedFd>, std::path::PathBuf);
+
+impl Drop for Hung {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        let _ = nix::mount::umount2(&self.1, nix::mount::MntFlags::MNT_DETACH);
+    }
+}
+
+/// A mount at `at` that never answers: a FUSE file system whose /dev/fuse
+/// nobody reads, so that every lookup on it waits.
+fn hung_mount(at: &std::path::Path) -> Hung {
+    use std::os::fd::AsRawFd;
+    let fuse = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/fuse")
+        .expect("/dev/fuse");
+    let options = format!(
+        "fd={},rootmode=40000,user_id=0,group_id=0",
+        fuse.as_raw_fd()
+    );
+    nix::mount::mount(
+        Some("virtax-hung"),
+        at,
+        Some("fuse"),
+        nix::mount::MsFlags::empty(),
+        Some(options.as_str()),
+    )
+    .expect("the hung mount is made");
+    Hung(Some(fuse.into()), at.to_owned())
+}
+
+/// An exec whose command is looked for on a mount that never answers, and a
+/// listen whose place is on it, hold no thread init needs: an exec beside 32
+/// of the one and 4 of the other starts at once, and each of them is answered
+/// within the patience a tunnel has (public 3266).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_mount_that_never_answers_holds_no_exec_and_no_listen() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let hung = directory.path().join("hung");
+    std::fs::create_dir(&hung).expect("a place for the mount");
+    let fuse = hung_mount(&hung);
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let asked = std::time::Instant::now();
+    let execs: Vec<_> = (0..32)
+        .map(|_| {
+            let channel = channel.clone();
+            let path = hung.display().to_string();
+            tokio::spawn(async move {
+                let (send, receive) = mpsc::channel(1);
+                send.send(virtax_init_proto::init::ExecRequest {
+                    command: vec!["true".to_owned()],
+                    env: [("PATH".to_owned(), path)].into(),
+                    user: Some("0".to_owned()),
+                    ..Default::default()
+                })
+                .await
+                .expect("the exec takes its request");
+                let answered = InitClient::new(channel)
+                    .exec(ReceiverStream::new(receive))
+                    .await
+                    .map(|_| ());
+                drop(send);
+                answered
+            })
+        })
+        .collect();
+    let listens: Vec<_> = (0..4)
+        .map(|at| {
+            let channel = channel.clone();
+            let path = hung.join(format!("own-{at}")).join("agent.sock");
+            tokio::spawn(async move {
+                InitClient::new(channel)
+                    .listen(listen_for(&path, "0"))
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let (send, receive) = mpsc::channel(1);
+    send.send(virtax_init_proto::init::ExecRequest {
+        command: vec!["true".to_owned()],
+        user: Some("0".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .expect("the exec takes its request");
+    let started = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        InitClient::new(channel.clone())
+            .exec(ReceiverStream::new(receive))
+            .await
+            .expect("the exec starts")
+            .into_inner()
+            .message()
+            .await
+    })
+    .await
+    .expect("an exec beside the hung ones starts at once");
+    assert!(started.is_ok(), "{started:?}");
+    drop(send);
+    for one in execs.into_iter().chain(listens) {
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(15), one)
+            .await
+            .expect("each is answered within the patience")
+            .expect("its task");
+        let refused = answered.expect_err("nothing on the hung mount answers");
+        assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+        assert!(
+            refused
+                .message()
+                .starts_with("no answer from the machine's files"),
+            "{refused:?}"
+        );
+    }
+    assert!(asked.elapsed() < std::time::Duration::from_secs(15));
+    drop(fuse);
+    drop(running);
+}

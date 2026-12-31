@@ -425,8 +425,12 @@ async fn bind_as(
         Spot::Port(_) => None,
     };
     let theirs = copied(&user);
-    let bound = tokio::task::spawn_blocking(move || {
-        as_user(&user, root.as_ref(), || match (spot, root.as_ref()) {
+    // The place is looked up in the machine's root off the runtime's threads,
+    // and answered within a while: a mount on its path that never answers
+    // holds that thread alone (public 3266). Made into a listener there, so
+    // one made after its caller had gone is let go, its socket with it.
+    crate::aside::looked_up("the listen's place", move || {
+        let bound = as_user(&user, root.as_ref(), || match (spot, root.as_ref()) {
             (Spot::Port(address), _) => std::net::TcpListener::bind(address).map(Bound::Tcp),
             (Spot::Socket(path), Some(root)) => {
                 let (directory, name) = entered(root, &path)?;
@@ -435,35 +439,34 @@ async fn bind_as(
                     .map(|listener| Bound::Unix(listener, directory, name))
             }
             (Spot::Socket(_), None) => Err(io::Error::from_raw_os_error(libc::ENOENT)),
-        })
-    })
-    .await
-    .map_err(|error| Status::internal(error.to_string()))?;
-    let bound = match bound {
-        Ok(bound) => bound,
-        Err(error) if refused_to_the_user(&error) => return Err(not_allowed(named)),
-        Err(error) => return Err(unbindable(&error)),
-    };
-    match bound {
-        Bound::Tcp(listener) => listener
-            .set_nonblocking(true)
-            .and_then(|()| TcpListener::from_std(listener))
-            .map(Listener::Tcp)
-            .map_err(|error| unbindable(&error)),
-        Bound::Unix(listener, directory, name) => {
-            let socket = Socket { directory, name };
-            listener
+        });
+        let bound = match bound {
+            Ok(bound) => bound,
+            Err(error) if refused_to_the_user(&error) => return Err(not_allowed(named)),
+            Err(error) => return Err(unbindable(&error)),
+        };
+        match bound {
+            Bound::Tcp(listener) => listener
                 .set_nonblocking(true)
-                .and_then(|()| UnixListener::from_std(listener))
-                .map(|listener| Listener::Unix {
-                    listener,
-                    socket,
-                    made: None,
-                    theirs,
-                })
-                .map_err(|error| unbindable(&error))
+                .and_then(|()| TcpListener::from_std(listener))
+                .map(Listener::Tcp)
+                .map_err(|error| unbindable(&error)),
+            Bound::Unix(listener, directory, name) => {
+                let socket = Socket { directory, name };
+                listener
+                    .set_nonblocking(true)
+                    .and_then(|()| UnixListener::from_std(listener))
+                    .map(|listener| Listener::Unix {
+                        listener,
+                        socket,
+                        made: None,
+                        theirs,
+                    })
+                    .map_err(|error| unbindable(&error))
+            }
         }
-    }
+    })
+    .await?
 }
 
 /// Where a connection to `to` goes when nothing listens at the first: a port
@@ -1018,7 +1021,8 @@ async fn bind_alone(
             "a socket for a user is named inside a directory made for it",
         ));
     };
-    tokio::task::spawn_blocking(move || {
+    // As a listen's place is looked up as a user ([`bind_as`]).
+    crate::aside::looked_up("the listen's place", move || {
         let made =
             locate(world, &directory)?.ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
         let own = made_closed(&made)?;
@@ -1052,8 +1056,7 @@ async fn bind_alone(
             }
         }
     })
-    .await
-    .map_err(|error| Status::internal(error.to_string()))?
+    .await?
     .map_err(|error| unbindable(&error))
 }
 
