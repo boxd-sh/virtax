@@ -1,54 +1,473 @@
-use super::*;
+use super::super::*;
+use crate::state::{Machines, Replacements};
+use proto::stored_layer_name::Name;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-fn report(state: &mut State, reported: Option<Reported>, sequence: u64) -> Outcome {
-    apply_to(
+/// Every report of these tests is numbered after the last, so that none is
+/// taken for one said already.
+static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn change(change: Change) -> proto::Change {
+    proto::Change {
+        change: Some(change),
+    }
+}
+
+fn report(state: &mut State, by: &str, reported: Option<Reported>) -> Outcome {
+    report_at(
         state,
-        proto::Change {
-            change: Some(Change::Reported(proto::Reported {
-                reported,
-                by: String::from("w1"),
-                sequence,
-                ..Default::default()
-            })),
-        },
+        by,
+        reported,
+        SEQUENCE.fetch_add(1, Ordering::Relaxed),
     )
 }
 
-#[test]
-fn a_merge_and_its_let_go_are_refused_and_change_nothing_until_the_change_is_applied() {
-    for rules in [crate::rules::SIXTEENTH, crate::rules::SEVENTEENTH] {
-        let mut state = State::from(proto::State {
-            rules,
+fn report_at(state: &mut State, by: &str, reported: Option<Reported>, sequence: u64) -> Outcome {
+    apply_to(
+        state,
+        change(Change::Reported(proto::Reported {
+            reported,
+            by: String::from(by),
+            sequence,
             ..Default::default()
-        });
-        let mut twin = state.clone();
-        for (reported, sequence) in [
-            Reported::Merged(proto::Merged {
-                run: vec![String::from("d1.a"), String::from("d1.b")],
-                into: String::from("d1.m"),
-                places: Some(proto::Places::default()),
+        })),
+    )
+}
+
+fn noted_by(state: &mut State, by: &str, reported: Reported) {
+    match report(state, by, Some(reported)) {
+        Outcome::Done(_) => {}
+        Outcome::Refused(refusal) => panic!("refused: {refusal:?}"),
+    }
+}
+
+fn named(layer: &str) -> Option<proto::StoredLayerName> {
+    Some(proto::StoredLayerName {
+        name: Some(Name::Disk(String::from(layer))),
+    })
+}
+
+/// A place of the pool at `at`, held by `by` for `layer`.
+fn grant(state: &mut State, by: &str, at: u64, layer: &str) {
+    noted_by(
+        state,
+        by,
+        Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
+            granted: Some(proto::Segment {
+                on: String::from("pool-a"),
+                at,
+                r#use: None,
             }),
-            Reported::LetGo(String::from("d1.m")),
-        ]
-        .into_iter()
-        .zip(1..)
-        {
-            assert!(
-                matches!(
-                    report(&mut state, Some(reported), sequence),
-                    Outcome::Refused(_)
-                ),
-                "refused at rules {rules}"
-            );
-            assert!(matches!(
-                report(&mut twin, None, sequence),
-                Outcome::Refused(_)
-            ));
-            assert_eq!(
-                state.encode(),
-                twin.encode(),
-                "no more changed at rules {rules} than by a report of nothing"
-            );
+            to: named(layer),
+            by: String::from(by),
+            also: Vec::new(),
+        }),
+    );
+}
+
+fn frozen(layer: &str) -> proto::ChainLayer {
+    chain_layer(layer, Is::Frozen)
+}
+
+fn live(layer: &str) -> proto::ChainLayer {
+    chain_layer(layer, Is::Live)
+}
+
+/// The volume `name` with `chain`, open and held on `on` when given.
+fn put_volume(state: &mut State, name: &str, chain: Vec<proto::ChainLayer>, on: Option<&str>) {
+    let Ok(_) = state.put::<Volumes>(proto::Volume {
+        name: String::from(name),
+        size: 1 << 30,
+        chain,
+        open: on.map(String::from),
+        held: on.map(String::from),
+        ..Default::default()
+    });
+}
+
+/// Machine `id` running, as wanted, on `on` over its disk `disk`.
+fn running(state: &mut State, id: &str, disk: &str, on: &str) {
+    let Ok(_) = state.put::<Machines>(proto::Placed {
+        id: String::from(id),
+        on: Some(String::from(on)),
+        phase: Phase::Running as i32,
+        wanted: Phase::Running as i32,
+        shape: Some(model::Shape {
+            devices: vec![model::Device {
+                kind: Some(model::device::Kind::Block(model::BlockDevice {
+                    name: String::from("root"),
+                    disk: String::from(disk),
+                    mount_at: None,
+                })),
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+}
+
+const LAYERS: [&str; 4] = ["a", "b", "c", "d"];
+
+/// Workers w1 and w2 at the seventeenth rules; frozen layers a, b, c and d,
+/// each whole in one place of the pool (a at 0, b at 1, and on); disk D,
+/// whose chain is them and its live layer, open on w1, where machine m1 runs
+/// over it as wanted.
+fn cluster() -> State {
+    let mut state = State::from(proto::State {
+        rules: crate::rules::SEVENTEENTH,
+        ..Default::default()
+    });
+    for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
+        match apply_to(
+            &mut state,
+            change(Change::Join(proto::JoinNode {
+                name: String::from(name),
+                at: String::from(at),
+                kind: proto::NodeKind::Worker as i32,
+                applies: Some(proto::Applies {
+                    from: 5,
+                    to: crate::rules::SEVENTEENTH,
+                }),
+                has: Some(virtax_machine::proto::Has {
+                    architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                    interrupt_controllers: Vec::new(),
+                }),
+            })),
+        ) {
+            Outcome::Done(_) => {}
+            Outcome::Refused(refusal) => panic!("{name} joins: {refusal:?}"),
         }
     }
+    let mut chain: Vec<proto::ChainLayer> = LAYERS.iter().map(|layer| frozen(layer)).collect();
+    chain.push(live("D-live"));
+    put_volume(&mut state, "D", chain, Some("w1"));
+    for (at, layer) in (0..).zip(LAYERS) {
+        grant(&mut state, "w1", at, layer);
+        noted_by(&mut state, "w1", Reported::Whole(named(layer).unwrap()));
+    }
+    running(&mut state, "m1", "D", "w1");
+    state
+}
+
+/// The word that `run` was merged into `into`, made by `by` in a place it
+/// was granted for it at `at`.
+fn merge(state: &mut State, by: &str, run: &[&str], into: &str, at: u64) -> Outcome {
+    grant(state, by, at, into);
+    merged_only(state, by, run, into, at)
+}
+
+/// [`merge`] with the place already granted, or not.
+fn merged_only(state: &mut State, by: &str, run: &[&str], into: &str, at: u64) -> Outcome {
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    merged_at(state, by, run, into, at, sequence)
+}
+
+fn merged_at(
+    state: &mut State,
+    by: &str,
+    run: &[&str],
+    into: &str,
+    at: u64,
+    sequence: u64,
+) -> Outcome {
+    report_at(
+        state,
+        by,
+        Some(Reported::Merged(proto::Merged {
+            run: run.iter().map(|layer| String::from(*layer)).collect(),
+            into: String::from(into),
+            places: Some(proto::Places {
+                places: vec![proto::SegmentAt {
+                    on: String::from("pool-a"),
+                    at,
+                }],
+            }),
+        })),
+        sequence,
+    )
+}
+
+fn taken(outcome: Outcome) {
+    if let Outcome::Refused(refusal) = outcome {
+        panic!("refused: {refusal:?}");
+    }
+}
+
+fn chain_of(state: &State, volume: &str) -> Vec<String> {
+    crate::apply::volume(state, volume)
+        .map(|volume| {
+            volume
+                .chain
+                .iter()
+                .map(|layer| layer.layer.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn readers(state: &State, into: &str) -> Option<Vec<String>> {
+    state
+        .table::<Replacements>()
+        .get(&String::from(into))
+        .map(|row| row.readers.clone())
+}
+
+fn in_the_pool(state: &State, layer: &str) -> bool {
+    pool::has_segments(state, &disk_layer(layer))
+}
+
+/// A merge that `state` refuses, changing no more of it than a report of
+/// nothing from the same worker changes.
+fn refused_changing_nothing(state: &State, by: &str, run: &[&str], into: &str, at: u64) {
+    let mut merged = state.clone();
+    grant(&mut merged, by, at, into);
+    let mut twin = merged.clone();
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    assert!(
+        matches!(
+            merged_at(&mut merged, by, run, into, at, sequence),
+            Outcome::Refused(_)
+        ),
+        "the merge of {run:?} is refused"
+    );
+    assert!(matches!(
+        report_at(&mut twin, by, None, sequence),
+        Outcome::Refused(_)
+    ));
+    assert_eq!(
+        merged.encode(),
+        twin.encode(),
+        "the refused merge of {run:?} changes nothing"
+    );
+}
+
+#[test]
+fn below_the_seventeenth_rules_a_merge_and_its_let_go_are_refused_as_reports_of_nothing() {
+    let mut state = State::from(proto::State {
+        rules: crate::rules::SIXTEENTH,
+        ..Default::default()
+    });
+    let mut twin = state.clone();
+    for reported in [
+        Reported::Merged(proto::Merged {
+            run: vec![String::from("a"), String::from("b")],
+            into: String::from("m"),
+            places: Some(proto::Places::default()),
+        }),
+        Reported::LetGo(String::from("m")),
+    ] {
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        assert!(matches!(
+            report_at(&mut state, "w1", Some(reported), sequence),
+            Outcome::Refused(_)
+        ));
+        assert!(matches!(
+            report_at(&mut twin, "w1", None, sequence),
+            Outcome::Refused(_)
+        ));
+        assert_eq!(state.encode(), twin.encode());
+    }
+}
+
+#[test]
+fn a_running_disk_and_its_newest_points_disk_merge_under_the_points_top_and_over_it_never_across() {
+    let mut state = cluster();
+    put_volume(&mut state, "P", vec![frozen("a"), frozen("b")], None);
+    refused_changing_nothing(&state, "w1", &["b", "c"], "bc", 10);
+    taken(merge(&mut state, "w1", &["a", "b"], "ab", 10));
+    assert_eq!(chain_of(&state, "D"), ["ab", "c", "d", "D-live"]);
+    assert_eq!(
+        chain_of(&state, "P"),
+        ["ab"],
+        "the point reads what it read"
+    );
+    assert_eq!(readers(&state, "ab"), Some(vec![String::from("w1")]));
+    taken(merge(&mut state, "w1", &["c", "d"], "cd", 11));
+    assert_eq!(chain_of(&state, "D"), ["ab", "cd", "D-live"]);
+    assert_eq!(chain_of(&state, "P"), ["ab"]);
+    refused_changing_nothing(&state, "w1", &["ab", "cd"], "abcd", 12);
+}
+
+#[test]
+fn a_hibernated_and_woken_disk_named_by_nothing_else_merges_whole_and_its_places_go_at_the_let_go()
+{
+    let mut state = cluster();
+    taken(merge(&mut state, "w1", &LAYERS, "abcd", 10));
+    assert_eq!(chain_of(&state, "D"), ["abcd", "D-live"]);
+    assert!(
+        LAYERS.iter().all(|layer| in_the_pool(&state, layer)),
+        "the replaced layers stay while their reader has not let them go"
+    );
+    assert!(in_the_pool(&state, "abcd"));
+    assert!(whole_layer(&state, &disk_layer("abcd")));
+    noted_by(&mut state, "w1", Reported::LetGo(String::from("abcd")));
+    assert_eq!(readers(&state, "abcd"), None);
+    assert!(
+        LAYERS.iter().all(|layer| !in_the_pool(&state, layer)),
+        "their places are given back at the last reader's word"
+    );
+    assert!(in_the_pool(&state, "abcd"), "the merged layer stays");
+    let before = state.encode();
+    noted_by(&mut state, "w1", Reported::LetGo(String::from("abcd")));
+    let mut twin = state.clone();
+    assert!(matches!(report(&mut twin, "w1", None), Outcome::Refused(_)));
+    assert_eq!(
+        state.table::<Replacements>().in_order().count(),
+        0,
+        "said again, it finds no row"
+    );
+    drop(before);
+}
+
+#[test]
+fn a_copy_open_on_another_worker_is_rewritten_too_and_its_worker_is_a_reader_waited_for() {
+    let mut state = cluster();
+    put_volume(
+        &mut state,
+        "C",
+        vec![frozen("a"), frozen("b"), frozen("c"), live("C-live")],
+        Some("w2"),
+    );
+    running(&mut state, "m2", "C", "w2");
+    refused_changing_nothing(&state, "w1", &["c", "d"], "cd", 10);
+    taken(merge(&mut state, "w1", &["a", "b"], "ab", 10));
+    assert_eq!(chain_of(&state, "C"), ["ab", "c", "C-live"]);
+    assert_eq!(chain_of(&state, "D"), ["ab", "c", "d", "D-live"]);
+    assert_eq!(
+        readers(&state, "ab"),
+        Some(vec![String::from("w1"), String::from("w2")])
+    );
+    noted_by(&mut state, "w1", Reported::LetGo(String::from("ab")));
+    assert!(
+        in_the_pool(&state, "a") && in_the_pool(&state, "b"),
+        "w2 may still read them"
+    );
+    noted_by(&mut state, "w2", Reported::LetGo(String::from("ab")));
+    assert!(!in_the_pool(&state, "a") && !in_the_pool(&state, "b"));
+}
+
+#[test]
+fn a_reader_that_left_the_cluster_is_waited_for_no_more() {
+    let mut state = cluster();
+    put_volume(
+        &mut state,
+        "C",
+        vec![frozen("a"), frozen("b"), live("C-live")],
+        Some("w2"),
+    );
+    taken(merge(&mut state, "w1", &["a", "b"], "ab", 10));
+    noted_by(&mut state, "w1", Reported::LetGo(String::from("ab")));
+    merged::worker_left(&mut state, "w2");
+    assert_eq!(readers(&state, "ab"), None);
+}
+
+#[test]
+fn a_top_a_worker_names_from_before_it_went_over_is_read_as_the_merged_layer_while_the_row_stands()
+{
+    let mut state = cluster();
+    taken(merge(&mut state, "w1", &["c", "d"], "cd", 10));
+    assert_eq!(merged::read_as_merged(&state, "d"), "cd");
+    assert_eq!(merged::read_as_merged(&state, "c"), "c");
+    assert_eq!(merged::read_as_merged(&state, "b"), "b");
+    noted_by(&mut state, "w1", Reported::LetGo(String::from("cd")));
+    assert_eq!(merged::read_as_merged(&state, "d"), "d");
+}
+
+#[test]
+fn a_merge_is_refused_changing_nothing_as_the_rule_says() {
+    let state = cluster();
+    refused_changing_nothing(&state, "w1", &["a"], "m", 10);
+    refused_changing_nothing(&state, "w1", &["a", "a"], "m", 10);
+    refused_changing_nothing(&state, "w1", &["a", "b"], "a", 10);
+    refused_changing_nothing(&state, "w1", &["a", "c"], "m", 10);
+    refused_changing_nothing(&state, "w1", &["b", "a"], "m", 10);
+    refused_changing_nothing(&state, "w1", &["d", "D-live"], "m", 10);
+    refused_changing_nothing(&state, "w1", &["a", "gone"], "m", 10);
+    refused_changing_nothing(&state, "w2", &["a", "b"], "m", 10);
+
+    let mut named_already = state.clone();
+    put_volume(
+        &mut named_already,
+        "E",
+        vec![frozen("m"), live("E-live")],
+        None,
+    );
+    refused_changing_nothing(&named_already, "w1", &["a", "b"], "m", 10);
+
+    let mut not_whole = state.clone();
+    grant(&mut not_whole, "w1", 20, "e");
+    edit_volume(&mut not_whole, "D", |volume| {
+        volume.chain.insert(4, frozen("e"));
+    });
+    refused_changing_nothing(&not_whole, "w1", &["d", "e"], "m", 10);
+
+    let mut part = state.clone();
+    put_volume(&mut part, "P", vec![frozen("a")], None);
+    refused_changing_nothing(&part, "w1", &["a", "b"], "m", 10);
+
+    let mut top_alone = state.clone();
+    put_volume(&mut top_alone, "Q", vec![frozen("b"), live("Q-live")], None);
+    refused_changing_nothing(&top_alone, "w1", &["a", "b"], "m", 10);
+
+    let mut copy_moving = state.clone();
+    put_volume(
+        &mut copy_moving,
+        "C",
+        vec![frozen("a"), frozen("b"), live("C-live")],
+        Some("w2"),
+    );
+    running(&mut copy_moving, "m2", "C", "w2");
+    let Some(Ok(())) = copy_moving.update::<Machines, _>(&String::from("m2"), |machine| {
+        machine.moving = Some(String::from("w1"));
+    }) else {
+        panic!("m2");
+    };
+    refused_changing_nothing(&copy_moving, "w1", &["a", "b"], "m", 10);
+
+    let mut capture = state.clone();
+    edit_volume(&mut capture, "D", |volume| {
+        volume.captures.push(proto::HeldCapture {
+            disk: String::from("p-disk"),
+            asked: String::from("d"),
+            left: Vec::new(),
+        });
+    });
+    refused_changing_nothing(&capture, "w1", &["a", "b"], "m", 10);
+
+    let mut pinned = state.clone();
+    let Ok(_) = pinned.put::<crate::state::Disks>(model::Disk {
+        id: String::from("D"),
+        pinned: Some(model::Pinned::default()),
+        ..Default::default()
+    });
+    refused_changing_nothing(&pinned, "w1", &["a", "b"], "m", 10);
+
+    let mut moving = state.clone();
+    let Some(Ok(())) = moving.update::<Machines, _>(&String::from("m1"), |machine| {
+        machine.moving = Some(String::from("w2"));
+    }) else {
+        panic!("m1");
+    };
+    refused_changing_nothing(&moving, "w1", &["a", "b"], "m", 10);
+
+    let mut stopping = state.clone();
+    let Some(Ok(())) = stopping.update::<Machines, _>(&String::from("m1"), |machine| {
+        machine.wanted = Phase::Stopped as i32;
+    }) else {
+        panic!("m1");
+    };
+    refused_changing_nothing(&stopping, "w1", &["a", "b"], "m", 10);
+
+    let mut elsewhere = state.clone();
+    grant(&mut elsewhere, "w2", 10, "m");
+    assert!(matches!(
+        merged_only(&mut elsewhere, "w1", &["a", "b"], "m", 10),
+        Outcome::Refused(_)
+    ));
+    let mut ungranted = state.clone();
+    assert!(matches!(
+        merged_only(&mut ungranted, "w1", &["a", "b"], "m", 30),
+        Outcome::Refused(_)
+    ));
 }

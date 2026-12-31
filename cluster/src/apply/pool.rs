@@ -361,6 +361,7 @@ impl Looked {
             touched.layers_named::<crate::state::Regions>()?,
             touched.layers_named::<Points>()?,
             touched.layers_named::<Carried>()?,
+            touched.layers_named::<crate::state::Replacements>()?,
         ];
         for layer in named.into_iter().flatten() {
             let name = layer.name();

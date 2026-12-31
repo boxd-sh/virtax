@@ -429,6 +429,9 @@ message State {
   // From rules 14: while a machine arrives, what each of its two workers
   // last said it waits for, by machine; the record's alone.
   repeated WaitingSaid waiting_said = 69;
+  // From rules 17: the frozen layers each merge replaced, by the merged
+  // layer, while a worker may still read them.
+  repeated Replaced replaced = 70;
 }
 
 // What a machine's workers said it waits for while it arrives, in the order
