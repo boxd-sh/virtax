@@ -1824,3 +1824,159 @@ async fn as_root_a_mount_that_never_answers_holds_no_exec_and_no_listen() {
     drop(fuse);
     drop(running);
 }
+
+/// An exec of `true` as root, with `path` as its PATH if given: its answer,
+/// or its first message once it starts.
+async fn exec_true(
+    channel: Channel,
+    path: Option<String>,
+) -> Result<Option<virtax_init_proto::init::Written>, tonic::Status> {
+    let (send, receive) = mpsc::channel(1);
+    send.send(virtax_init_proto::init::ExecRequest {
+        command: vec!["true".to_owned()],
+        env: path
+            .map(|path| [("PATH".to_owned(), path)].into())
+            .unwrap_or_default(),
+        user: Some("0".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .expect("the exec takes its request");
+    let mut said = InitClient::new(channel)
+        .exec(ReceiverStream::new(receive))
+        .await?
+        .into_inner();
+    let first = said.message().await;
+    drop(send);
+    first
+}
+
+/// The threads init has made for lookups in the machine's files.
+fn lookup_threads(init: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{init}/task")).map_or(0, |tasks| {
+        tasks
+            .filter_map(Result::ok)
+            .filter(|task| {
+                std::fs::read_to_string(task.path().join("comm"))
+                    .is_ok_and(|comm| comm.trim_end() == "virtax-lookup")
+            })
+            .count()
+    })
+}
+
+async fn until(within: std::time::Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + within;
+    while !done() {
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    true
+}
+
+fn too_many(status: &tonic::Status) {
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    assert!(
+        status
+            .message()
+            .starts_with("too many lookups of the machine's files have not ended"),
+        "{status:?}"
+    );
+}
+
+/// The machine's lookups in its files that have not ended are at most 256,
+/// counted until their threads end: with 255 execs and a listen held by a
+/// mount that never answers, an exec or a listen more is refused at once and
+/// makes no thread, still once their callers have been answered; once the
+/// mount is let go they end, and an exec is served (public 3266).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_lookups_that_have_not_ended_are_at_most_256_until_their_threads_end() {
+    const MOST: usize = 256;
+    let directory = tempfile::tempdir().expect("a directory");
+    let hung = directory.path().join("hung");
+    std::fs::create_dir(&hung).expect("a place for the mount");
+    let fuse = hung_mount(&hung);
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let init = running.id().expect("init runs");
+    let held: Vec<_> = (1..MOST)
+        .map(|_| tokio::spawn(exec_true(channel.clone(), Some(hung.display().to_string()))))
+        .collect();
+    let listen = {
+        let channel = channel.clone();
+        let at = to_socket(&hung.join("agent.sock"));
+        tokio::spawn(async move {
+            InitClient::new(channel)
+                .listen(listen_as(at, "0"))
+                .await
+                .map(|_| ())
+        })
+    };
+    assert!(
+        until(std::time::Duration::from_secs(5), || lookup_threads(init)
+            == MOST + 1)
+        .await,
+        "255 execs hold a thread each and the listen two: {}",
+        lookup_threads(init)
+    );
+    let refused = |channel: Channel| async move {
+        let asked = std::time::Instant::now();
+        too_many(
+            &exec_true(channel.clone(), None)
+                .await
+                .expect_err("an exec more is refused"),
+        );
+        too_many(
+            &InitClient::new(channel)
+                .listen(listen_as(
+                    to_socket(&std::env::temp_dir().join("none.sock")),
+                    "0",
+                ))
+                .await
+                .expect_err("a listen more is refused"),
+        );
+        assert!(
+            asked.elapsed() < std::time::Duration::from_secs(1),
+            "refused at once"
+        );
+    };
+    refused(channel.clone()).await;
+    assert_eq!(
+        lookup_threads(init),
+        MOST + 1,
+        "no thread is made for one refused"
+    );
+    for one in held {
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(15), one)
+            .await
+            .expect("each is answered within the patience")
+            .expect("its task");
+        assert!(
+            answered
+                .expect_err("nothing on the hung mount answers")
+                .message()
+                .starts_with("no answer from the machine's files")
+        );
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(15), listen)
+        .await
+        .expect("the listen is answered within the patience")
+        .expect("its task")
+        .expect_err("nothing on the hung mount answers");
+    refused(channel.clone()).await;
+    drop(fuse);
+    assert!(
+        until(std::time::Duration::from_secs(5), || lookup_threads(init)
+            == 0)
+        .await,
+        "once the mount is let go its lookups end: {}",
+        lookup_threads(init)
+    );
+    exec_true(channel, None)
+        .await
+        .expect("an exec is served once the lookups have ended")
+        .expect("it starts");
+    drop(running);
+}
