@@ -347,6 +347,21 @@ message TellSizes {
   // This server takes OrderMerge and OrderReplace (rules 17). A server of a
   // build before leaves it unset, and a worker sends it neither.
   bool merges = 8;
+  // The merges this server holds unfinished (rules 17): begun here and not
+  // told merged, or told merged and not yet swapped in here. Each is ordered
+  // again with the same run, or given up with an OrderForget of its `into`.
+  // Said in every Sizes as it is then; a worker acts on it as a conversation
+  // opens. A server of a build before leaves it empty.
+  repeated UnfinishedMerge unfinished_merges = 9;
+}
+
+// A merge begun on this worker and not swapped in here: its volume, its run
+// bottom to top, and the layer it makes. Also what the layer's dir on this
+// worker's disk keeps, so that the merge is known after a restart.
+message UnfinishedMerge {
+  string volume = 1;
+  repeated string run = 2;
+  string into = 3;
 }
 
 message Told {

@@ -2459,6 +2459,8 @@ struct Here {
     merged: Vec<(String, Vec<String>, String)>,
     /// The replaces ordered: volume and the merged layer.
     replaced: Vec<(String, String)>,
+    /// The merges it says it holds unfinished, with its sizes.
+    unfinished: Vec<wire::UnfinishedMerge>,
     /// The LetGo orders come: volume, and the layers named with it.
     let_go: Vec<(String, Vec<String>)>,
     /// A LetGo is not answered: a write of the volume is still on its way
@@ -3253,6 +3255,7 @@ impl StorageLink for FakeStorage {
                     keeps_pins: false,
                     lets_go,
                     merges,
+                    unfinished_merges: storage.here.lock().unwrap().unfinished.clone(),
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;

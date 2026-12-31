@@ -586,3 +586,50 @@ fn a_layer_told_to_hold_nothing_is_told_on_every_link_until_it_is_forgotten_here
         "a layer forgotten here is not told again"
     );
 }
+
+/// The unfinished merges each Sizes a worker opening the link hears.
+fn unfinished_heard(link: &Link) -> Vec<Vec<String>> {
+    let (out, mut heard) = unbounded_channel();
+    link.open(out);
+    let mut said = Vec::new();
+    while let Ok(Ok(answer)) = heard.try_recv() {
+        if let Some(crate::talk_answer::Said::Told(crate::Told {
+            told: Some(crate::told::Told::Sizes(sizes)),
+        })) = answer.said
+        {
+            said.push(
+                sizes
+                    .unfinished_merges
+                    .into_iter()
+                    .map(|merge| merge.into)
+                    .collect(),
+            );
+        }
+    }
+    said
+}
+
+/// A Sizes told again on a new conversation names the merges unfinished
+/// as the engine has them then, not as they were when the sizes were told.
+#[test]
+fn every_conversation_hears_the_unfinished_merges_as_they_are_as_it_opens() {
+    let link = Link::new();
+    let now = std::sync::Arc::new(std::sync::Mutex::new(vec!["v.m1".to_owned()]));
+    let engine = std::sync::Arc::clone(&now);
+    link.unfinished_merges_from(Box::new(move || {
+        engine
+            .lock()
+            .expect("the list")
+            .iter()
+            .map(|into| crate::UnfinishedMerge {
+                volume: "v".to_owned(),
+                run: vec!["v-1".to_owned(), "v-2".to_owned()],
+                into: into.clone(),
+            })
+            .collect()
+    }));
+    link.sizes([("p0".to_owned(), (1 << 30, false))]);
+    assert_eq!(unfinished_heard(&link), vec![vec!["v.m1".to_owned()]]);
+    now.lock().expect("the list").clear();
+    assert_eq!(unfinished_heard(&link), vec![Vec::<String>::new()]);
+}

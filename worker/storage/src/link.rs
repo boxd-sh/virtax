@@ -344,7 +344,12 @@ pub struct Link {
     freed: std::sync::Condvar,
     /// The local store's identity, said in every Sizes.
     identity: std::sync::OnceLock<Arc<crate::identity::Identity>>,
+    /// The merges this server holds unfinished, as the engine has them now:
+    /// said in every Sizes.
+    unfinished: std::sync::OnceLock<Unfinished>,
 }
+
+type Unfinished = Box<dyn Fn() -> Vec<crate::UnfinishedMerge> + Send + Sync>;
 
 fn asked(question: u64, ask: crate::asked::Ask) -> crate::TalkAnswer {
     crate::TalkAnswer {
@@ -380,8 +385,24 @@ impl Link {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Takes the engine's merges this server holds unfinished, said in
+    /// every Sizes from now on.
+    pub fn unfinished_merges_from(&self, unfinished: Unfinished) {
+        let _ = self.unfinished.set(unfinished);
+    }
+
+    /// Read before the state is locked: the engine's own lock is never
+    /// taken under the link's.
+    fn unfinished_now(&self) -> Vec<crate::UnfinishedMerge> {
+        self.unfinished.get().map(|now| now()).unwrap_or_default()
+    }
+
     fn open(&self, out: UnboundedSender<Outgoing>) -> u64 {
+        let unfinished = self.unfinished_now();
         let mut state = self.state();
+        if let Some(sizes) = state.said.sizes.as_mut() {
+            sizes.unfinished_merges = unfinished;
+        }
         state.next_talk += 1;
         let id = state.next_talk;
         // What is being deleted first, before any question is asked again:
@@ -652,11 +673,13 @@ impl Link {
     /// The store is no longer new: the Sizes says so, told again at once on
     /// this conversation, and on every new one.
     pub fn store_known(&self) {
+        let unfinished = self.unfinished_now();
         let mut state = self.state();
         let Some(sizes) = state.said.sizes.as_mut() else {
             return;
         };
         sizes.fresh = false;
+        sizes.unfinished_merges = unfinished;
         let told = sizes.clone();
         if let Some(talk) = &state.talk {
             let _ = talk.out.send(Ok(telling(crate::Told {
@@ -688,6 +711,7 @@ impl Link {
             keeps_pins: true,
             lets_go: true,
             merges: true,
+            unfinished_merges: self.unfinished_now(),
         };
         let mut state = self.state();
         state.said.sizes = Some(told.clone());
