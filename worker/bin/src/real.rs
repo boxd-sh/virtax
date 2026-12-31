@@ -185,6 +185,10 @@ pub struct Real {
     /// every answer to its proposals was lost.
     #[cfg(test)]
     unsure_once: std::sync::atomic::AtomicBool,
+    /// For tests: how long a place left unsure goes untaken before it is
+    /// given back, in place of [`UNSURE_UNTAKEN`].
+    #[cfg(test)]
+    unsure_untaken: Mutex<Option<Duration>>,
     /// For tests: the next grant is answered with no outcome and applied by
     /// no node, as a node held by a build behind answers.
     #[cfg(test)]
@@ -357,6 +361,9 @@ struct Granted {
     /// have made: kept out of the free places, never given until the agreed
     /// state holds one for its layer, and then given at that layer's next ask.
     unsure: BTreeMap<AnyLayer, Vec<(PoolVolumeName, u64)>>,
+    /// When each of `unsure` was left so: one its layer has not taken within
+    /// [`UNSURE_UNTAKEN`] is given back, its storage server never told it.
+    unsure_since: BTreeMap<(PoolVolumeName, u64), std::time::Instant>,
     /// The places picked for a layer whose grant is being made now, from the
     /// pick until the grant is answered, refused or left unsure.
     making: BTreeMap<AnyLayer, BTreeSet<(PoolVolumeName, u64)>>,
@@ -720,6 +727,8 @@ impl Real {
             #[cfg(test)]
             unsure_once: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            unsure_untaken: Mutex::new(None),
+            #[cfg(test)]
             answered_none_once: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             unmade_once: std::sync::atomic::AtomicBool::new(false),
@@ -737,6 +746,22 @@ impl Real {
                 crate::resolved::AT_MOST,
                 move || changed.send_modify(|generation| *generation += 1),
             ));
+        }
+        {
+            let real = Arc::downgrade(&real);
+            tokio::spawn(async move {
+                loop {
+                    let untaken = match real.upgrade() {
+                        Some(real) => real.unsure_untaken(),
+                        None => return,
+                    };
+                    tokio::time::sleep(untaken / 4).await;
+                    let Some(real) = real.upgrade() else {
+                        return;
+                    };
+                    real.give_back_unsure_untaken(untaken);
+                }
+            });
         }
         if let Some(mut moves) = real.cluster.repository().moves() {
             let changed = real.changed.clone();
@@ -838,6 +863,25 @@ impl Real {
     pub fn leave_the_next_grant_unsure_and_unmade(&self) {
         self.unmade_once
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// How long a place left unsure and held for its layer may go untaken
+    /// before it is given back.
+    fn unsure_untaken(&self) -> Duration {
+        #[cfg(test)]
+        {
+            let set = *self.unsure_untaken.lock().expect("not poisoned");
+            if let Some(untaken) = set {
+                return untaken;
+            }
+        }
+        UNSURE_UNTAKEN
+    }
+
+    /// For tests: a place left unsure is given back once untaken this long.
+    #[cfg(test)]
+    pub fn give_back_unsure_after(&self, untaken: Duration) {
+        *self.unsure_untaken.lock().expect("not poisoned") = Some(untaken);
     }
 
     /// For tests: the next grant the cluster agrees is left unsure and not
@@ -2202,6 +2246,68 @@ impl Real {
             .entry(layer.clone())
             .or_default()
             .push((placed.on.clone(), placed.at));
+        granted
+            .unsure_since
+            .insert((placed.on.clone(), placed.at), std::time::Instant::now());
+    }
+
+    /// Gives back each place left unsure that the agreed state holds for its
+    /// layer by this worker and that the layer has not taken within
+    /// `untaken`, as one that never asks again (written to its end, or
+    /// idle) would not: its storage server was never told the place, so
+    /// nothing was written there, and the layer is granted another at its
+    /// next ask. Without it such a place stays held, unwritten, until its
+    /// layer goes.
+    fn give_back_unsure_untaken(&self, untaken: Duration) {
+        let due: Vec<(AnyLayer, (PoolVolumeName, u64))> = {
+            let mut granted = self.granted.lock().expect("the grants are not poisoned");
+            let Granted {
+                unsure,
+                unsure_since,
+                ..
+            } = &mut *granted;
+            unsure_since.retain(|place, _| unsure.values().any(|places| places.contains(place)));
+            unsure
+                .iter()
+                .flat_map(|(layer, places)| places.iter().map(move |place| (layer, place)))
+                .filter(|(_, place)| {
+                    unsure_since
+                        .get(*place)
+                        .is_some_and(|since| since.elapsed() >= untaken)
+                })
+                .map(|(layer, place)| (layer.clone(), place.clone()))
+                .collect()
+        };
+        let mut back: BTreeMap<AnyLayer, Vec<(PoolVolumeName, u64)>> = BTreeMap::new();
+        for (layer, (on, at)) in due {
+            let placed = Placed {
+                on: on.clone(),
+                at,
+                by: self.node.clone(),
+            };
+            if !self.agreed_holds(&placed, &layer) {
+                continue;
+            }
+            let mut granted = self.granted.lock().expect("the grants are not poisoned");
+            let Some(places) = granted.unsure.get_mut(&layer) else {
+                continue;
+            };
+            let Some(index) = places.iter().position(|place| *place == (on.clone(), at)) else {
+                continue;
+            };
+            places.remove(index);
+            granted.unsure.retain(|_, places| !places.is_empty());
+            granted.unsure_since.remove(&(on.clone(), at));
+            back.entry(layer).or_default().push((on, at));
+        }
+        for (layer, segments) in back {
+            tracing::warn!(%layer, places = ?segments, untaken_s = untaken.as_secs(), "places left unsure that the cluster holds for the layer and that it has not taken are given back: its storage server was never told them");
+            self.register(Change::GivenBack {
+                layer,
+                segments,
+                by: self.node.clone(),
+            });
+        }
     }
 
     /// A place picked for `layer` earlier whose grant was not known to be
@@ -2227,11 +2333,14 @@ impl Real {
             by: self.node.clone(),
         };
         {
+            // Given only if still among the unsure: one given back meanwhile
+            // is never given.
             let mut granted = self.granted.lock().expect("the grants are not poisoned");
-            if let Some(places) = granted.unsure.get_mut(layer) {
-                places.retain(|place| *place != found);
-            }
+            let places = granted.unsure.get_mut(layer)?;
+            let index = places.iter().position(|place| *place == found)?;
+            places.remove(index);
             granted.unsure.retain(|_, places| !places.is_empty());
+            granted.unsure_since.remove(&found);
         }
         self.answered(&placed, layer);
         Some(placed)
@@ -2332,6 +2441,15 @@ async fn captures_agreed_after(
     }
     Some(after)
 }
+
+/// How long a place left unsure, held for its layer by the agreed state,
+/// may go untaken by that layer before it is given back. A layer that
+/// writes asks again within seconds, at its log's next segment; one that
+/// has not in a minute is idle, or written to its end, and may never ask:
+/// the place, 64 MiB of the pool its storage server was never told, would
+/// stay held until the layer goes. Given back early, nothing is lost: the
+/// layer is granted another place at its next ask.
+const UNSURE_UNTAKEN: Duration = Duration::from_secs(60);
 
 /// How long a cut waits to hear the changes its view already holds: they
 /// are told as soon as they are applied.
