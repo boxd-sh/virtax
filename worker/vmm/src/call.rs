@@ -540,6 +540,22 @@ pub fn let_go(status: &Status) -> bool {
     std::error::Error::source(status).is_some_and(|source| source.is::<LetGo>())
 }
 
+/// Whether a call failed because its connection to init did, not because
+/// init answered it so: only then is the connection let go, for the next
+/// call to open a new one. A failure of the connection itself carries its
+/// cause, the transport's own error, as its source. A status init answered
+/// (the machine not begun, a write cut short, the machine stopping) carries
+/// none, whatever its code, and holds no other call; nor is a call that
+/// waited for a connection let go ([`let_go`]) a failure of the next one.
+pub fn failed_connection(status: &Status) -> bool {
+    !let_go(status)
+        && std::error::Error::source(status).is_some()
+        && matches!(
+            status.code(),
+            tonic::Code::Unavailable | tonic::Code::Cancelled | tonic::Code::Unknown
+        )
+}
+
 /// [`call_with_parent`] on a connection that carries at most [`CALLS`] at
 /// once: the call waits, holding nothing but its own task, until one of
 /// `permits` is free, and holds it until its answers end or are let go.
@@ -627,7 +643,9 @@ pub async fn call_with_parent(
             .max_decoding_message_size(MOST_MESSAGE)
             .max_encoding_message_size(MOST_MESSAGE);
         client.ready().await.map_err(|error| {
-            Status::unavailable(format!("the machine cannot be reached: {error}"))
+            let mut status = Status::unavailable(format!("the machine cannot be reached: {error}"));
+            status.set_source(std::sync::Arc::new(error));
+            status
         })?;
         let (metadata, answers, _) = client
             .streaming(tonic::Request::new(messages), path, FailingCodec(Raw))
@@ -1322,6 +1340,9 @@ mod held_tests {
     /// A call answered 2 MiB in messages of 256 KiB: more than a stream's
     /// window at the vmm.
     const MUCH: &str = "/virtax.init.Init/Much";
+    /// A call init refuses as unavailable, as it refuses a file's call into a
+    /// machine that has not begun.
+    const REFUSED: &str = "/virtax.init.Init/Refused";
 
     /// An answer's body: nothing, for good, or `left` messages of 256 KiB.
     struct Answer {
@@ -1381,6 +1402,14 @@ mod held_tests {
                 MUCH => Some(Some(8)),
                 _ => None,
             };
+            if request.uri().path() == REFUSED {
+                let refused = http::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .header("grpc-status", "14")
+                    .header("grpc-message", "the machine has not begun")
+                    .body(tonic::body::Body::empty());
+                return std::future::ready(Ok(refused.unwrap_or_default()));
+            }
             let answer = match left {
                 Some(left) => http::Response::builder()
                     .header("content-type", "application/grpc")
@@ -1567,9 +1596,10 @@ mod held_tests {
             "answered as the calls open on that connection are when it breaks: {failed}"
         );
         assert_eq!(failed.message(), "init in the machine does not answer");
+        assert!(let_go(&failed), "known for what it is");
         assert!(
-            let_go(&failed),
-            "known for what it is, so no break is taken from it"
+            !failed_connection(&failed),
+            "so the connection the next call opens is kept, not let go for it"
         );
         let (next, next_permits) = connections.held(Kind::Calls, 1, || machine(true));
         assert_eq!(
@@ -1587,6 +1617,67 @@ mod held_tests {
         }
         assert_eq!(came, 8 * 256 * 1024);
         drop(open);
+    }
+
+    /// A call init answers unavailable is no failure of its connection: the
+    /// connection and the calls open on it go on as they were. A connection
+    /// that cannot be made is one.
+    #[tokio::test]
+    async fn a_status_init_answers_is_no_failure_of_the_connection() {
+        let watched = machine(true);
+        let mut open = call_held(watched.channel(), watched.permits(), asked(HOLD), None)
+            .await
+            .expect("a call opens")
+            .into_inner();
+        let Err(refused) =
+            call_held(watched.channel(), watched.permits(), asked(REFUSED), None).await
+        else {
+            panic!("init refuses the call");
+        };
+        assert_eq!(refused.code(), tonic::Code::Unavailable);
+        assert!(
+            !failed_connection(&refused),
+            "init's own answer: {refused:?}"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), open.next())
+                .await
+                .is_err(),
+            "the call open beside it goes on"
+        );
+        let mut answers = call_held(watched.channel(), watched.permits(), asked(MUCH), None)
+            .await
+            .expect("the connection still carries calls")
+            .into_inner();
+        let mut came = 0;
+        while let Some(answer) = answers.next().await {
+            came += answer.expect("an answer").bytes.len();
+        }
+        assert_eq!(came, 8 * 256 * 1024);
+
+        let unreachable = watched_with(
+            || {
+                let opened: Opened<tokio::io::DuplexStream> =
+                    Box::pin(async { Err(std::io::Error::other("nothing listens")) });
+                opened
+            },
+            running(),
+            Endpoint::from_static("http://machine"),
+        );
+        let Err(failed) = call_held(
+            unreachable.channel(),
+            unreachable.permits(),
+            asked(HOLD),
+            None,
+        )
+        .await
+        else {
+            panic!("a call on a connection that cannot be made fails");
+        };
+        assert!(
+            failed_connection(&failed),
+            "the connection's own failure: {failed:?}"
+        );
     }
 
     /// Calls whose answers nobody reads, more of them than a stream's window

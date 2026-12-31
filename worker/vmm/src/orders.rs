@@ -1160,14 +1160,6 @@ impl Drop for Ended<'_> {
 
 type Answers<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
-/// Whether a call failed on its way to init rather than in init.
-fn broken(status: &Status) -> bool {
-    matches!(
-        status.code(),
-        Code::Unavailable | Code::Cancelled | Code::Unknown
-    )
-}
-
 /// What a stream this vmm answers carries, until the vmm stops: then it is
 /// finished when its machine had stopped (or there was none), and cut, an
 /// unavailable failure, when the vmm lets go of a machine that runs on (a
@@ -1834,11 +1826,11 @@ impl vmm_server::Vmm for Orders {
         // A call past the connection's most waits for one to end, here,
         // with the holding let go: it holds only its own task.
         let called = crate::call::call_held(channel, permits, said, parent).await;
-        // A call that waited for a connection let go before it was made is
-        // no break of the connection the next call opens (call::let_go).
+        // Only the connection's own failure lets it go: not a status init
+        // answered, nor a call that waited for a connection let go before it
+        // was made (call::failed_connection).
         if let Err(status) = &called
-            && !crate::call::let_go(status)
-            && broken(status)
+            && crate::call::failed_connection(status)
         {
             let status = status.clone();
             let _ = self
