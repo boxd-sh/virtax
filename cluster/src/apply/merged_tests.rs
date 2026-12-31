@@ -517,3 +517,30 @@ fn a_merged_layer_is_taken_only_in_fewer_places_than_its_run_gives_back() {
     ));
     assert_eq!(chain_of(&fewer, "D"), ["abc", "d", "D-live"]);
 }
+
+/// A layer an image names is merged by no disk, since the image's next disk
+/// is made over it; once the image is made anew under a fresh name, as an
+/// image of an older conversion is from the seventeenth rules, the old
+/// block is named by the disks made over it alone, and merges with the
+/// layers above it.
+#[test]
+fn an_images_old_block_merges_once_the_image_is_made_anew() {
+    let mut state = cluster();
+    let image = proto::ImageLayer {
+        digest: format!("sha256:{}", "e".repeat(64)),
+        generation: 1,
+        layer: String::from("a"),
+        made: true,
+        ..Default::default()
+    };
+    let Ok(_) = state.put::<crate::state::Images>(image.clone());
+    refused_changing_nothing(&state, "w1", &["a", "b"], "ab", 10);
+    let Ok(_) = state.put::<crate::state::Images>(proto::ImageLayer {
+        generation: 2,
+        layer: String::from("a-anew"),
+        made: false,
+        ..image
+    });
+    taken(merge(&mut state, "w1", &["a", "b"], "ab", 10));
+    assert_eq!(chain_of(&state, "D"), ["ab", "c", "d", "D-live"]);
+}
