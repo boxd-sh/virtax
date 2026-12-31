@@ -13,6 +13,14 @@ use crate::names::*;
 use crate::state::{AnyLayer, Change, Saved, segment, wire_layer};
 
 const AGAIN: Duration = Duration::from_millis(500);
+
+/// From rules 17: how long the word that a disk is let go waits at most for
+/// a merge of it under way to be answered, so that the record takes the
+/// merge from a worker that still holds the disk. A merge of a few small
+/// layers is answered in well under a second; one that takes longer is
+/// refused and gives its places back. Nothing that asks for the disk waits
+/// for it: a start, wake or move elsewhere ends the hold at once.
+pub(crate) const MERGE_HOLDS_LET_GO: Duration = Duration::from_secs(3);
 pub(crate) const KNOWING: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -667,6 +675,9 @@ pub enum PinnedHere {
 
 pub struct Hearing {
     heard: Mutex<Heard>,
+    /// From rules 17: the disks whose let-go word waits for a merge of them
+    /// under way, and since when.
+    held_lets_go: Mutex<BTreeMap<VolumeName, Instant>>,
     changed: watch::Sender<u64>,
     unanswered: Mutex<Vec<Order>>,
     last_heard: Mutex<Instant>,
@@ -725,6 +736,7 @@ impl Default for Hearing {
     fn default() -> Self {
         Self {
             heard: Mutex::default(),
+            held_lets_go: Mutex::default(),
             changed: watch::Sender::default(),
             unanswered: Mutex::default(),
             last_heard: Mutex::new(Instant::now()),
@@ -1153,6 +1165,15 @@ impl Hearing {
         taken
     }
 
+    /// Whether a merge of `volume` ordered here waits for its answer.
+    fn merge_under_way(&self, volume: &VolumeName) -> bool {
+        !self
+            .unanswered(
+                &|order| matches!(order, Order::Merge { volume: merged, .. } if merged == volume),
+            )
+            .is_empty()
+    }
+
     pub fn failure(&self, of: &dyn Fn(&Order) -> bool) -> Option<(Order, String)> {
         let mut heard = self.heard.lock().expect("what was heard is not poisoned");
         let at = heard.failed.iter().position(|(order, _)| of(order))?;
@@ -1533,6 +1554,10 @@ async fn talk<C: Cluster>(
     mut orders: mpsc::UnboundedReceiver<(Order, Option<virtax_program::TraceContext>)>,
     heard: Arc<Hearing>,
 ) {
+    tokio::spawn(ending_held_lets_go(
+        Arc::clone(&cluster),
+        Arc::downgrade(&heard),
+    ));
     let mut connected_before = false;
     let mut in_flight: Vec<(Order, Option<virtax_program::TraceContext>)> = Vec::new();
     loop {
@@ -1900,6 +1925,7 @@ async fn hear<C: Cluster>(
                     "the storage server says an unreadable order failed"
                 ),
             }
+            end_held_lets_go(cluster, heard, true);
             None
         }
         wire::talk_answer::Said::Told(wire::Told { told: Some(told) }) => {
@@ -2023,10 +2049,7 @@ async fn hear<C: Cluster>(
                         heard.behind.remove(&volume);
                         heard.dropped.insert(volume.clone());
                     });
-                    cluster.register(Change::Dropped {
-                        volumes: vec![volume],
-                        by: cluster.node().clone(),
-                    });
+                    say_let_go(cluster, heard, volume);
                 }
                 T::Dropped(dropped) => {
                     tracing::info!(volume = dropped.volume, "told dropped");
@@ -2071,10 +2094,7 @@ async fn hear<C: Cluster>(
                     if given {
                         tracing::info!(%volume, "a volume let go because no machine used it was given to one meanwhile: it is not told let go");
                     } else {
-                        cluster.register(Change::Dropped {
-                            volumes: vec![dropped.volume.into()],
-                            by: cluster.node().clone(),
-                        });
+                        say_let_go(cluster, heard, volume);
                     }
                 }
                 T::Released(released) => {
@@ -2465,6 +2485,9 @@ async fn hear<C: Cluster>(
                             _ => {}
                         }
                         register_unless_known(cluster, heard, change);
+                        // A merge's own word is the record's first: only
+                        // then is a let-go held for it said.
+                        end_held_lets_go(cluster, heard, true);
                     }
                     None => tracing::warn!("the storage server told something unreadable"),
                 },
@@ -3057,6 +3080,120 @@ mod own_left_tests;
 mod pins_tests;
 #[cfg(test)]
 mod waiting_tests;
+
+/// Tells the record that this worker let `volume` go, unless from rules 17
+/// a merge of it is under way here and nothing asks for the disk elsewhere:
+/// then the word waits, [`MERGE_HOLDS_LET_GO`] at most, so that the record
+/// takes the merge from a worker that still holds the disk. Reports reach
+/// the record in order, so a word said once the merge is answered comes
+/// after the merge's own.
+fn say_let_go<C: Cluster>(cluster: &C, heard: &Hearing, volume: VolumeName) {
+    if virtax_cluster::rules::seventeenth_number(cluster.rules())
+        && heard.merge_under_way(&volume)
+        && asked_elsewhere(&cluster.state(), &volume, cluster.node()).is_none()
+    {
+        tracing::info!(%volume, "the word that a disk is let go waits for a merge of it under way");
+        heard
+            .held_lets_go
+            .lock()
+            .expect("the held lets-go are not poisoned")
+            .insert(volume, Instant::now());
+        return;
+    }
+    cluster.register(Change::Dropped {
+        volumes: vec![volume],
+        by: cluster.node().clone(),
+    });
+}
+
+/// Why the disk `volume` is asked for elsewhere, as the record has it: its
+/// machine moves, is on another worker, or waits for a start or wake that
+/// named a worker.
+fn asked_elsewhere(
+    state: &crate::state::State,
+    volume: &VolumeName,
+    node: &NodeName,
+) -> Option<&'static str> {
+    state
+        .machines
+        .iter()
+        .filter(|(_, machine)| machine.disks.iter().any(|disk| disk.volume == *volume))
+        .find_map(|(id, machine)| {
+            if machine.moving.is_some() {
+                Some("its machine moves")
+            } else if machine.on.as_ref().is_some_and(|on| on != node) {
+                Some("its machine is on another worker")
+            } else if state.asked_on.contains_key(id) {
+                Some("a start or wake of its machine waits for it")
+            } else {
+                None
+            }
+        })
+}
+
+/// Says each held let-go word whose disk is asked for elsewhere, that
+/// waited [`MERGE_HOLDS_LET_GO`], or, `answered` being said by the link once
+/// it told the record what the storage server said, whose merge was
+/// answered; answers how long the next one held may still wait.
+fn end_held_lets_go<C: Cluster>(cluster: &C, heard: &Hearing, answered: bool) -> Option<Duration> {
+    let held: Vec<(VolumeName, Instant)> = heard
+        .held_lets_go
+        .lock()
+        .expect("the held lets-go are not poisoned")
+        .iter()
+        .map(|(volume, since)| (volume.clone(), *since))
+        .collect();
+    if held.is_empty() {
+        return None;
+    }
+    let state = cluster.state();
+    let mut next: Option<Duration> = None;
+    for (volume, since) in held {
+        let why = match asked_elsewhere(&state, &volume, cluster.node()) {
+            Some(why) => Some(why),
+            None if answered && !heard.merge_under_way(&volume) => Some("the merge is answered"),
+            None if since.elapsed() >= MERGE_HOLDS_LET_GO => Some("the merge took too long"),
+            None => None,
+        };
+        let Some(why) = why else {
+            let left = MERGE_HOLDS_LET_GO.saturating_sub(since.elapsed());
+            next = Some(next.map_or(left, |next| next.min(left)));
+            continue;
+        };
+        heard
+            .held_lets_go
+            .lock()
+            .expect("the held lets-go are not poisoned")
+            .remove(&volume);
+        tracing::info!(%volume, why, waited_ms = since.elapsed().as_millis(), "the word that a disk is let go is said");
+        cluster.register(Change::Dropped {
+            volumes: vec![volume],
+            by: cluster.node().clone(),
+        });
+    }
+    next
+}
+
+/// Ends the held let-go words as the record changes and as each one's
+/// time runs out, for as long as the link is heard.
+async fn ending_held_lets_go<C: Cluster>(cluster: Arc<C>, heard: std::sync::Weak<Hearing>) {
+    let mut changes = cluster.changes();
+    loop {
+        let Some(hearing) = heard.upgrade() else {
+            return;
+        };
+        let next = end_held_lets_go(cluster.as_ref(), &hearing, false);
+        drop(hearing);
+        tokio::select! {
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            () = tokio::time::sleep(next.unwrap_or(AGAIN)) => {}
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

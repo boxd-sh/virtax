@@ -384,6 +384,10 @@ pub struct State {
     /// back less one, out of what is kept for what is new too.
     #[serde(default)]
     pub merging: BTreeMap<LayerName, u32>,
+    /// The worker a start or wake of each machine named, while the machine
+    /// waits for another worker to let its disk go.
+    #[serde(default)]
+    pub asked_on: BTreeMap<MachineId, NodeName>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -841,6 +845,7 @@ impl State {
             memory_placed: BTreeSet::new(),
             unfilled: BTreeMap::new(),
             merging: BTreeMap::new(),
+            asked_on: BTreeMap::new(),
         }
     }
 

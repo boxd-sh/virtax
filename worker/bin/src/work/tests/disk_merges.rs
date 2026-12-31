@@ -467,3 +467,172 @@ async fn a_merge_the_record_refuses_is_forgotten_and_the_disk_merged_again() {
     );
     bench.end().await;
 }
+
+/// Where the local cluster registered this worker's let-go of `volume`, and
+/// its word that it merged into `into`, among what it registered.
+fn let_go_and_merged(bench: &Bench, volume: &str, into: &str) -> (Option<usize>, Option<usize>) {
+    let registered = bench.local.registered();
+    let dropped = registered.iter().position(|change| {
+        matches!(change, crate::state::Change::Dropped { volumes, .. }
+            if volumes.iter().any(|of| of.0 == volume))
+    });
+    let merged = registered.iter().position(
+        |change| matches!(change, crate::state::Change::Merged { into: of, .. } if of.0 == into),
+    );
+    (dropped, merged)
+}
+
+/// A machine whose disk's merge the storage server holds unfinished: the
+/// merge ordered and not answered.
+async fn a_merge_held() -> (Bench, String, Vec<String>, String) {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        let mut here = here.lock().unwrap();
+        here.merges = true;
+        here.holds_merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.local.change(two_small_frozen).unwrap();
+    eventually("a merge is ordered", || {
+        !bench.here.lock().unwrap().merged.is_empty()
+    })
+    .await;
+    let (volume, run, into) = bench.here.lock().unwrap().merged[0].clone();
+    (bench, volume, run, into)
+}
+
+async fn told(bench: &Bench, told: wire::told::Told) {
+    crate::link::heard_for_test(&*bench.local, &bench.shared.parts.link.heard, told).await;
+}
+
+/// The storage server lets a disk go while a merge of it is under way: the
+/// word waits, and is said once the merge is answered, after the merge's
+/// own word, so that the record takes the merge from the worker that holds
+/// the disk.
+#[tokio::test]
+async fn a_let_go_waits_for_a_merge_under_way_and_follows_its_word() {
+    let (bench, volume, run, into) = a_merge_held().await;
+    told(
+        &bench,
+        wire::told::Told::Dropped(wire::TellDropped {
+            volume: volume.clone(),
+        }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        let_go_and_merged(&bench, &volume, &into).0,
+        None,
+        "the let-go waits while the merge is under way"
+    );
+    told(
+        &bench,
+        wire::told::Told::Merged(wire::TellMerged {
+            volume: volume.clone(),
+            run,
+            into: into.clone(),
+            places: Some(wire::Places { places: Vec::new() }),
+        }),
+    )
+    .await;
+    let (dropped, merged) = let_go_and_merged(&bench, &volume, &into);
+    assert!(
+        matches!((merged, dropped), (Some(merged), Some(dropped)) if merged < dropped),
+        "the merge's word, then the let-go: {merged:?}, {dropped:?}"
+    );
+    bench.end().await;
+}
+
+/// A let-go held for a merge is said the moment the record has a start or
+/// wake of its machine waiting on another worker: a wake elsewhere waits
+/// for no merge.
+#[tokio::test]
+async fn a_let_go_held_for_a_merge_is_said_at_once_when_a_wake_elsewhere_waits_for_it() {
+    let (bench, volume, _, into) = a_merge_held().await;
+    told(
+        &bench,
+        wire::told::Told::Dropped(wire::TellDropped {
+            volume: volume.clone(),
+        }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(let_go_and_merged(&bench, &volume, &into).0, None, "held");
+    let asked = std::time::Instant::now();
+    bench
+        .local
+        .change(|state| {
+            state
+                .asked_on
+                .insert(MachineId::from("m"), "worker-1".into());
+        })
+        .unwrap();
+    eventually("the let-go is said", || {
+        let_go_and_merged(&bench, &volume, &into).0.is_some()
+    })
+    .await;
+    let took = asked.elapsed();
+    eprintln!(
+        "a let-go held for a merge is said {} ms after a wake elsewhere waits for it",
+        took.as_millis()
+    );
+    assert!(
+        took < Duration::from_millis(250),
+        "said at once, not at the hold's bound of {:?}: {took:?}",
+        crate::link::MERGE_HOLDS_LET_GO
+    );
+    bench.end().await;
+}
+
+/// A let-go held for a merge that is never answered is said at the hold's
+/// bound.
+#[tokio::test]
+async fn a_let_go_held_for_a_merge_never_answered_is_said_at_the_bound() {
+    let (bench, volume, _, into) = a_merge_held().await;
+    let held = std::time::Instant::now();
+    told(
+        &bench,
+        wire::told::Told::Dropped(wire::TellDropped {
+            volume: volume.clone(),
+        }),
+    )
+    .await;
+    eventually("the let-go is said", || {
+        let_go_and_merged(&bench, &volume, &into).0.is_some()
+    })
+    .await;
+    let took = held.elapsed();
+    assert!(
+        took >= crate::link::MERGE_HOLDS_LET_GO
+            && took < crate::link::MERGE_HOLDS_LET_GO + Duration::from_secs(1),
+        "said at the bound of {:?}: {took:?}",
+        crate::link::MERGE_HOLDS_LET_GO
+    );
+    bench.end().await;
+}
+
+/// With no merge under way a let-go is said at once, as before.
+#[tokio::test]
+async fn with_no_merge_under_way_a_let_go_is_said_at_once() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        here.lock().unwrap().merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    told(
+        &bench,
+        wire::told::Told::Dropped(wire::TellDropped {
+            volume: String::from("m.root"),
+        }),
+    )
+    .await;
+    assert!(
+        let_go_and_merged(&bench, "m.root", "none").0.is_some(),
+        "said as it is heard"
+    );
+    bench.end().await;
+}
