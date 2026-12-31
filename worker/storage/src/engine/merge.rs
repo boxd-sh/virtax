@@ -220,6 +220,14 @@ impl Engine {
             ))
         })?;
         self.keep(&fresh);
+        #[cfg(feature = "testing")]
+        if let Some(held) = merge_held::reached(volume.as_str())
+            && !held.went_on()
+        {
+            return Err(EngineError::Invalid(format!(
+                "the merge into {into} was made to fail, for a test, before it was told merged"
+            )));
+        }
         tracing::info!(%volume, ?run, %into, data, places = places.len(), took = ?started.elapsed(), "frozen layers of a volume are merged into one, whole in the pool");
         self.shared.tell(Told::Merged {
             volume: volume.clone(),
@@ -825,4 +833,136 @@ fn mark_in(
         })
         .and_then(|()| std::fs::rename(&temporary, &path))
         .and_then(|()| super::store::sync_dir(dir))
+}
+
+/// For a test: the next merge of a volume named here, once its layer is
+/// whole in the pool and before it is told merged, waits until the test lets
+/// it go on (told merged) or makes it fail (not told: the merge is left
+/// unfinished, as one cut there is).
+#[cfg(feature = "testing")]
+pub mod merge_held {
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct Marks {
+        reached: bool,
+        /// Some(true) to go on, Some(false) to fail.
+        let_go: Option<bool>,
+        done: bool,
+    }
+
+    /// The hold of one merge.
+    #[derive(Default)]
+    pub struct Held {
+        marks: Mutex<Marks>,
+        changed: Condvar,
+    }
+
+    impl Held {
+        fn until(&self, within: Duration, mark: impl Fn(&Marks) -> bool) -> bool {
+            let until = Instant::now() + within;
+            let mut marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+            while !mark(&marks) {
+                let now = Instant::now();
+                if now >= until {
+                    return false;
+                }
+                marks = self
+                    .changed
+                    .wait_timeout(marks, until - now)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            true
+        }
+
+        fn set(&self, mark: impl FnOnce(&mut Marks)) {
+            mark(&mut self.marks.lock().unwrap_or_else(PoisonError::into_inner));
+            self.changed.notify_all();
+        }
+
+        /// Whether the merge has made its layer and waits before it is told
+        /// merged, within `within`.
+        pub fn reached(&self, within: Duration) -> bool {
+            self.until(within, |marks| marks.reached)
+        }
+
+        /// Lets the merge go on: it is told merged.
+        pub fn go(&self) {
+            self.set(|marks| marks.let_go = Some(true));
+        }
+
+        /// Makes the merge fail before it is told merged.
+        pub fn fail(&self) {
+            self.set(|marks| marks.let_go = Some(false));
+        }
+
+        /// Whether the merge has gone past its hold (told merged or failed),
+        /// within `within`.
+        pub fn done(&self, within: Duration) -> bool {
+            self.until(within, |marks| marks.done)
+        }
+
+        /// Waits for the test's word: whether to go on. Bounded only so that
+        /// a test that says nothing does not hold the merge for good; a hold
+        /// dropped by its test lets the merge go on.
+        pub(super) fn went_on(&self) -> bool {
+            self.set(|marks| marks.reached = true);
+            let said = self.until(Duration::from_secs(3600), |marks| marks.let_go.is_some());
+            let go = !said
+                || self
+                    .marks
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .let_go
+                    .unwrap_or(true);
+            self.set(|marks| marks.done = true);
+            go
+        }
+    }
+
+    /// Hands the merge on when the test lets go of the hold without a word:
+    /// a test that fails half way does not hold the merge for the hour.
+    pub struct Hold(Arc<Held>);
+
+    impl std::ops::Deref for Hold {
+        type Target = Held;
+        fn deref(&self) -> &Held {
+            &self.0
+        }
+    }
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            let mut marks = self.0.marks.lock().unwrap_or_else(PoisonError::into_inner);
+            if marks.let_go.is_none() {
+                marks.let_go = Some(true);
+            }
+            drop(marks);
+            self.0.changed.notify_all();
+            HELD.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(_, held)| !Arc::ptr_eq(held, &self.0));
+        }
+    }
+
+    static HELD: Mutex<Vec<(String, Arc<Held>)>> = Mutex::new(Vec::new());
+
+    /// The next merge of `volume` waits before it is told merged, until the
+    /// hold answered here says go on or fail, or is dropped.
+    pub fn hold(volume: &str) -> Hold {
+        let held = Arc::new(Held::default());
+        HELD.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((volume.to_owned(), Arc::clone(&held)));
+        Hold(held)
+    }
+
+    /// The hold of `volume`'s merge, taken off the list: each holds one.
+    pub(super) fn reached(volume: &str) -> Option<Arc<Held>> {
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = held.iter().position(|(of, _)| of == volume)?;
+        Some(held.remove(at).1)
+    }
 }
