@@ -286,6 +286,132 @@ fn read_msrs(vcpu: &VcpuFd, indices: &[u32]) -> anyhow::Result<Vec<kvm_msr_entry
     Ok(read)
 }
 
+/// KVM_GET_REG_LIST, _IOWR(KVMIO, 0xb0, struct kvm_reg_list), which
+/// kvm-ioctls gives on arm64 and riscv only: on x86-64 it names the
+/// registers of their own KVM keeps for a processor beside its other state,
+/// read and set one by one (KVM_GET_ONE_REG, KVM_SET_ONE_REG). From Linux
+/// 6.18 that is the pointer of a shadow stack, for a processor shown shadow
+/// stacks; before, a KVM has no such list on x86-64 and names none.
+const GET_REG_LIST: libc::c_ulong = 0xc008_aeb0;
+/// The most registers of their own a processor is asked for: KVM names one.
+const MOST_REGISTERS: usize = 64;
+/// KVM_REG_GUEST_SSP as KVM_X86_REG_KVM gives it: KVM_REG_X86, of KVM's own
+/// registers (type 3), 64 bits, number 0.
+pub(super) const SHADOW_STACK_POINTER: u64 =
+    kvm_bindings::KVM_REG_X86 | (3 << 32) | kvm_bindings::KVM_REG_SIZE_U64;
+/// The MSRs of control-flow enforcement: U_CET and S_CET, which both
+/// shadow stacks and indirect-branch tracking keep, then each privilege
+/// level's shadow stack pointer and the interrupt's table of them.
+const U_CET: u32 = 0x6a0;
+const S_CET: u32 = 0x6a2;
+const SHADOW_STACK_MSRS: [u32; 5] = [0x6a4, 0x6a5, 0x6a6, 0x6a7, 0x6a8];
+
+#[repr(C)]
+struct RegisterList {
+    n: u64,
+    reg: [u64; MOST_REGISTERS],
+}
+
+/// The registers of their own KVM names for `vcpu`: none on a KVM that has
+/// no such list on x86-64.
+fn named_registers(vcpu: &VcpuFd) -> anyhow::Result<Vec<u64>> {
+    let mut list = RegisterList {
+        n: MOST_REGISTERS as u64,
+        reg: [0; MOST_REGISTERS],
+    };
+    // SAFETY: the list has room for `n` registers, as KVM_GET_REG_LIST is
+    // told, and KVM writes no more than that.
+    let done = unsafe {
+        libc::ioctl(
+            std::os::fd::AsRawFd::as_raw_fd(vcpu),
+            GET_REG_LIST,
+            &raw mut list,
+        )
+    };
+    if done < 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::EINVAL | libc::ENOTTY) => Ok(Vec::new()),
+            _ => Err(error).context("cannot list a processor's registers of their own"),
+        };
+    }
+    let named = usize::try_from(list.n)
+        .unwrap_or(MOST_REGISTERS)
+        .min(MOST_REGISTERS);
+    Ok(list.reg[..named].to_vec())
+}
+
+/// The bytes register `id` takes, as its id says.
+fn register_size(id: u64) -> usize {
+    1 << ((id & kvm_bindings::KVM_REG_SIZE_MASK) >> kvm_bindings::KVM_REG_SIZE_SHIFT)
+}
+
+/// Every register of its own KVM names for `vcpu`, as KVM_GET_ONE_REG reads
+/// it: the state's registers, as an arm64 processor's are.
+fn read_registers(vcpu: &VcpuFd) -> anyhow::Result<Vec<saved::Register>> {
+    named_registers(vcpu)?
+        .into_iter()
+        .map(|id| {
+            let mut value = vec![0; register_size(id)];
+            vcpu.get_one_reg(id, &mut value)
+                .with_context(|| format!("cannot read a processor's register {id:#x}"))?;
+            Ok(saved::Register { id, value })
+        })
+        .collect()
+}
+
+/// What of a processor's features this host carries in a machine's state:
+/// a machine is shown a feature only when all its state is carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Carried {
+    /// Shadow stacks: their pointer (a register of KVM's own), U_CET, S_CET,
+    /// every privilege level's pointer and their table.
+    pub shadow_stacks: bool,
+    /// Indirect-branch tracking: U_CET and S_CET.
+    pub indirect_branches: bool,
+}
+
+impl Carried {
+    /// What a host carries whose processors' states hold the MSRs `msrs`
+    /// and the registers of their own `registers`.
+    pub(super) fn of(msrs: &[u32], registers: &[u64]) -> Self {
+        let both = msrs.contains(&U_CET) && msrs.contains(&S_CET);
+        Self {
+            shadow_stacks: both
+                && SHADOW_STACK_MSRS.iter().all(|msr| msrs.contains(msr))
+                && registers.contains(&SHADOW_STACK_POINTER),
+            indirect_branches: both,
+        }
+    }
+}
+
+/// What this host carries, read once, as the MSRs a state carries are
+/// ([`msrs_carried`]): on a processor of a machine of its own shown all this
+/// host has. Nothing when that fails, and then no such feature is shown.
+pub fn carried() -> Carried {
+    static CARRIED: std::sync::OnceLock<Carried> = std::sync::OnceLock::new();
+    *CARRIED.get_or_init(|| match registers_carried() {
+        Ok(registers) => Carried::of(&msrs_carried(), &registers),
+        Err(error) => {
+            tracing::warn!("the registers a machine's state carries here are not known: no feature that keeps one is shown: {error:#}");
+            Carried::of(&msrs_carried(), &[])
+        }
+    })
+}
+
+fn registers_carried() -> anyhow::Result<Vec<u64>> {
+    let kvm = Kvm::new()?;
+    let host = Host::new(&kvm)?;
+    let vm = kvm.create_vm()?;
+    vm.create_irq_chip()?;
+    let vcpu = vm.create_vcpu(0)?;
+    vcpu.set_cpuid2(&host.cpuid)?;
+    Ok(read_registers(&vcpu)?
+        .into_iter()
+        .map(|register| register.id)
+        .collect())
+}
+
 pub fn save_processor(vcpu: &VcpuFd, host: &Host) -> anyhow::Result<saved::Processor> {
     save_processor_as(vcpu, host, crate::vm::InSmm::Refused).map(|(processor, _)| processor)
 }
@@ -299,7 +425,7 @@ pub fn save_processor_as(
     in_smm: crate::vm::InSmm,
 ) -> anyhow::Result<(saved::Processor, bool)> {
     let mut last = std::time::Instant::now();
-    let mut took = Vec::with_capacity(11);
+    let mut took = Vec::with_capacity(12);
     let mut step = |name: &'static str| {
         took.push(format!("{name}={}", last.elapsed().as_micros()));
         last = std::time::Instant::now();
@@ -324,6 +450,8 @@ pub fn save_processor_as(
     step("cpuid");
     let msrs = read_msrs(vcpu, &host.msrs)?;
     step("msrs");
+    let registers = read_registers(vcpu)?;
+    step("registers");
     let mut events = vcpu.get_vcpu_events()?;
     nmi_cut_short(&mut events);
     step("events");
@@ -375,7 +503,7 @@ pub fn save_processor_as(
                 .collect(),
             events: bytes(&events),
             tsc_khz,
-            registers: Vec::new(),
+            registers,
             nested,
         },
         without,
@@ -743,6 +871,27 @@ pub fn restore_processor(
         }
     }
     set_nested_state(vcpu, saved, host)?;
+    // KVM takes the pointer of a shadow stack only from a processor whose
+    // CPUID shows shadow stacks, set above; it checks it against the host's
+    // widest addresses, not the machine's, so it needs nothing else set
+    // first, and nothing set after writes it.
+    for register in &saved.registers {
+        vcpu.set_one_reg(register.id, &register.value)
+            .with_context(|| {
+                format!(
+                    "this host does not take the machine's register {:#x}",
+                    register.id
+                )
+            })?;
+    }
+    if saved.registers.is_empty() && cpu::shows_shadow_stacks(&entries) {
+        // A state of a build before kept no pointer: carried on as that
+        // build carried it on, with the pointer at 0, so that the machine
+        // has its memory back.
+        tracing::warn!(
+            "the machine's state is of a build that kept no shadow stack pointer: it is carried on with that pointer at 0, as that build carried it on"
+        );
+    }
     let mut events: kvm_vcpu_events = read(&saved.events, "pending events")?;
     nmi_cut_short(&mut events);
     vcpu.set_vcpu_events(&events)
@@ -2806,5 +2955,121 @@ mod tests {
         println!("{} MSRs carried of {} listed", carried.len(), here.len());
         assert!(!carried.is_empty());
         assert!(carried.iter().all(|msr| here.contains(msr)));
+    }
+
+    /// What this host carries decides from the MSRs a state carries and its
+    /// registers of their own: shadow stacks need their pointer and all
+    /// their MSRs, indirect-branch tracking U_CET and S_CET.
+    #[test]
+    fn shadow_stacks_are_carried_only_with_their_pointer_and_their_msrs() {
+        let all = [U_CET, S_CET, 0x6a4, 0x6a5, 0x6a6, 0x6a7, 0x6a8, 0x10];
+        assert_eq!(
+            Carried::of(&all, &[SHADOW_STACK_POINTER]),
+            Carried {
+                shadow_stacks: true,
+                indirect_branches: true
+            }
+        );
+        assert_eq!(
+            Carried::of(&all, &[]),
+            Carried {
+                shadow_stacks: false,
+                indirect_branches: true
+            },
+            "no pointer: no shadow stacks"
+        );
+        assert_eq!(
+            Carried::of(&[U_CET, S_CET], &[SHADOW_STACK_POINTER]),
+            Carried {
+                shadow_stacks: false,
+                indirect_branches: true
+            },
+            "no pointer of each privilege level"
+        );
+        assert_eq!(
+            Carried::of(&[0x10], &[SHADOW_STACK_POINTER]),
+            Carried {
+                shadow_stacks: false,
+                indirect_branches: false
+            }
+        );
+        assert_eq!(register_size(SHADOW_STACK_POINTER), 8);
+    }
+
+    /// The processor, of a machine of its own, of a host whose KVM shows
+    /// shadow stacks to a machine; none, said, where it does not.
+    fn shadow_stacked(kvm: &Kvm) -> Option<(VmFd, VcpuFd)> {
+        let cpuid = cpu::cpuid(kvm, 0, 1).expect("this host's CPUID");
+        if !cpu::shows_shadow_stacks(cpuid.as_slice()) {
+            crate::lacking::lacks(
+                "this host's KVM shows a machine no shadow stacks (it has none, or keeps no pointer of them as a register of its own, before Linux 6.18): nothing to carry",
+            );
+            return None;
+        }
+        let vm = kvm.create_vm().expect("a VM");
+        super::super::create(&vm, crate::fitting::InterruptController::GicV3, 1)
+            .expect("its interrupt controllers");
+        let vcpu = vm.create_vcpu(0).expect("processor 0");
+        vcpu.set_cpuid2(&cpuid).expect("KVM takes it");
+        Some((vm, vcpu))
+    }
+
+    fn pointer(vcpu: &VcpuFd) -> u64 {
+        let mut value = [0; 8];
+        vcpu.get_one_reg(SHADOW_STACK_POINTER, &mut value)
+            .expect("its shadow stack pointer reads");
+        u64::from_le_bytes(value)
+    }
+
+    /// On KVM with shadow stacks: a processor's shadow stack pointer is in
+    /// its saved state, and set back as it was at the restore (public 3274:
+    /// it was left at 0, and the machine's next checked return faulted).
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn on_kvm_a_shadow_stack_pointer_is_saved_and_set_back() {
+        let kvm = Kvm::new().expect("KVM");
+        let host = Host::new(&kvm).expect("this host");
+        let Some((_saving, first)) = shadow_stacked(&kvm) else {
+            return;
+        };
+        let at: u64 = 0x7fff_f000;
+        first
+            .set_one_reg(SHADOW_STACK_POINTER, &at.to_le_bytes())
+            .expect("KVM takes a pointer");
+        let saved = save_processor(&first, &host).expect("processor 0 is saved");
+        assert!(
+            saved
+                .registers
+                .iter()
+                .any(|register| register.id == SHADOW_STACK_POINTER
+                    && register.value == at.to_le_bytes()),
+            "the state holds the pointer: {:?}",
+            saved.registers
+        );
+        let Some((_restoring, zero)) = shadow_stacked(&kvm) else {
+            return;
+        };
+        restore_processor(&zero, &saved, &host).expect("restored");
+        assert_eq!(pointer(&zero), at, "set back as it was");
+    }
+
+    /// On KVM with shadow stacks: a state of a build before, which kept no
+    /// pointer, is carried on all the same, with the pointer at 0, as that
+    /// build carried it on.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn on_kvm_a_state_of_a_build_before_without_the_pointer_is_carried_on() {
+        let kvm = Kvm::new().expect("KVM");
+        let host = Host::new(&kvm).expect("this host");
+        let Some((_saving, first)) = shadow_stacked(&kvm) else {
+            return;
+        };
+        let mut saved = save_processor(&first, &host).expect("processor 0 is saved");
+        saved.registers.clear();
+        let Some((_restoring, zero)) = shadow_stacked(&kvm) else {
+            return;
+        };
+        restore_processor(&zero, &saved, &host).expect("carried on");
+        assert_eq!(pointer(&zero), 0);
     }
 }

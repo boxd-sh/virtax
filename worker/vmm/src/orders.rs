@@ -149,11 +149,13 @@ async fn msrs_asked(asked: bool, read: impl FnOnce() -> Vec<u32> + Send + 'stati
 /// VMX, the VMX capabilities of this host by value; nothing else gains them.
 /// Says, with how a running machine is built, the MSRs its state carries,
 /// its VMX capabilities where it is shown VMX, and the newest version its
-/// state may be saved in: 2 once its processors were `seen` to hold a
-/// hypervisor it runs itself, 1 otherwise. That one is decided by what was
-/// seen, not by what it is shown: nearly every x86-64 machine of a host with
-/// nesting on is shown VMX or SVM, and only those that use it hold anything
-/// a vmm of a build before could not take.
+/// state may be saved in: 3 where it is shown shadow stacks, whose pointer
+/// its guest may set at any moment and the state then holds; else 2 once its
+/// processors were `seen` to hold a hypervisor it runs itself, 1 otherwise.
+/// The hypervisor's is decided by what was seen, not by what it is shown:
+/// nearly every x86-64 machine of a host with nesting on is shown VMX or SVM,
+/// and only those that use it hold anything a vmm of a build before could
+/// not take.
 fn with_msrs(answered: &mut proto::HoldingAnswer, msrs: Vec<u32>, seen: bool) {
     if let Some(proto::holding_answer::Holding::Busy(busy)) = &mut answered.holding
         && let Some(built) = busy.built.as_mut()
@@ -167,7 +169,12 @@ fn with_msrs(answered: &mut proto::HoldingAnswer, msrs: Vec<u32>, seen: bool) {
         {
             built.vmx = crate::vm::arch::vmx_capabilities();
         }
-        built.saved_in = crate::saved::saved_in(seen);
+        built.saved_in = crate::saved::saved_in(
+            seen,
+            shown
+                .as_ref()
+                .is_some_and(crate::vm::arch::Shown::shows_shadow_stacks),
+        );
     }
 }
 

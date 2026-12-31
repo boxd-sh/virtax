@@ -50,6 +50,14 @@ impl Shown {
             .is_some_and(|bits| bits & (1 << 5) != 0)
     }
 
+    /// Whether the machine is shown shadow stacks (CPUID leaf 7, ECX bit 7):
+    /// its state then holds their pointer, a register of KVM's own.
+    pub fn shows_shadow_stacks(&self) -> bool {
+        self.0
+            .get(&(7, 0, Register::Ecx))
+            .is_some_and(|bits| bits & (1 << 7) != 0)
+    }
+
     /// All a host whose KVM supports `supported` can show a machine.
     pub fn of_host(supported: &CpuId) -> Self {
         let mut shown = BTreeMap::new();

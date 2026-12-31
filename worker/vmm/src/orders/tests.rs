@@ -966,6 +966,11 @@ fn a_machine_is_said_to_be_saved_in_the_version_with_its_hypervisor_once_one_was
         1,
         "shown VMX, never seen"
     );
+    assert_eq!(
+        saved_in("leaf 0x7.0 Ecx 0x80", false),
+        3,
+        "shown shadow stacks, whose pointer its state may hold"
+    );
     assert_eq!(saved_in("", true), 0, "built without processors yet");
 }
 
