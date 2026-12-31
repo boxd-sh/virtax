@@ -502,6 +502,10 @@ pub struct Heard {
     /// Whether the storage server said it takes Merge and Replace (rules
     /// 17): one of a build before is sent neither.
     pub merges: bool,
+    /// The merges the storage server said, with its sizes, that it holds
+    /// unfinished: volume, run and merged layer, each taken once to be
+    /// asked again or given up.
+    pub unfinished_merges: Vec<(VolumeName, Vec<LayerName>, LayerName)>,
     /// How far each layer or point's state ordered pinned is on this worker's
     /// own disk, as the storage server last told it on this link.
     pub pinned: BTreeMap<crate::state::AnyLayer, PinnedHere>,
@@ -645,6 +649,7 @@ impl Heard {
         self.keeps_pins = false;
         self.lets_go = false;
         self.merges = false;
+        self.unfinished_merges.clear();
         self.pinned.clear();
         self.deletes_given_back.clear();
     }
@@ -1132,6 +1137,20 @@ impl Hearing {
 
     pub fn read<T>(&self, look: impl FnOnce(&Heard) -> T) -> T {
         look(&self.heard.lock().expect("what was heard is not poisoned"))
+    }
+
+    /// Takes the merges the storage server said it holds unfinished on
+    /// `volumes`: each is taken once a conversation.
+    pub fn take_unfinished(
+        &self,
+        volumes: &[VolumeName],
+    ) -> Vec<(VolumeName, Vec<LayerName>, LayerName)> {
+        let mut heard = self.heard.lock().expect("what was heard is not poisoned");
+        let (taken, left) = std::mem::take(&mut heard.unfinished_merges)
+            .into_iter()
+            .partition(|(volume, ..)| volumes.contains(volume));
+        heard.unfinished_merges = left;
+        taken
     }
 
     pub fn failure(&self, of: &dyn Fn(&Order) -> bool) -> Option<(Order, String)> {
@@ -2112,6 +2131,21 @@ async fn hear<C: Cluster>(
                         heard.keeps_pins = sizes.keeps_pins;
                         heard.lets_go = sizes.lets_go;
                         heard.merges = sizes.merges;
+                        heard.unfinished_merges = sizes
+                            .unfinished_merges
+                            .iter()
+                            .map(|unfinished| {
+                                (
+                                    VolumeName::from(unfinished.volume.as_str()),
+                                    unfinished
+                                        .run
+                                        .iter()
+                                        .map(|layer| LayerName::from(layer.as_str()))
+                                        .collect(),
+                                    LayerName::from(unfinished.into.as_str()),
+                                )
+                            })
+                            .collect();
                         heard.deletes_given_back = sizes
                             .pools
                             .iter()

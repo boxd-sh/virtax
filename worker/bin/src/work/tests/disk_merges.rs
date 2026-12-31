@@ -180,3 +180,169 @@ async fn before_rules_17_or_from_a_storage_server_that_does_not_merge_nothing_is
         bench.end().await;
     }
 }
+
+fn forgets(bench: &Bench, into: &str) -> bool {
+    bench
+        .here
+        .lock()
+        .unwrap()
+        .forgotten
+        .contains(&wire::AnyLayer {
+            kind: Some(wire::any_layer::Kind::Disk(into.to_owned())),
+        })
+}
+
+fn the_merge() -> (String, Vec<String>, String) {
+    let run = [LayerName::from("m.root.a"), LayerName::from("m.root.b")];
+    (
+        String::from("m.root"),
+        run.iter().map(|layer| layer.0.clone()).collect(),
+        crate::work::disk_merges::into_of(&VolumeName::from("m.root"), &run).0,
+    )
+}
+
+fn unfinished(volume: &str, run: &[String], into: &str) -> wire::UnfinishedMerge {
+    wire::UnfinishedMerge {
+        volume: volume.to_owned(),
+        run: run.to_vec(),
+        into: into.to_owned(),
+    }
+}
+
+/// A merge the storage server failed is given up by an OrderForget of its
+/// layer, its loan ends, and the disk is not merged again a while.
+#[tokio::test]
+async fn a_merge_the_storage_server_failed_is_forgotten_and_not_ordered_again_at_once() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        let mut here = here.lock().unwrap();
+        here.merges = true;
+        here.fails_merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.local.change(two_small_frozen).unwrap();
+    let (_, _, into) = the_merge();
+    eventually("the merged layer is forgotten", || forgets(&bench, &into)).await;
+    eventually("its loan ends", || bench.local.state().merging.is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        bench.here.lock().unwrap().merged.len(),
+        1,
+        "a failed merge is not ordered again at once"
+    );
+    bench.end().await;
+}
+
+/// A merge the storage server holds unfinished, of the very run the decider
+/// wants, is asked again under its own name as a conversation opens: never
+/// forgotten.
+#[tokio::test]
+async fn an_unfinished_merge_of_the_run_wanted_is_asked_again_under_its_name() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        here.lock().unwrap().merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    let (volume, run, into) = the_merge();
+    let conversations = bench.shared.parts.link.heard.conversations();
+    bench.here.lock().unwrap().unfinished = vec![unfinished(&volume, &run, &into)];
+    bench.local.change(two_small_frozen).unwrap();
+    restart_storage(&bench.here);
+    eventually("a new conversation", || {
+        bench.shared.parts.link.heard.conversations() > conversations
+    })
+    .await;
+    eventually("the record takes the merged layer", || {
+        bench.local.state().volumes[&VolumeName::from("m.root")].frozen
+            == [LayerName::from(into.as_str())]
+    })
+    .await;
+    assert!(
+        bench
+            .here
+            .lock()
+            .unwrap()
+            .merged
+            .iter()
+            .all(|(_, _, ordered)| *ordered == into),
+        "only the merge it holds, under its name"
+    );
+    assert!(
+        !forgets(&bench, &into),
+        "a merge asked again is not forgotten"
+    );
+    bench.end().await;
+}
+
+/// A merge the storage server holds unfinished of a run the decider does
+/// not want is given up by an OrderForget of its layer.
+#[tokio::test]
+async fn an_unfinished_merge_of_a_run_not_wanted_is_forgotten() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        let mut here = here.lock().unwrap();
+        here.merges = true;
+        here.unfinished = vec![unfinished(
+            "m.root",
+            &[String::from("m.root.x"), String::from("m.root.y")],
+            "m.root.unwanted",
+        )];
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    eventually("the unwanted merge is forgotten", || {
+        forgets(&bench, "m.root.unwanted")
+    })
+    .await;
+    assert!(
+        bench.here.lock().unwrap().merged.is_empty(),
+        "nothing is asked again"
+    );
+    bench.end().await;
+}
+
+/// This worker's own merge, cut by the storage server starting again, is
+/// given again by the link and never forgotten, though the server names it
+/// unfinished.
+#[tokio::test]
+async fn its_own_merge_cut_by_a_restart_is_given_again_and_never_forgotten() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        let mut here = here.lock().unwrap();
+        here.merges = true;
+        here.holds_merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.local.change(two_small_frozen).unwrap();
+    eventually("a merge is ordered", || {
+        !bench.here.lock().unwrap().merged.is_empty()
+    })
+    .await;
+    let (volume, run, into) = the_merge();
+    let conversations = bench.shared.parts.link.heard.conversations();
+    bench.here.lock().unwrap().unfinished = vec![unfinished(&volume, &run, &into)];
+    restart_storage(&bench.here);
+    eventually("the merge is given again on the new conversation", || {
+        bench.shared.parts.link.heard.conversations() > conversations
+            && bench.here.lock().unwrap().merged.len() >= 2
+    })
+    .await;
+    // A tick of the machine's passes, which takes what the new conversation
+    // said.
+    tokio::time::sleep(crate::work::TICK + Duration::from_secs(1)).await;
+    assert!(
+        !forgets(&bench, &into),
+        "its own merge held is not forgotten"
+    );
+    bench.here.lock().unwrap().holds_merges = false;
+    restart_storage(&bench.here);
+    assert!(!forgets(&bench, &into), "its own merge is not forgotten");
+    bench.end().await;
+}

@@ -1347,6 +1347,9 @@ struct Shared<C, P> {
     disk_merges: Mutex<BTreeMap<VolumeName, (Vec<LayerName>, LayerName)>>,
     /// The disks said to wait for room for a merge, said once each.
     disk_merges_wait: Mutex<BTreeSet<VolumeName>>,
+    /// The disks whose merge the storage server failed, and since when: not
+    /// merged again until MERGE_AGAIN has passed.
+    disk_merges_failed: Mutex<BTreeMap<VolumeName, Instant>>,
     /// Each region left over that the last listing did not name: one the
     /// next listing leaves out too is taken as gone, never removed by name.
     left_unlisted: Mutex<BTreeSet<(MachineId, RegionName)>>,
@@ -4553,6 +4556,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 merge_failed: Mutex::default(),
                 disk_merges: Mutex::default(),
                 disk_merges_wait: Mutex::default(),
+                disk_merges_failed: Mutex::default(),
                 left_unlisted: Mutex::default(),
                 receiving: tokio::sync::Mutex::default(),
                 arrivals: Mutex::default(),
@@ -11013,27 +11017,55 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             })
             .collect();
         self.replace_merged(state, &volumes);
+        let taken = |volume: &VolumeName, into: &LayerName| {
+            state.replaced.contains_key(into)
+                || state
+                    .volumes
+                    .get(volume)
+                    .is_some_and(|found| found.frozen.contains(into))
+        };
+        // A merge the storage server failed is given up, and its disk left a
+        // while.
+        while let Some((Order::Merge { volume, into, .. }, why)) = self
+            .parts
+            .link
+            .heard
+            .failure(&|order| matches!(order, Order::Merge { .. }))
         {
-            // What the record took, or no longer has as it was, is no more
-            // under way, and its layer lent no more.
+            tracing::warn!(%volume, %into, %why, "a merge of a disk's frozen layers failed: it is given up");
+            lock(&self.disk_merges).remove(&volume);
+            lock(&self.disk_merges_failed).insert(volume.clone(), Instant::now());
+            match taken(&volume, &into) {
+                true => self.parts.cluster.merge_over(&into),
+                false => self.give_up_merge(&volume, &into),
+            }
+        }
+        {
+            // What the record took is no more under way, and its layer lent
+            // no more; what no longer lies in its chain as it was is given
+            // up.
             let mut over = Vec::new();
             lock(&self.disk_merges).retain(|volume, (run, into)| {
-                let on = state.volumes.get(volume).is_some_and(|found| {
-                    !found.frozen.contains(into)
-                        && found
+                let on = !taken(volume, into)
+                    && state.volumes.get(volume).is_some_and(|found| {
+                        found
                             .frozen
                             .windows(run.len())
                             .any(|stretch| stretch == run.as_slice())
-                });
+                    });
                 if !on {
-                    over.push(into.clone());
+                    over.push((volume.clone(), into.clone()));
                 }
                 on
             });
-            for into in over {
-                self.parts.cluster.merge_over(&into);
+            for (volume, into) in over {
+                match taken(&volume, &into) {
+                    true => self.parts.cluster.merge_over(&into),
+                    false => self.give_up_merge(&volume, &into),
+                }
             }
         }
+        lock(&self.disk_merges_failed).retain(|_, since| since.elapsed() < MERGE_AGAIN);
         // Not while it is held still, moves or has a point being taken: the
         // record refuses then, and nothing is made for nothing.
         let busy = machine.moving.is_some()
@@ -11061,7 +11093,42 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             kept: state.kept(&node),
         };
         let namers = std::cell::OnceCell::new();
+        // The merges the storage server holds unfinished, as a conversation
+        // opens: asked again under the same name when the decider wants that
+        // very run, else given up. One the record took is the swap's.
+        for (volume, run, into) in self.parts.link.heard.take_unfinished(&volumes) {
+            if taken(&volume, &into) {
+                continue;
+            }
+            let wanted = matches!(
+                disk_merges::chosen(state, &namers, &volume, &pinned, room),
+                disk_merges::Choice::Merge(merge) if merge.run == run
+            );
+            let mut under_way = lock(&self.disk_merges);
+            // This worker's own merge, cut by the server's start: the link
+            // gives the very order again.
+            if under_way.get(&volume) == Some(&(run.clone(), into.clone())) {
+                continue;
+            }
+            let lent = wanted
+                && !under_way.contains_key(&volume)
+                && self.parts.cluster.merging(&into, &run).is_ok();
+            match lent {
+                true => {
+                    tracing::info!(%volume, %into, layers = run.len(), "a merge the storage server holds unfinished is asked again");
+                    under_way.insert(volume.clone(), (run.clone(), into.clone()));
+                    self.parts.link.order(Order::Merge { volume, run, into });
+                }
+                false => {
+                    drop(under_way);
+                    self.give_up_merge(&volume, &into);
+                }
+            }
+        }
         for volume in volumes {
+            if lock(&self.disk_merges_failed).contains_key(&volume) {
+                continue;
+            }
             let mut under_way = lock(&self.disk_merges);
             if under_way.contains_key(&volume) || under_way.len() >= disk_merges::AT_ONCE {
                 continue;
@@ -11101,6 +11168,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 disk_merges::Choice::Nothing => {}
             }
         }
+    }
+
+    /// Gives up the merge into `into` on `volume`, which the record never
+    /// took: the storage server gives back every place held for it.
+    fn give_up_merge(&self, volume: &VolumeName, into: &LayerName) {
+        tracing::info!(%volume, %into, "a merge of a disk's frozen layers the record never took is given up");
+        self.parts.cluster.merge_over(into);
+        self.parts
+            .link
+            .order(Order::Forget(vec![LocalLayer::Disk(into.clone())]));
     }
 
     /// Orders the merged layer in the run's place here for each merge the
