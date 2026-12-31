@@ -67,7 +67,7 @@ pub struct Layer {
     pub name: LayerName,
     pub tag: u64,
     pub store: Arc<LayerStore>,
-    map: RwLock<ExtentMap>,
+    pub(in crate::engine) map: RwLock<ExtentMap>,
     log: Mutex<Log>,
     /// The log's tail with no place, as the last append or look left it: for
     /// a look that finds the log held (see `Layer::unplaced_tail_seen`).
@@ -200,6 +200,10 @@ pub struct Layer {
     /// Every place the layer is made of once it is whole, when this storage
     /// server knows them all.
     whole_places: Mutex<Option<Vec<(PoolName, u64)>>>,
+    /// Whether the layer is a merge's: made whole here from frozen layers of
+    /// a volume to take their place, its whole told by the merge as it
+    /// merged (rules 17), never on its own.
+    merged: std::sync::atomic::AtomicBool,
     /// Held for as long as a sync of the copy runs: a sync that finds
     /// nothing left to sync waits for one under way to end, so that what
     /// either took up is on the disk once it answers.
@@ -861,6 +865,7 @@ impl Layer {
             queued: Mutex::new(Vec::new()),
             knows_all: std::sync::atomic::AtomicBool::new(false),
             whole_places: Mutex::new(None),
+            merged: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -871,6 +876,17 @@ impl Layer {
     pub fn began_here(&self) {
         self.knows_all
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Says that the layer is a merge's, its whole told by the merge.
+    pub(super) fn made_by_merge(&self) {
+        self.merged
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the layer is a merge's.
+    pub(super) fn is_merged(&self) -> bool {
+        self.merged.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Every place of the layer, whole, when this storage server knows them
@@ -6692,11 +6708,16 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     let _ = shared.spawn(format!("virtax-safe-{}", layer.name), move || {
         made_safe_behind(&syncing, end);
     });
-    shared.tell(Told::Whole { layer: any, of });
+    // A merge's layer is told by its merge, with the layers it takes the
+    // place of: whole on its own it would be a layer no chain names.
+    let merged = layer.is_merged();
+    if !merged {
+        shared.tell(Told::Whole { layer: any, of });
+    }
     layer.log().phase = Phase::Whole;
     // Made whole holding nothing: said so, for the record to take it out of
     // its chains (rules 10).
-    if extents == 0 {
+    if extents == 0 && !merged {
         shared.say_empty(&layer.name);
     }
     layer.changed.notify_all();

@@ -1,0 +1,513 @@
+//! From rules 17: a run of a volume's frozen layers that lie one on the
+//! other merged into one frozen layer, made from what the pool holds of
+//! them, and that layer put in their place in the volume's chain here once
+//! the record has it so.
+//!
+//! The merged layer holds, for each sector, what the highest layer of the
+//! run that wrote it holds: its data, or zeros where that layer zeroed it,
+//! so that what the run masks below it stays masked. It is written as an
+//! import writes a layer, a fresh one pushed until whole, behind the
+//! machine: nothing of it touches the volume's live layer or waits on what
+//! the machine writes. It is told merged, with every place it is made of,
+//! never whole on its own.
+//!
+//! The swap is the record's: once the worker hears the record put the
+//! merged layer in the run's place, the chain here is replaced, a read under
+//! way ending on the layers it began on, and once no read holds them any
+//! more it is told replaced: the worker says it reads them no more, and the
+//! record frees their places once every reader has.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use super::SECTOR;
+use super::cluster::{LayerName, PoolName, Told, VolumeName};
+use super::disk::{Chain, Disk};
+use super::engine::Engine;
+use super::layer::{Layer, Phase, Write, push};
+use super::{EngineError, cluster::Asking};
+
+/// The most a merge reads of its run at once.
+const STEP: u64 = 4 << 20;
+
+/// How often a swap looks whether a read still holds the layers it
+/// replaced, and how often it says that one still does.
+const LOOK: Duration = Duration::from_millis(20);
+const SAY_AFTER: Duration = Duration::from_secs(60);
+
+/// What the run holds at a stretch of sectors: data, read through the run,
+/// or zeros its highest layer there wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    Data,
+    Zero,
+}
+
+/// The stretches of sectors the layers of a run hold, bottom to top, each
+/// with what the highest of them that wrote it holds: start to (end, holds),
+/// never overlapping.
+pub(super) fn overlay(
+    layers: impl IntoIterator<Item = Vec<super::format::Extent>>,
+) -> BTreeMap<u64, (u64, bool)> {
+    let mut held: BTreeMap<u64, (u64, Holds)> = BTreeMap::new();
+    for extents in layers {
+        for extent in extents {
+            let (from, to) = (extent.sector, extent.sector + extent.sectors);
+            if from == to {
+                continue;
+            }
+            // What lies under the new stretch is cut away: the pieces of it
+            // before `from` and after `to` stay.
+            let under: Vec<(u64, (u64, Holds))> = held
+                .range(from..to)
+                .map(|(start, value)| (*start, *value))
+                .collect();
+            let reaches_back = held
+                .range(..from)
+                .next_back()
+                .filter(|(_, (end, _))| *end > from)
+                .map(|(start, value)| (*start, *value));
+            for (start, (end, holds)) in under {
+                held.remove(&start);
+                if end > to {
+                    held.insert(to, (end, holds));
+                }
+            }
+            if let Some((start, (end, holds))) = reaches_back {
+                held.insert(start, (from, holds));
+                if end > to {
+                    held.insert(to, (end, holds));
+                }
+            }
+            let holds = match extent.place {
+                Some(_) => Holds::Data,
+                None => Holds::Zero,
+            };
+            held.insert(from, (to, holds));
+        }
+    }
+    held.into_iter()
+        .map(|(start, (end, holds))| (start, (end, holds == Holds::Zero)))
+        .collect()
+}
+
+impl Engine {
+    /// Merges `run`, frozen layers of `volume` that lie one on the other in
+    /// its chain here, bottom to top, into the new frozen layer `into`, made
+    /// from what the pool holds of them and whole in the pool, then tells it
+    /// merged with every place it is made of. Refused, nothing made, when
+    /// the volume is not open here, the run is fewer than two layers, does
+    /// not lie in its chain as given, or one of it is not whole; `into` one
+    /// already open here and merged is told again, so that an order given
+    /// again is answered the same. Answers the places of `into`.
+    pub fn merge(
+        &self,
+        volume: &VolumeName,
+        run: &[LayerName],
+        into: &LayerName,
+    ) -> Result<Vec<(PoolName, u64)>, EngineError> {
+        let started = Instant::now();
+        if let Some(made) = self.known(into) {
+            let places = made
+                .whole_places()
+                .filter(|_| made.is_merged() && made.phase() == Phase::Whole)
+                .ok_or_else(|| {
+                    EngineError::Invalid(format!(
+                        "layer {into} is already a layer on this worker and is no merge made whole here"
+                    ))
+                })?;
+            self.shared.tell(Told::Merged {
+                volume: volume.clone(),
+                run: run.to_vec(),
+                into: into.clone(),
+                places: places.clone(),
+            });
+            return Ok(places);
+        }
+        let disk = self
+            .disk(volume)
+            .ok_or_else(|| EngineError::NotWarm(volume.clone()))?;
+        let layers = run_in(&disk.chain(), volume, run)?;
+        if layers.iter().any(|layer| layer.phase() != Phase::Whole) {
+            return Err(EngineError::Invalid(format!(
+                "a layer of the run {run:?} of volume {volume} is not whole here: it is not merged"
+            )));
+        }
+        let mut maps = Vec::new();
+        for layer in &layers {
+            maps.push(layer.map.read().map(|map| map.extents()).map_err(|_| {
+                EngineError::Invalid(format!(
+                    "layer {}'s map was left half changed by a thread that panicked: the run is not merged",
+                    layer.name
+                ))
+            })?);
+        }
+        let stretches = overlay(maps);
+        let source = Disk::new(
+            volume.clone(),
+            disk.size(),
+            Chain::new(None, layers.clone()),
+        );
+        let fresh = self.fresh_layer(into)?;
+        fresh.made_by_merge();
+        let mut buffer = Vec::new();
+        let mut data = 0u64;
+        for (start, (end, zero)) in stretches {
+            if zero {
+                fresh
+                    .append(&[Write::Zero {
+                        sector: start,
+                        sectors: end - start,
+                    }])
+                    .map_err(|error| EngineError::Invalid(error.to_string()))?;
+                continue;
+            }
+            let mut at = start * SECTOR;
+            let to = end * SECTOR;
+            while at < to {
+                let len = (to - at).min(STEP);
+                buffer.resize(len as usize, 0);
+                source.read(at, &mut buffer).map_err(|error| {
+                    EngineError::Invalid(format!(
+                        "the run {run:?} of volume {volume} did not read back at {at}: {error}"
+                    ))
+                })?;
+                fresh
+                    .append(&[Write::Data {
+                        sector: at / SECTOR,
+                        data: &buffer,
+                    }])
+                    .map_err(|error| EngineError::Invalid(error.to_string()))?;
+                data += len;
+                at += len;
+            }
+        }
+        let end = fresh.seal();
+        let attempt = super::layer::freeze_begun(&fresh);
+        if let Err(error) = super::layer::frozen_at(&fresh, end, attempt) {
+            tracing::warn!(layer = %into, %error, "where a merged layer ends was not recorded on this worker's disk");
+        }
+        fresh.sealed();
+        fresh.push_began();
+        push(&self.shared, &fresh);
+        if fresh.phase() != Phase::Whole {
+            return Err(fresh
+                .failure()
+                .map_or(EngineError::Stopped, EngineError::Invalid));
+        }
+        let places = fresh.whole_places().ok_or_else(|| {
+            EngineError::Invalid(format!(
+                "the merged layer {into} is whole but its places are not known here"
+            ))
+        })?;
+        self.keep(&fresh);
+        tracing::info!(%volume, ?run, %into, data, places = places.len(), took = ?started.elapsed(), "frozen layers of a volume are merged into one, whole in the pool");
+        self.shared.tell(Told::Merged {
+            volume: volume.clone(),
+            run: run.to_vec(),
+            into: into.clone(),
+            places: places.clone(),
+        });
+        Ok(places)
+    }
+
+    /// Puts `into` in the place of `run` in `volume`'s chain here, as the
+    /// record has it, and tells it replaced once no read here holds the run:
+    /// a read under way ends on the layers it began on, and the layers of the
+    /// run that nothing here uses any more are then given up. `into` is the
+    /// merge made here, or opened from the places the record has for it.
+    ///
+    /// A volume not open here is told replaced at once, unless it is
+    /// followed here naming the run: the follow is let go of, to be made
+    /// again from the record, and told replaced once no read of it is under
+    /// way. A chain that has `into` already is told replaced at once, so
+    /// that an order given again, as after a restart, is answered the same;
+    /// while a swap of it still waits for a read, the order given again is
+    /// answered by that swap, once. Refused, nothing changed, when the chain
+    /// has the run neither as given nor replaced.
+    pub fn replace(
+        self: &Arc<Self>,
+        volume: &VolumeName,
+        run: &[LayerName],
+        into: &LayerName,
+    ) -> Result<(), EngineError> {
+        if self.swaps().contains(&(volume.clone(), into.clone())) {
+            return Ok(());
+        }
+        let Some(disk) = self.disk(volume) else {
+            match self.unfollow_chain(volume, run) {
+                Some(follow) => {
+                    tracing::info!(%volume, ?run, "a follow naming layers a merge replaced is let go of, to be made again from the record");
+                    return self.replaced_once_unread(volume, into, None, Some(follow), Vec::new());
+                }
+                None => {
+                    self.tell_replaced(volume, into);
+                    return Ok(());
+                }
+            }
+        };
+        let chain = disk.chain();
+        if chain.frozen.iter().any(|layer| layer.name == *into) {
+            self.tell_replaced(volume, into);
+            return Ok(());
+        }
+        let layers = run_in(&chain, volume, run)?;
+        let merged = match self.known(into) {
+            Some(merged) => merged,
+            None => {
+                let segments = match self.shared.cluster.disk_layer(into) {
+                    Ok(segments) => segments,
+                    Err(Asking::No(no)) => return Err(EngineError::Invalid(no.to_string())),
+                    Err(Asking::Unanswered(why)) => {
+                        return Err(EngineError::Invalid(format!(
+                            "the places of the merged layer {into} are not answered: {why}"
+                        )));
+                    }
+                };
+                self.open_frozen(into, &segments)?
+            }
+        };
+        if merged.phase() != Phase::Whole {
+            return Err(EngineError::Invalid(format!(
+                "the merged layer {into} is not whole here: volume {volume}'s chain is left as it is"
+            )));
+        }
+        let first = chain
+            .frozen
+            .iter()
+            .position(|layer| layer.name == run[0])
+            .unwrap_or_default();
+        let mut frozen: Vec<Arc<Layer>> = chain.frozen[..first].to_vec();
+        frozen.push(Arc::clone(&merged));
+        frozen.extend(chain.frozen[first + run.len()..].iter().cloned());
+        // From the same chain as it was read: a swap is a job of the volume's,
+        // after any freeze ordered before it and before any after.
+        let live = chain.live.clone();
+        let old = Arc::downgrade(&chain);
+        drop(chain);
+        disk.replace(Chain::new(live, frozen));
+        tracing::info!(%volume, ?run, %into, "a merged layer takes the place of the layers it was made of in a volume's chain, as the record has");
+        let follow = self.unfollow_chain(volume, run);
+        if follow.is_some() {
+            tracing::info!(%volume, ?run, "a follow naming layers a merge replaced is let go of, to be made again from the record");
+        }
+        self.replaced_once_unread(volume, into, Some(old), follow, layers)
+    }
+
+    fn swaps(&self) -> std::sync::MutexGuard<'_, BTreeSet<(VolumeName, LayerName)>> {
+        self.swapping
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn tell_replaced(&self, volume: &VolumeName, into: &LayerName) {
+        self.shared.tell(Told::Replaced {
+            volume: volume.clone(),
+            into: into.clone(),
+        });
+    }
+
+    /// Tells `volume` replaced by `into` once no read holds `old`, the chain
+    /// a swap replaced, nor `follow`, the follow it let go of: the layers of
+    /// the run and of the follow that nothing here uses any more are given
+    /// up first. A storage server that stops meanwhile tells nothing: the
+    /// order is given again once it is started again, and finds the chain
+    /// as the record has it.
+    fn replaced_once_unread(
+        self: &Arc<Self>,
+        volume: &VolumeName,
+        into: &LayerName,
+        old: Option<Weak<Chain>>,
+        follow: Option<super::engine::Unfollowed>,
+        mut layers: Vec<Arc<Layer>>,
+    ) -> Result<(), EngineError> {
+        let key = (volume.clone(), into.clone());
+        self.swaps().insert(key.clone());
+        if let Some(follow) = &follow {
+            layers.extend(follow.layers.iter().cloned());
+        }
+        let engine = Arc::downgrade(self);
+        let shared = Arc::clone(&self.shared);
+        let spawned = self
+            .shared
+            .spawn(format!("virtax-replaced-{into}"), move || {
+                let unread = until_unread(
+                    &|| {
+                        old.as_ref().is_some_and(|old| old.strong_count() > 0)
+                            || follow.as_ref().is_some_and(|follow| follow.read())
+                    },
+                    &|| shared.is_stopped(),
+                    &key.0,
+                    &key.1,
+                );
+                let Some(engine) = engine.upgrade() else {
+                    return;
+                };
+                if unread {
+                    if let Err(error) = engine.give_up_unused(&layers) {
+                        tracing::warn!(volume = %key.0, into = %key.1, %error, "the layers a merge replaced were not given up here");
+                    }
+                    engine.tell_replaced(&key.0, &key.1);
+                }
+                engine.swaps().remove(&key);
+            });
+        if !spawned {
+            self.swaps().remove(&(volume.clone(), into.clone()));
+            return Err(EngineError::Stopped);
+        }
+        Ok(())
+    }
+}
+
+impl Engine {
+    /// `volume`'s chain here, its live layer and its frozen ones bottom to
+    /// top, by name: for a test.
+    #[cfg(feature = "testing")]
+    pub fn chain_names(&self, volume: &VolumeName) -> Option<(Option<LayerName>, Vec<LayerName>)> {
+        let chain = self.disk(volume)?.chain();
+        Some((
+            chain.live.as_ref().map(|live| live.name.clone()),
+            chain
+                .frozen
+                .iter()
+                .map(|layer| layer.name.clone())
+                .collect(),
+        ))
+    }
+}
+
+/// The layers of `run` in `chain`, as they lie in it: one on the other,
+/// bottom to top, frozen.
+fn run_in(
+    chain: &Chain,
+    volume: &VolumeName,
+    run: &[LayerName],
+) -> Result<Vec<Arc<Layer>>, EngineError> {
+    let lies = |why: &str| {
+        EngineError::Invalid(format!(
+            "the run {run:?} of volume {volume} {why}: it is not merged"
+        ))
+    };
+    if run.len() < 2 {
+        return Err(lies("is fewer than two layers"));
+    }
+    let first = chain
+        .frozen
+        .iter()
+        .position(|layer| layer.name == run[0])
+        .ok_or_else(|| lies("is not in the volume's frozen layers here"))?;
+    let layers: Vec<Arc<Layer>> = chain
+        .frozen
+        .iter()
+        .skip(first)
+        .take(run.len())
+        .cloned()
+        .collect();
+    if layers.len() != run.len()
+        || layers
+            .iter()
+            .zip(run)
+            .any(|(layer, name)| layer.name != *name)
+    {
+        return Err(lies(
+            "does not lie one on the other in the volume's chain here",
+        ));
+    }
+    Ok(layers)
+}
+
+/// Waits until `held` says no read holds what a swap replaced: true, or
+/// false once `stopped` says the storage server stops.
+fn until_unread(
+    held: &dyn Fn() -> bool,
+    stopped: &dyn Fn() -> bool,
+    volume: &VolumeName,
+    into: &LayerName,
+) -> bool {
+    let mut said = Instant::now();
+    while held() {
+        if stopped() {
+            return false;
+        }
+        if said.elapsed() >= SAY_AFTER {
+            tracing::warn!(%volume, %into, "a read here still holds the layers a merge replaced: they are not let go of until it ends");
+            said = Instant::now();
+        }
+        std::thread::sleep(LOOK);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::format::Extent;
+    use super::*;
+
+    fn data(sector: u64, sectors: u64) -> Extent {
+        Extent {
+            sector,
+            sectors,
+            place: Some(0),
+        }
+    }
+
+    fn zero(sector: u64, sectors: u64) -> Extent {
+        Extent {
+            sector,
+            sectors,
+            place: None,
+        }
+    }
+
+    #[test]
+    fn a_swap_waits_until_no_read_holds_the_chain_it_replaced() {
+        let old = Arc::new(Chain::new(None, Vec::new()));
+        let weak = Arc::downgrade(&old);
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(old);
+        });
+        let since = Instant::now();
+        assert!(until_unread(
+            &|| weak.strong_count() > 0,
+            &|| false,
+            &VolumeName::from("v"),
+            &LayerName::from("m")
+        ));
+        assert!(since.elapsed() >= Duration::from_millis(190));
+        held.join().expect("the reader");
+    }
+
+    #[test]
+    fn the_highest_layer_that_wrote_a_sector_holds_it_and_what_it_zeroed_stays_zeroed() {
+        let merged = overlay([
+            vec![data(0, 100)],
+            vec![zero(10, 10), data(50, 100)],
+            vec![data(15, 2)],
+        ]);
+        assert_eq!(
+            merged.into_iter().collect::<Vec<_>>(),
+            [
+                (0, (10, false)),
+                (10, (15, true)),
+                (15, (17, false)),
+                (17, (20, true)),
+                (20, (50, false)),
+                (50, (150, false)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stretch_written_over_whole_and_one_reaching_over_several_leave_nothing_under() {
+        let merged = overlay([
+            vec![data(0, 10), zero(20, 10), data(40, 10)],
+            vec![zero(5, 40)],
+        ]);
+        assert_eq!(
+            merged.into_iter().collect::<Vec<_>>(),
+            [(0, (5, false)), (5, (45, true)), (45, (50, false))]
+        );
+    }
+}
