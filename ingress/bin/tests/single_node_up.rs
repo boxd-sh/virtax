@@ -272,6 +272,7 @@ fn a_single_nodes_host_hands_the_ingress_nodes_ports_across_and_keeps_the_rest()
             prefix: 29,
             public_ports: std::iter::once(PORT..=PORT + 10).collect(),
             pins: pins.clone(),
+            dns: false,
         };
         let mut wide = host.clone();
         wide.public_ports = std::iter::once(10_000..=65_535).collect();
@@ -297,11 +298,37 @@ fn a_single_nodes_host_hands_the_ingress_nodes_ports_across_and_keeps_the_rest()
             "and nothing is made"
         );
         drop(listening);
+        // A resolver of the host's own on the address's 53, where the file
+        // gives the ingress node no DNS to answer: the port stays the host's,
+        // and the host is made ready around it.
+        let resolver_udp = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 53))
+            .expect("a resolver of the host's, over UDP");
+        let resolver_tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 53))
+            .expect("a resolver of the host's, over TCP");
+        // Where the ingress node answers DNS on the address, 53 is its own:
+        // the host's resolver there is refused in words, and nothing made.
+        let mut answering_dns = host.clone();
+        answering_dns.dns = true;
+        let refused = answering_dns
+            .up()
+            .expect_err("a host listener on 53 is refused where the ingress node answers DNS");
+        assert!(
+            refused.to_string().contains("listens on")
+                && refused.to_string().contains(":53")
+                && refused.to_string().contains("53 where it answers DNS there"),
+            "refused in words: {refused:#}"
+        );
+        assert!(
+            !std::path::Path::new(&format!("/run/netns/{namespace}")).exists(),
+            "and nothing is made"
+        );
         // What the operator reserved before, one port inside the range's
         // spans and one outside, is the operator's: `down` leaves both.
         std::fs::write("/proc/sys/net/ipv4/ip_local_reserved_ports", "30005,50000\n")
             .expect("the operator's reserved ports");
-        host.up().expect("the host is made ready");
+        host.up()
+            .expect("the host is made ready, its own resolver on 53 beside it");
+        drop((resolver_udp, resolver_tcp));
         assert!(
             reserved().contains(&format!("{PORT}-{}", PORT + 10)),
             "the range's ports are kept from the host's own: {}",

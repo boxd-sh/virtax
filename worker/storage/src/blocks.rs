@@ -98,16 +98,99 @@ struct Attachment {
     watcher: Option<tokio::task::AbortHandle>,
 }
 
-/// The volume whose sessions wait, as they end, before they remove their
-/// socket, and how long: for a test that has the next session bind meanwhile.
+/// For a test: the next session of a volume named here to end waits, before
+/// it removes its socket, until the test lets it go on, so that the test can
+/// have the next session bind meanwhile; and says when it has gone past the
+/// removal.
 #[cfg(feature = "testing")]
-static SOCKET_REMOVED_AFTER: Mutex<Option<(String, Duration)>> = Mutex::new(None);
+pub mod removal_held {
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::time::{Duration, Instant};
 
-/// Has every session of `volume` that ends wait `pause` before it removes
-/// its socket.
-#[cfg(feature = "testing")]
-pub fn socket_removed_after(volume: &str, pause: Duration) {
-    *locked(&SOCKET_REMOVED_AFTER) = Some((volume.to_owned(), pause));
+    #[derive(Default)]
+    struct Marks {
+        reached: bool,
+        go: bool,
+        done: bool,
+    }
+
+    /// The hold of one session's removal of its socket.
+    #[derive(Default)]
+    pub struct Held {
+        marks: Mutex<Marks>,
+        changed: Condvar,
+    }
+
+    impl Held {
+        fn until(&self, within: Duration, mark: impl Fn(&Marks) -> bool) -> bool {
+            let until = Instant::now() + within;
+            let mut marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+            while !mark(&marks) {
+                let now = Instant::now();
+                if now >= until {
+                    return false;
+                }
+                marks = self
+                    .changed
+                    .wait_timeout(marks, until - now)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            true
+        }
+
+        fn set(&self, mark: impl FnOnce(&mut Marks)) {
+            mark(&mut self.marks.lock().unwrap_or_else(PoisonError::into_inner));
+            self.changed.notify_all();
+        }
+
+        /// Whether the session has ended and waits before its removal,
+        /// within `within`.
+        pub fn reached(&self, within: Duration) -> bool {
+            self.until(within, |marks| marks.reached)
+        }
+
+        /// Lets the session go on to its removal.
+        pub fn go(&self) {
+            self.set(|marks| marks.go = true);
+        }
+
+        /// Whether the session has gone past its removal, within `within`.
+        pub fn done(&self, within: Duration) -> bool {
+            self.until(within, |marks| marks.done)
+        }
+    }
+
+    static HELD: Mutex<Vec<(String, Arc<Held>)>> = Mutex::new(Vec::new());
+
+    /// The next session of `volume` to end waits before it removes its
+    /// socket.
+    pub fn before_removal(volume: &str) -> Arc<Held> {
+        let held = Arc::new(Held::default());
+        HELD.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((volume.to_owned(), Arc::clone(&held)));
+        held
+    }
+
+    /// Waits, for a session of `volume` held here, until the test lets it
+    /// go on: answers the hold, to be said done past the removal.
+    pub(super) fn reached(volume: &str) -> Option<Arc<Held>> {
+        let held = {
+            let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+            let at = held.iter().position(|(of, _)| of == volume);
+            at.map(|at| held.remove(at).1)
+        }?;
+        held.set(|marks| marks.reached = true);
+        // Bounded only so that a test that never lets it go does not hold
+        // the session for good.
+        held.until(Duration::from_secs(3600), |marks| marks.go);
+        Some(held)
+    }
+
+    pub(super) fn done(held: &Held) {
+        held.set(|marks| marks.done = true);
+    }
 }
 
 /// How long a stop waits for the serving threads of all its attachments.
@@ -662,15 +745,7 @@ impl Serving {
             }
         }
         #[cfg(feature = "testing")]
-        {
-            let pause = locked(&SOCKET_REMOVED_AFTER)
-                .as_ref()
-                .filter(|(volume, _)| volume == self.volume.as_str())
-                .map(|(_, pause)| *pause);
-            if let Some(pause) = pause {
-                std::thread::sleep(pause);
-            }
-        }
+        let held = removal_held::reached(self.volume.as_str());
         // Its own socket only: a later session of the volume may have bound
         // another at the same path since this one was let go.
         {
@@ -686,6 +761,10 @@ impl Serving {
                     tracing::info!(volume = %self.volume, "a later session of the volume has its socket now: it is left as it is");
                 }
             }
+        }
+        #[cfg(feature = "testing")]
+        if let Some(held) = held {
+            removal_held::done(&held);
         }
         drop(self.inner.release(&self.volume, self.generation));
     }

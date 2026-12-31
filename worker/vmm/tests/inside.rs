@@ -1072,3 +1072,573 @@ async fn disks_by_their_marks(
     unplugged(vmm, "late").await;
     unplugged(vmm, "deep").await;
 }
+
+/// A machine booted from `boot` through init from its assets, begun with a
+/// command that waits: what init has done at a boot is done once this
+/// returns, and the vmm is answered on its client.
+async fn booted(work: &str, boot: &str) -> (Running, VmmClient<Channel>) {
+    booted_as(work, boot, None, "exec sleep 3600").await
+}
+
+/// As [`booted`], its command `script` (run by /bin/sh) run as `user` where
+/// one is given.
+async fn booted_as(
+    work: &str,
+    boot: &str,
+    user: Option<&str>,
+    script: &str,
+) -> (Running, VmmClient<Channel>) {
+    let program =
+        optional("VIRTAX_TRY_VMM").unwrap_or_else(|| env!("CARGO_BIN_EXE_virtax-vmm").into());
+    let (kernel, assets, library) = (
+        wanted("VIRTAX_TRY_KERNEL"),
+        wanted("VIRTAX_TRY_ASSETS"),
+        wanted("VIRTAX_TRY_LIBRARY"),
+    );
+    let orders = std::path::Path::new(work).join("virtax-places-vmm.sock");
+    let mut running = Running::start(
+        &program,
+        &["--orders", orders.to_str().expect("a path in UTF-8")],
+    );
+    let mut vmm = VmmClient::new(unix(&mut running, &orders).await);
+    let memory = 1u64 << 30;
+    vmm.take(TakeRequest {
+        machine: Some(machine::Machine {
+            id: "virtax-places".into(),
+            cpus: 1,
+            memory,
+            most: Some(machine::Most { cpus: 1, memory }),
+            blocks: vec![machine::Block {
+                name: "boot".into(),
+                volume: "boot".into(),
+            }],
+            boot: Some(machine::Boot {
+                by: machine::boot::By::Kernel.into(),
+                block: "boot".into(),
+            }),
+            nets: Vec::new(),
+        }),
+        fittings: Some(Fittings {
+            interrupt_controller: virtax_vmm::proto::saved::InterruptController::GicV3.into(),
+            seen: None,
+            boot: Some(fittings::Boot::Kernel(KernelBoot {
+                kernel,
+                command_line: format!(
+                    "console=ttyS0 panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library {library}"
+                ),
+                initramfs: None,
+            })),
+            taps: Vec::new(),
+            memory: None,
+            assets: Some(Assets { from: vec![assets] }),
+            files: vec![File {
+                block: "boot".into(),
+                file: boot.into(),
+            }],
+            state: None,
+        }),
+    })
+    .await
+    .expect("the vmm takes the machine");
+    vmm.start(StartRequest { paused: None })
+        .await
+        .expect("the machine starts");
+    let started = Instant::now();
+    while let Err(status) = which(&mut vmm).await {
+        assert!(
+            started.elapsed() < PATIENCE,
+            "init never answered: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    one::<init::BeginAnswer>(
+        &mut vmm,
+        "/virtax.init.Init/Begin",
+        &init::BeginRequest {
+            run: Some(init::Run {
+                command: vec!["/bin/sh".into(), "-c".into()],
+                args: vec![script.into()],
+                user: user.map(str::to_owned),
+                ..Default::default()
+            }),
+            machine: "virtax-places".into(),
+            name: Some("virtax-places".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the machine begins");
+    (running, vmm)
+}
+
+async fn stopped(running: Running, mut vmm: VmmClient<Channel>) {
+    let _ = one::<init::StopAnswer>(
+        &mut vmm,
+        "/virtax.init.Init/Stop",
+        &init::StopRequest { grace: 5.0 },
+    )
+    .await;
+    vmm.stop(StopRequest { grace: None })
+        .await
+        .expect("the machine stops");
+    running.stop().await;
+}
+
+/// What the image has in /run is in its machine at every boot, with its
+/// owner and mode, and what the machine wrote there in one boot is not in
+/// the next: /run is in memory, made anew at each boot from the disk. The
+/// boot disk (`guest/try/inside`) has /run/x, owned by 1001, mode 0711.
+#[tokio::test]
+#[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn what_the_image_has_in_run_is_in_its_machine_at_every_boot() {
+    let (work, boot) = (wanted("VIRTAX_TRY_WORK"), wanted("VIRTAX_TRY_BOOT"));
+    let (running, mut vmm) = booted(&work, &boot).await;
+    let x = exec(&mut vmm, command(&["stat", "-c", "%u %a", "/run/x"]), &[]).await;
+    assert_eq!(
+        x.output.trim(),
+        "1001 711",
+        "the image's /run/x: {}",
+        x.errors
+    );
+    let wrote = exec(&mut vmm, command(&["touch", "/run/y"]), &[]).await;
+    assert_eq!(
+        wrote.exited,
+        Some(init::exited::Exited::Code(0)),
+        "{}",
+        wrote.errors
+    );
+    stopped(running, vmm).await;
+
+    let (running, mut vmm) = booted(&work, &boot).await;
+    let listed = exec(&mut vmm, command(&["ls", "-a", "/run"]), &[]).await;
+    let names: Vec<&str> = listed.output.split_whitespace().collect();
+    assert!(names.contains(&"x"), "the image's /run/x again: {names:?}");
+    assert!(
+        !names.contains(&"y"),
+        "what the boot before wrote is gone: {names:?}"
+    );
+    let x = exec(&mut vmm, command(&["stat", "-c", "%u %a", "/run/x"]), &[]).await;
+    assert_eq!(x.output.trim(), "1001 711");
+    stopped(running, vmm).await;
+}
+
+/// An exec as `user` of `words`.
+fn command_as(user: &str, words: &[&str]) -> init::ExecRequest {
+    init::ExecRequest {
+        user: Some(user.to_owned()),
+        ..command(words)
+    }
+}
+
+/// What a machine's own user may do, and what stays root's, from its very
+/// start: init opens the machine's network to its users before the command
+/// starts (an exec as nobody listens on :80 and pings), and a machine whose
+/// command runs as another user than root keeps its /dev/null root's.
+#[tokio::test]
+#[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn a_machine_s_own_users_listen_below_1024_and_ping_and_its_dev_null_stays_root_s() {
+    let (work, boot) = (wanted("VIRTAX_TRY_WORK"), wanted("VIRTAX_TRY_BOOT"));
+    // The command, as nobody, listens on :80 and pings first thing: what it
+    // found is what init had set before it started it.
+    let (running, mut vmm) = booted_as(
+        &work,
+        &boot,
+        Some("nobody"),
+        "timeout 1 nc -l -p 80 2>/tmp/listened; ping -c 1 -W 2 127.0.0.1 >/tmp/pinged 2>&1; echo $? >>/tmp/pinged; exec sleep 3600",
+    )
+    .await;
+    let mut first = String::new();
+    for _ in 0..50 {
+        first = exec(
+            &mut vmm,
+            command(&["cat", "/tmp/listened", "/tmp/pinged"]),
+            &[],
+        )
+        .await
+        .output;
+        if first
+            .lines()
+            .last()
+            .is_some_and(|last| last.trim().parse::<i32>().is_ok())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        !first.contains("ermission denied"),
+        "the command, first thing: {first}"
+    );
+    assert_eq!(
+        first.lines().last().map(str::trim),
+        Some("0"),
+        "the command pinged: {first}"
+    );
+    let null = exec(
+        &mut vmm,
+        command(&["stat", "-c", "%u %a", "/dev/null"]),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        null.output.trim(),
+        "0 666",
+        "the machine's /dev/null: {}",
+        null.errors
+    );
+    let listened = exec(
+        &mut vmm,
+        command_as("nobody", &["timeout", "1", "nc", "-l", "-p", "80"]),
+        &[],
+    )
+    .await;
+    assert!(
+        !listened.errors.contains("ermission denied"),
+        "nobody listens on :80: {}",
+        listened.errors
+    );
+    assert_ne!(
+        listened.exited,
+        Some(init::exited::Exited::Code(1)),
+        "{}",
+        listened.errors
+    );
+    let pinged = exec(
+        &mut vmm,
+        command_as("nobody", &["ping", "-c", "1", "-W", "2", "127.0.0.1"]),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        pinged.exited,
+        Some(init::exited::Exited::Code(0)),
+        "nobody pings: {}{}",
+        pinged.output,
+        pinged.errors
+    );
+    stopped(running, vmm).await;
+}
+
+/// A machine held still for a moment is running to whoever calls it: an exec
+/// and a call asked while it is held wait for the hold to end and are carried
+/// then, and an exec open since before the hold is not ended by it. A machine
+/// paused otherwise still refuses what is asked anew (control/inside).
+#[tokio::test]
+#[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn what_is_asked_of_a_machine_held_still_waits_for_the_hold_and_is_carried() {
+    let (work, boot) = (wanted("VIRTAX_TRY_WORK"), wanted("VIRTAX_TRY_BOOT"));
+    let (running, mut vmm) = booted(&work, &boot).await;
+    let mut before = vmm.clone();
+    let open = tokio::spawn(async move {
+        exec(
+            &mut before,
+            command(&["sh", "-c", "sleep 1; echo before"]),
+            &[],
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    vmm.pause(PauseRequest { still: true })
+        .await
+        .expect("the machine is held still");
+    let mut asking = vmm.clone();
+    let asked = tokio::spawn(async move { which(&mut asking).await });
+    let mut execing = vmm.clone();
+    let execed = tokio::spawn(async move { said(&mut execing, "echo alive").await });
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    // What waits is not the hold's to wait for: its save and its resume are
+    // answered at once, the calls still waiting.
+    let saving = Instant::now();
+    vmm.save(SaveRequest::default())
+        .await
+        .expect("the machine's state is taken while calls wait");
+    assert!(
+        saving.elapsed() < Duration::from_secs(2),
+        "the save took {:?}",
+        saving.elapsed()
+    );
+    assert!(
+        !asked.is_finished(),
+        "a call into a machine held still is answered before the hold ends, or refused"
+    );
+    assert!(
+        !execed.is_finished(),
+        "an exec into a machine held still ends before the hold does"
+    );
+    let resuming = Instant::now();
+    vmm.resume(ResumeRequest::default())
+        .await
+        .expect("the hold ends");
+    assert!(
+        resuming.elapsed() < Duration::from_secs(2),
+        "the resume took {:?}",
+        resuming.elapsed()
+    );
+    let library = tokio::time::timeout(Duration::from_secs(10), asked)
+        .await
+        .expect("the call is answered once the hold ends")
+        .expect("its task")
+        .expect("the call is carried, not refused for the hold");
+    assert_eq!(library, wanted("VIRTAX_TRY_LIBRARY"));
+    let alive = tokio::time::timeout(Duration::from_secs(10), execed)
+        .await
+        .expect("the exec runs once the hold ends")
+        .expect("its task");
+    assert_eq!(alive, "alive");
+    let open = tokio::time::timeout(Duration::from_secs(10), open)
+        .await
+        .expect("the exec open since before the hold ends")
+        .expect("its task");
+    assert_eq!(open.output.trim(), "before", "{}", open.errors);
+    assert_eq!(open.exited, Some(init::exited::Exited::Code(0)));
+
+    vmm.pause(PauseRequest { still: false })
+        .await
+        .expect("the machine pauses");
+    let refused = which(&mut vmm)
+        .await
+        .expect_err("a paused machine refuses a call asked anew");
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    vmm.resume(ResumeRequest::default())
+        .await
+        .expect("the machine resumes");
+    stopped(running, vmm).await;
+}
+
+/// A machine stopped while it is held still ends what waits on the hold, as a
+/// stop ends what is open into it: nothing is left waiting on a machine that
+/// is gone (control/inside).
+#[tokio::test]
+#[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn what_waits_on_a_hold_ends_when_the_machine_is_stopped() {
+    let (work, boot) = (wanted("VIRTAX_TRY_WORK"), wanted("VIRTAX_TRY_BOOT"));
+    let (running, mut vmm) = booted(&work, &boot).await;
+    vmm.pause(PauseRequest { still: true })
+        .await
+        .expect("the machine is held still");
+    let mut asking = vmm.clone();
+    let asked = tokio::spawn(async move { which(&mut asking).await });
+    let mut execing = vmm.clone();
+    let execed = tokio::spawn(async move {
+        let mut talk = Talk::open(
+            &mut execing,
+            "/virtax.init.Init/Exec",
+            &command(&["echo", "alive"]),
+        )
+        .await?;
+        talk.next::<init::Written>().await.map(|_| ())
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !asked.is_finished() && !execed.is_finished(),
+        "they wait on the hold"
+    );
+    vmm.stop(StopRequest { grace: None })
+        .await
+        .expect("the machine stops");
+    let asked = tokio::time::timeout(Duration::from_secs(10), asked)
+        .await
+        .expect("the call ends with the machine's stop")
+        .expect("its task");
+    let refused = asked.expect_err("a stopped machine answers no call");
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    let execed = tokio::time::timeout(Duration::from_secs(10), execed)
+        .await
+        .expect("the exec ends with the machine's stop")
+        .expect("its task");
+    let refused = execed.expect_err("a stopped machine runs no exec");
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    running.stop().await;
+}
+
+/// A /tmp the boot disk at `boot` has as a link to `to` is left as it is:
+/// no place in memory is made where it leads (`led`, or nothing made there
+/// when it leads nowhere), and init says so once. The boot disks are the one
+/// `guest/try/inside` makes, each with its /tmp as one such link.
+async fn tmp_linked(boot: &str, to: &str, led: Option<&str>) {
+    let (running, mut vmm) = booted(&wanted("VIRTAX_TRY_WORK"), &wanted(boot)).await;
+    assert_eq!(said(&mut vmm, "readlink /tmp").await, to, "the link");
+    match led {
+        Some(led) => assert_ne!(
+            said(&mut vmm, &format!("stat -f -c %T {led}")).await,
+            "tmpfs",
+            "no place in memory is made where the link leads"
+        ),
+        None => assert_eq!(
+            said(&mut vmm, &format!("test -e {to}; echo $?")).await,
+            "1",
+            "nothing is made where the link leads"
+        ),
+    }
+    let told = said(
+        &mut vmm,
+        "dmesg | grep 'left as it is' | grep -c -E 'at=/tmp( |$)'",
+    )
+    .await;
+    assert_eq!(told, "1", "said once");
+    stopped(running, vmm).await;
+}
+
+/// A /tmp that is a link to a directory on the boot disk is left as it is.
+#[tokio::test]
+#[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn a_tmp_linked_to_a_directory_on_the_boot_disk_is_left_as_it_is() {
+    tmp_linked(
+        "VIRTAX_TRY_BOOT_TMP_ON_THE_DISK",
+        "/var/tmp",
+        Some("/var/tmp"),
+    )
+    .await;
+}
+
+/// A /tmp that is a link climbing out of the root is left as it is: the
+/// machine's root holds where it leads, /srv/kept.
+#[tokio::test]
+#[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn a_tmp_linked_out_of_the_root_is_left_as_it_is() {
+    tmp_linked(
+        "VIRTAX_TRY_BOOT_TMP_OUT_OF_THE_ROOT",
+        "../../../../srv/kept",
+        Some("/srv/kept"),
+    )
+    .await;
+}
+
+/// A /tmp that is a link to nothing is left as it is, and nothing is made
+/// where it leads.
+#[tokio::test]
+#[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn a_tmp_linked_to_nothing_is_left_as_it_is() {
+    tmp_linked("VIRTAX_TRY_BOOT_TMP_NOWHERE", "/nowhere", None).await;
+}
+
+/// The owner and mode of `places` in the machine booted from `boot`, each
+/// as `stat` says them (uid, gid, mode), and whether `user` can make a name
+/// in /run. The boot disks are the ones `guest/try/inside` makes for the
+/// places' own owner and mode.
+async fn places_owned(boot: &str, places: &[&str], user: &str) -> (Vec<String>, bool) {
+    let (running, mut vmm) = booted(&wanted("VIRTAX_TRY_WORK"), &wanted(boot)).await;
+    let mut owned = Vec::new();
+    for place in places {
+        owned.push(said(&mut vmm, &format!("stat -c '%u %g %a' {place}")).await);
+    }
+    let made = exec(
+        &mut vmm,
+        command_as(user, &["sh", "-c", "touch /run/made-by-a-user"]),
+        &[],
+    )
+    .await;
+    stopped(running, vmm).await;
+    (owned, made.exited == Some(init::exited::Exited::Code(0)))
+}
+
+/// An image whose /run is root's with 755 and whose /tmp is root's with
+/// 1777 has them so in its machine, and a user that is not root cannot make
+/// a name in /run before the program that owns it does.
+#[tokio::test]
+#[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn a_machine_s_run_and_tmp_have_the_owner_and_mode_its_image_gives_them() {
+    let (owned, made) =
+        places_owned("VIRTAX_TRY_BOOT_MODE_USUAL", &["/run", "/tmp"], "nobody").await;
+    assert_eq!(owned, ["0 0 755", "0 0 1777"]);
+    assert!(!made, "nobody made a name in a /run that is root's alone");
+}
+
+/// An image whose /run is a user's own, mode 750, keeps it so, and that
+/// user makes names there.
+#[tokio::test]
+#[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn a_run_an_image_gives_a_user_of_its_own_keeps_its_owner_and_mode() {
+    let (owned, made) = places_owned("VIRTAX_TRY_BOOT_MODE_ODD", &["/run"], "daemon").await;
+    assert_eq!(owned, ["2 2 750"]);
+    assert!(made, "daemon makes a name in its own /run");
+}
+
+/// An image that has no /run gets the usual one: root's, with 755.
+#[tokio::test]
+#[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn an_image_with_no_run_gets_root_s_with_755() {
+    // Twice: the second boot finds on the disk the /run the first made.
+    for boot in [1, 2] {
+        let (owned, made) = places_owned("VIRTAX_TRY_BOOT_MODE_NONE", &["/run"], "nobody").await;
+        assert_eq!(owned, ["0 0 755"], "boot {boot}");
+        assert!(!made, "boot {boot}: nobody made a name in the usual /run");
+    }
+}
+
+/// What a machine booted from `boot` has at /tmp, as `stat` says it, what
+/// its boot disk's own /tmp under the place in memory is (seen through a
+/// bind of / that the tmpfs does not cover), whether nobody can make a name
+/// in /tmp, and how many times init said it gave the disk's /tmp the usual
+/// mode.
+async fn tmp_found(boot: &str) -> (String, String, bool, String) {
+    let (running, mut vmm) = booted(&wanted("VIRTAX_TRY_WORK"), &wanted(boot)).await;
+    let place = said(&mut vmm, "stat -c '%u %g %a' /tmp").await;
+    let disk = said(
+        &mut vmm,
+        "mkdir -p /mnt/disk && mount -o bind / /mnt/disk && stat -c '%u %g %a' /mnt/disk/tmp; umount /mnt/disk",
+    )
+    .await;
+    let made = exec(
+        &mut vmm,
+        command_as("nobody", &["sh", "-c", "touch /tmp/made-by-nobody"]),
+        &[],
+    )
+    .await;
+    let told = said(&mut vmm, "dmesg | grep -c 'an earlier release left'").await;
+    stopped(running, vmm).await;
+    (
+        place,
+        disk,
+        made.exited == Some(init::exited::Exited::Code(0)),
+        told,
+    )
+}
+
+/// An image with no /tmp has one anyone writes at every boot: the start
+/// makes the disk's own root's with 1777, so the second boot finds what the
+/// first did.
+#[tokio::test]
+#[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn an_image_with_no_tmp_has_one_anyone_writes_at_every_boot() {
+    for boot in [1, 2] {
+        let (place, disk, made, _) = tmp_found("VIRTAX_TRY_BOOT_TMP_NONE").await;
+        assert_eq!(place, "0 0 1777", "boot {boot}: the place");
+        assert_eq!(disk, "0 0 1777", "boot {boot}: the disk's own");
+        assert!(made, "boot {boot}: nobody writes /tmp");
+    }
+}
+
+/// A /tmp a start of an earlier release left on the boot disk, root's,
+/// empty and 755, is given 1777 on the disk at the first boot, said once,
+/// and found so after.
+#[tokio::test]
+#[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn a_tmp_an_earlier_start_left_is_given_the_usual_mode_on_the_disk_once() {
+    let first = tmp_found("VIRTAX_TRY_BOOT_TMP_LEFT").await;
+    assert_eq!(
+        first,
+        ("0 0 1777".into(), "0 0 1777".into(), true, "1".into()),
+        "the first boot"
+    );
+    let second = tmp_found("VIRTAX_TRY_BOOT_TMP_LEFT").await;
+    assert_eq!(
+        second,
+        ("0 0 1777".into(), "0 0 1777".into(), true, "0".into()),
+        "the second boot: nothing more to give, nothing said"
+    );
+}
+
+/// A /tmp root's with 755 that holds anything is the image's own, and is
+/// kept so, on the disk and in the machine.
+#[tokio::test]
+#[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn a_root_755_tmp_that_holds_anything_keeps_its_mode() {
+    let (place, disk, made, told) = tmp_found("VIRTAX_TRY_BOOT_TMP_KEPT").await;
+    assert_eq!((place.as_str(), disk.as_str()), ("0 0 755", "0 0 755"));
+    assert!(
+        !made,
+        "nobody makes a name in a /tmp the image keeps root's alone"
+    );
+    assert_eq!(told, "0");
+}

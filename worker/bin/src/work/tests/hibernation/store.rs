@@ -223,7 +223,7 @@ async fn a_drop_cut_by_a_restart_on_an_emptied_store_leaves_the_disk_held() {
 /// one, which refuses the disk and stops the machine; then the real store
 /// in its place again and the server started on it. What the server said
 /// on the link before is not believed: nothing is refused, and the machine
-/// starts again on its store. (Thanks to vf-s3a's read of #1447.)
+/// starts again on its store.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_store_that_comes_back_under_a_running_worker_starts_the_machine_again() {
     // Below the twelfth rules, where a worker holds such a disk on.

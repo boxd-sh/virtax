@@ -1,117 +1,17 @@
-use hickory_proto::op::ResponseCode;
-use hickory_proto::rr::rdata::{MX, NS};
-use hickory_proto::rr::{LowerName, RData, Record, RecordType};
+//! A question's answer, as the shared crate gives it.
 
-use super::zones::{Authority, Node};
-
-const CHAIN: usize = 8;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Answer {
-    Refused,
-    Authoritative(Found),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Found {
-    pub code: ResponseCode,
-    pub answers: Vec<Record>,
-    pub authorities: Vec<Record>,
-    pub additionals: Vec<Record>,
-}
-
-pub fn answer(authority: &Authority, asked: &LowerName, kind: RecordType) -> Answer {
-    let Some(mut zone) = authority.zone(asked) else {
-        return Answer::Refused;
-    };
-    let mut found = Found {
-        code: ResponseCode::NoError,
-        answers: Vec::new(),
-        authorities: Vec::new(),
-        additionals: Vec::new(),
-    };
-    let mut name = asked.clone();
-    let mut seen = vec![name.clone()];
-    loop {
-        match zone.node(&name) {
-            None => {
-                found.code = ResponseCode::NXDomain;
-                found.authorities.push(zone.negative().clone());
-                break;
-            }
-            Some(Node::Alias { record, target }) => {
-                found.answers.push(*record);
-                if kind == RecordType::CNAME || seen.contains(&target) || seen.len() > CHAIN {
-                    break;
-                }
-                let Some(next) = authority.zone(&target) else {
-                    break;
-                };
-                seen.push(target.clone());
-                zone = next;
-                name = target;
-            }
-            Some(Node::Data(records)) => {
-                let chosen = chosen(&records, kind);
-                match chosen.as_slice() {
-                    [] => found.authorities.push(zone.negative().clone()),
-                    _ => {
-                        found.additionals.extend(
-                            chosen
-                                .iter()
-                                .filter_map(beside)
-                                .flat_map(|target| addresses(authority, &target)),
-                        );
-                        found.answers.extend(chosen);
-                    }
-                }
-                break;
-            }
-        }
-    }
-    Answer::Authoritative(found)
-}
-
-fn chosen(records: &[Record], kind: RecordType) -> Vec<Record> {
-    let kind = match kind {
-        RecordType::ANY => match records.first() {
-            Some(first) => first.record_type(),
-            None => return Vec::new(),
-        },
-        kind => kind,
-    };
-    records
-        .iter()
-        .filter(|record| record.record_type() == kind)
-        .cloned()
-        .collect()
-}
-
-fn beside(record: &Record) -> Option<LowerName> {
-    match &record.data {
-        RData::NS(NS(target))
-        | RData::MX(MX {
-            exchange: target, ..
-        }) => Some(LowerName::new(target)),
-        _ => None,
-    }
-}
-
-fn addresses(authority: &Authority, name: &LowerName) -> Vec<Record> {
-    let Some(Node::Data(records)) = authority.zone(name).and_then(|zone| zone.node(name)) else {
-        return Vec::new();
-    };
-    records
-        .into_iter()
-        .filter(|record| matches!(record.record_type(), RecordType::A | RecordType::AAAA))
-        .collect()
-}
+#[cfg(test)]
+use virtax_zones::Found;
+pub use virtax_zones::{Answer, answer};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dns::authority as authority_of;
     use crate::state::{DnsName, View};
-    use hickory_proto::rr::Name;
+    use hickory_proto::op::ResponseCode;
+    use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType};
+    use virtax_zones::Authority;
 
     const VIEW: &str = r#"
         [[zones]]
@@ -145,7 +45,7 @@ mod tests {
 
     fn authority() -> Authority {
         let view: View = toml::from_str(VIEW).unwrap();
-        Authority::new(&view, &"ns.cluster.test".parse::<DnsName>().unwrap())
+        authority_of(&view, &"ns.cluster.test".parse::<DnsName>().unwrap())
     }
 
     fn ask(name: &str, kind: RecordType) -> Answer {
@@ -268,7 +168,7 @@ mod tests {
     fn the_serial_follows_the_records() {
         let serial = |view: &str| {
             let view: View = toml::from_str(view).unwrap();
-            let authority = Authority::new(&view, &"ns.cluster.test".parse::<DnsName>().unwrap());
+            let authority = authority_of(&view, &"ns.cluster.test".parse::<DnsName>().unwrap());
             let found = found(answer(
                 &authority,
                 &LowerName::new(&Name::from_ascii("example.test.").unwrap()),
@@ -325,7 +225,7 @@ mod tests {
     fn a_record_that_cannot_be_served_is_left_out() {
         let view = VIEW.replace("\"198.51.100.2\"", "\"not an address\"");
         let view: View = toml::from_str(&view).unwrap();
-        let authority = Authority::new(&view, &"ns.cluster.test".parse::<DnsName>().unwrap());
+        let authority = authority_of(&view, &"ns.cluster.test".parse::<DnsName>().unwrap());
         let mail = answer(
             &authority,
             &LowerName::new(&Name::from_ascii("mail.example.test.").unwrap()),
@@ -380,7 +280,7 @@ mod tests {
                 "#
             ))
             .unwrap();
-            let authority = Authority::new(&view, &"ns.cluster.test".parse::<DnsName>().unwrap());
+            let authority = authority_of(&view, &"ns.cluster.test".parse::<DnsName>().unwrap());
             let answered = found(answer(
                 &authority,
                 &LowerName::new(&Name::from_ascii("two.example.test.").unwrap()),
@@ -457,7 +357,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let authority = Authority::new(&view, &"ns.cluster.test".parse::<DnsName>().unwrap());
+        let authority = authority_of(&view, &"ns.cluster.test".parse::<DnsName>().unwrap());
         let asked = |name: &str| {
             found(answer(
                 &authority,

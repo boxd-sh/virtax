@@ -186,8 +186,8 @@ fn an_image_s_registry_is_read_from_its_name() {
     );
     assert_eq!(registry_of("ghcr.io/boxd-sh/pgx:17"), "ghcr.io");
     assert_eq!(
-        registry_of("10.20.63.10:5000/virtax-try/guest-service:1"),
-        "10.20.63.10:5000"
+        registry_of("10.0.63.10:5000/virtax-try/guest-service:1"),
+        "10.0.63.10:5000"
     );
     assert_eq!(registry_of("localhost/thing"), "localhost");
     assert_eq!(

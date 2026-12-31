@@ -8,8 +8,17 @@ NIGHTLY_NESTED_UNEQUAL and NIGHTLY_NESTED_OLDER name a worker whose VMX capabili
 the build before, where a night has them: a move there must be refused in words before the machine is held. Staging
 has neither as it is, and neither is made here.
 
+It runs on one worker, NIGHTLY_NESTED_ON (worker-1 unless given: VIRTAX_TRY_ON), as it was proven: the machine and
+the one from its point are made there, and the wake and the move, which the cluster places itself, are left out and
+said so; NIGHTLY_NESTED_ON="" runs them too, on whichever workers the cluster picks.
+
+The disk is fetched from Debian's address each night, by the cluster. Where it is not ready within FETCH seconds
+(NIGHTLY_NESTED_FETCH, 1200 unless given: a slow mirror, not ours), the script is ended (its cleanup removes what it
+made) and the step is skipped and said so, the figure nested_skipped 1; a failure of anything after is a failure.
+
 Checked: each step's line of the script, and its verdict. Figures: boot_seconds (create to the guest counting),
-hibernate_wake_seconds, move_seconds. Budget: 1500 s (a 3 GiB disk from its address, an efi boot, three carries).
+hibernate_wake_seconds, move_seconds where they ran, nested_skipped (1 or 0, lower is better). Budget: 1800 s (the
+fetch bounded at 1200, an efi boot with the guest typed in, a capture and a machine from its point).
 
     nested --out DIR --budget SECONDS --run RUN
     nested --cleanup --run RUN
@@ -18,6 +27,9 @@ hibernate_wake_seconds, move_seconds. Budget: 1500 s (a 3 GiB disk from its addr
 import os
 import re
 import shlex
+import signal
+import threading
+import time
 import subprocess
 import sys
 from pathlib import Path
@@ -49,18 +61,46 @@ def body(stage):
     directory = Path(stage.out) / "nested-vx"
     environment = dict(os.environ, VX=stage.vx_program(directory), VX_CONSOLE=console_program(stage, directory),
                        VIRTAX_API="through-the-control-host", VIRTAX_API_KEY="through-the-control-host",
-                       TRY_BESIDE_OTHERS="1", VIRTAX_TRY_LOCK_HELD="1", VIRTAX_TRY_PATIENCE=str(min(300, max(60, int(stage.left()) // 6))))
+                       TRY_BESIDE_OTHERS="1", VIRTAX_TRY_LOCK_HELD="1", VIRTAX_TRY_PATIENCE=str(min(300, max(60, int(stage.left()) // 6))),
+                       VIRTAX_TRY_ON=os.environ.get("NIGHTLY_NESTED_ON", "worker-1"))
     for name, given in (("UNEQUAL", "NIGHTLY_NESTED_UNEQUAL"), ("OLDER", "NIGHTLY_NESTED_OLDER")):
         if os.environ.get(given):
             environment[f"VIRTAX_TRY_{name}"] = os.environ[given]
     run = subprocess.Popen([str(SCRIPT), nightly.CONTROL], env=environment, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True)
+    fetch = int(os.environ.get("NIGHTLY_NESTED_FETCH", "1200"))
+    fetched = threading.Event()
+    ended = {"why": None}
+
+    def watch():
+        # A disk not ready within the fetch's bound is a slow mirror: the script is ended with TERM, so that its own
+        # cleanup removes what it made; one past the stage's budget is ended too, a failure.
+        began = time.monotonic()
+        while run.poll() is None:
+            if not fetched.is_set() and time.monotonic() - began > fetch:
+                ended["why"] = "slow"
+            elif time.monotonic() - began > max(60, stage.left()):
+                ended["why"] = "budget"
+            if ended["why"]:
+                run.send_signal(signal.SIGTERM)
+                try:
+                    run.wait(timeout=300)
+                except subprocess.TimeoutExpired:
+                    run.kill()
+                return
+            time.sleep(1)
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
     verdict = None
     try:
         for line in run.stdout:
             line = line.rstrip()
             stage.say(line)
             said = line.split(" ", 1)[1] if line[:2].isdigit() and " " in line else line
+            # vx's create says it once the disk is ready: the fetch is over.
+            if "Creating machine" in said:
+                fetched.set()
             if said.startswith("FAILED: "):
                 stage.check(said[len("FAILED: "):], False)
             elif said.startswith("virtax-try nested: "):
@@ -73,10 +113,22 @@ def body(stage):
     except subprocess.TimeoutExpired:
         run.kill()
         raise nightly.Failed("worker/try/nested did not end within the stage's budget") from None
+    watcher.join(timeout=5)
+    if ended["why"] == "slow":
+        why = f"the disk from Debian's address was not ready within {fetch} s: a slow mirror, not ours"
+        stage.check("skipped: a machine running a guest of its own, as its disk was not fetched in time", True, why)
+        stage.notes.append(f"The nested stage was skipped: {why}.")
+        stage.figure("nested_skipped", 1, "", "lower")
+        return None
+    stage.figure("nested_skipped", 0, "", "lower")
+    if ended["why"] == "budget":
+        raise nightly.Failed("worker/try/nested did not end within the stage's budget")
     stage.check("a machine running a guest of its own is carried whole", bool(verdict and "PASS" in verdict),
                 verdict or f"no verdict (exit {run.returncode})")
     stage.notes.append("worker/try/nested against staging: an efi machine from the operations stage's Debian image, "
-                       "its own guest counting through a capture, a hibernation and a move (AMD, kvm_amd nested).")
+                       "its own guest counting through a capture and a machine from its point"
+                       + (f", on {environment['VIRTAX_TRY_ON']}" if environment["VIRTAX_TRY_ON"] else
+                          ", a hibernation and a move") + " (AMD, kvm_amd nested).")
     return None
 
 

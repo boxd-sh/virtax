@@ -92,7 +92,10 @@ fn handed_across(frame: Frame, packet: &Packet, source: Address) -> Option<Decis
         return Some(Decision::Drop(Reason::NotHandedAcross));
     }
     let ethernet = frame.ethernet()?;
-    ethernet.destination = peer;
+    // Copied as two places that never overlap: an assignment from a map's
+    // value into the packet is a memmove to LLVM, whose backward copy from
+    // one byte before the packet's start a verifier from 7.4 refuses.
+    ethernet.destination.copy_from_slice(&peer);
     Some(Decision::Peer { ifindex: veth })
 }
 

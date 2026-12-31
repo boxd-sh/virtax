@@ -206,6 +206,23 @@ impl Disk {
         }
     }
 
+    /// For a test: whether a write has begun to wait for the live layer to
+    /// take writes, and not been written since.
+    #[cfg(feature = "testing")]
+    pub fn a_write_waits(&self) -> bool {
+        !self.wait_told.load(Ordering::Acquire)
+    }
+
+    /// For a test: how many reads of this disk joined a fetch another read
+    /// began, over every layer of its chain.
+    #[cfg(feature = "testing")]
+    pub fn fetches_joined(&self) -> u64 {
+        self.chain()
+            .top_down()
+            .map(|layer| layer.store.joined())
+            .sum()
+    }
+
     /// Marks a released live layer given up, so that a write waiting on it
     /// ends at once.
     pub fn end_waiting(&self) {

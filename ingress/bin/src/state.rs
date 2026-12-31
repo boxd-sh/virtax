@@ -12,6 +12,7 @@ use virtax_cluster::{NodeAddress, NodeName};
 use virtax_machine::{MachineId, Phase};
 
 use crate::addresses::AddressBlock;
+pub use virtax_zones::{Cover, DnsName, DnsRecord, HostName, NotAName, RecordKind, Zone};
 
 macro_rules! id {
     ($($name:ident),*) => {$(
@@ -39,131 +40,7 @@ macro_rules! id {
     )*};
 }
 
-id!(
-    RangeName,
-    HostId,
-    ZoneId,
-    CertificateId,
-    GatewayId,
-    SshKeyId
-);
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, Serialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct DnsName(String);
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("not a name in DNS: {0}")]
-pub struct NotAName(String);
-
-impl DnsName {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub fn parent(&self) -> Option<DnsName> {
-        self.0
-            .split_once('.')
-            .map(|(_, parent)| DnsName(parent.to_owned()))
-    }
-
-    pub fn is_within(&self, zone: &DnsName) -> bool {
-        self == zone
-            || self
-                .0
-                .strip_suffix(zone.as_str())
-                .is_some_and(|label| label.ends_with('.'))
-    }
-}
-
-impl std::str::FromStr for DnsName {
-    type Err = NotAName;
-
-    fn from_str(text: &str) -> Result<Self, NotAName> {
-        let name = text.strip_suffix('.').unwrap_or(text).to_ascii_lowercase();
-        let fine = !name.is_empty()
-            && name.len() <= 253
-            && name.split('.').all(|label| {
-                !label.is_empty()
-                    && label.len() <= 63
-                    && label
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-            });
-        fine.then_some(Self(name))
-            .ok_or_else(|| NotAName(text.to_owned()))
-    }
-}
-
-impl TryFrom<String> for DnsName {
-    type Error = NotAName;
-
-    fn try_from(text: String) -> Result<Self, NotAName> {
-        text.parse()
-    }
-}
-
-impl From<DnsName> for String {
-    fn from(name: DnsName) -> Self {
-        name.0
-    }
-}
-
-impl fmt::Display for DnsName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
-#[serde(try_from = "String", into = "String")]
-pub enum HostName {
-    Exact(DnsName),
-    Wildcard(DnsName),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Cover {
-    Exact,
-    Wildcard,
-}
-
-impl HostName {
-    pub fn covers(&self, name: &DnsName) -> Option<Cover> {
-        match self {
-            Self::Exact(exact) => (exact == name).then_some(Cover::Exact),
-            Self::Wildcard(under) => {
-                (name.parent().as_ref() == Some(under)).then_some(Cover::Wildcard)
-            }
-        }
-    }
-}
-
-impl TryFrom<String> for HostName {
-    type Error = NotAName;
-
-    fn try_from(text: String) -> Result<Self, NotAName> {
-        match text.strip_prefix("*.") {
-            Some(under) => under.parse().map(Self::Wildcard),
-            None => text.parse().map(Self::Exact),
-        }
-    }
-}
-
-impl From<HostName> for String {
-    fn from(name: HostName) -> Self {
-        name.to_string()
-    }
-}
-
-impl fmt::Display for HostName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Exact(name) => write!(f, "{name}"),
-            Self::Wildcard(under) => write!(f, "*.{under}"),
-        }
-    }
-}
+id!(RangeName, HostId, CertificateId, GatewayId, SshKeyId);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -428,36 +305,6 @@ impl Certificate {
                 .any(|name| virtax_cluster::apply::covers(name, host)),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RecordKind {
-    A,
-    Aaaa,
-    Cname,
-    Txt,
-    Mx,
-    Caa,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DnsRecord {
-    pub name: HostName,
-    pub kind: RecordKind,
-    pub values: Vec<String>,
-    pub ttl: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
-pub struct Zone {
-    pub id: ZoneId,
-    pub domain: DnsName,
-    pub name_servers: Vec<DnsName>,
-    #[serde(default)]
-    pub records: Vec<DnsRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

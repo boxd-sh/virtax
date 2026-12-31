@@ -109,3 +109,39 @@ async fn an_ask_while_a_grant_waits_for_the_cluster_never_learns_its_place() {
     assert!(held_for(&pool.agreed(), &placed.on.0, placed.at, name));
     pool.down().await;
 }
+
+/// A grant answered with no outcome (as a node held by a build behind
+/// answers, while the nodes that apply it may refuse it) is given, and its
+/// place is kept from every later grant until a state holds it, however far
+/// the agreed state goes past the grant's position: given once, it may be
+/// written, and is never given to another layer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_given_on_an_answer_with_no_outcome_is_kept_until_a_state_holds_it() {
+    let pool = Pool::up(4).await;
+    pool.until(
+        "worker-1, started with nothing, is handed a piece",
+        |pool| pool.held("worker-1") == PIECE && pool.sees_its_room(1),
+    )
+    .await;
+    let writer = Arc::clone(&pool.workers[1]);
+    let name = "mch_no_outcome.0";
+    let layer = AnyLayer::Memory(MemoryLayerName::from(name));
+    writer.answer_the_next_grant_with_no_outcome();
+    let given = writer
+        .grant(&layer)
+        .await
+        .expect("a grant answered with no outcome is given");
+    assert!(
+        !held_for(&pool.agreed(), &given.on.0, given.at, name),
+        "no node applied it"
+    );
+    for at in 0..4 {
+        let other = AnyLayer::Memory(MemoryLayerName::from(format!("mch_after.{at}").as_str()));
+        let next = writer.grant(&other).await.expect("another place");
+        assert!(
+            (next.on.clone(), next.at) != (given.on.clone(), given.at),
+            "the place given is never given again, {at} grants on"
+        );
+    }
+    pool.down().await;
+}

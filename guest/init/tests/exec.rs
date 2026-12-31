@@ -538,3 +538,124 @@ async fn a_signal_reaches_a_command_that_leaves_its_input_unread() {
     drop(typing);
     assert!(running.stop().await.success());
 }
+
+/// Starts `sleep 600` on `channel` and sends it `bytes` of input it never
+/// reads: the call stays open, its input unread.
+async fn unread(
+    channel: Channel,
+    bytes: usize,
+) -> (mpsc::Sender<ExecRequest>, tonic::Streaming<Written>) {
+    let (send, receive) = mpsc::channel(1024);
+    send.send(exec(&["sleep", "600"]))
+        .await
+        .expect("the exec takes its request");
+    let answers = InitClient::new(channel)
+        .exec(ReceiverStream::new(receive))
+        .await
+        .expect("the exec opens")
+        .into_inner();
+    let chunk = vec![0u8; 64 * 1024];
+    let sending = send.clone();
+    tokio::spawn(async move {
+        for _ in 0..bytes / chunk.len() {
+            let piece = typed(typed::Typed::Chunk(Chunk {
+                bytes: chunk.clone(),
+                ..Chunk::default()
+            }));
+            if sending.send(piece).await.is_err() {
+                return;
+            }
+        }
+    });
+    (send, answers)
+}
+
+/// Two commands that do not read their input, each sent more of it than
+/// they take, leave every other call on the connection as it was: an exec
+/// begun after them is answered (public 3186).
+#[tokio::test]
+async fn commands_that_do_not_read_their_input_leave_the_other_calls_on_the_connection_as_they_were()
+ {
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let first = unread(channel.clone(), 16 << 20).await;
+    let second = unread(channel.clone(), 16 << 20).await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let answered = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run(channel.clone(), exec(&["echo", "hi"]), vec![]),
+    )
+    .await
+    .expect("an exec begun after two commands that do not read their input is answered within 10 s")
+    .expect("the exec runs");
+    assert_eq!(answered.output, "hi\n");
+    drop((first, second));
+    assert!(running.stop().await.success());
+}
+
+/// Measures, run by hand: `cargo test -p virtax-init --test exec
+/// bench_bulk_out_of_one_exec -- --ignored --nocapture`. One exec writes
+/// BENCH_GIB GiB (2) of zeros to its output, read as fast as the caller can,
+/// over a connection whose windows the caller sets as the vmm does:
+/// BENCH_STREAM_WINDOW bytes a stream (none: the client's own default), the
+/// connection 1,024 times that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measure, run by hand"]
+async fn bench_bulk_out_of_one_exec() {
+    let assets = assets();
+    let (running, _ready) = start(&assets).await;
+    let at = assets.directory.path().join("channel");
+    let window: Option<u32> = std::env::var("BENCH_STREAM_WINDOW")
+        .ok()
+        .and_then(|window| window.parse().ok());
+    let gib: u64 = std::env::var("BENCH_GIB")
+        .ok()
+        .and_then(|gib| gib.parse().ok())
+        .unwrap_or(2);
+    let mut endpoint = tonic::transport::Endpoint::from_static("http://localhost");
+    if let Some(window) = window {
+        endpoint = endpoint
+            .initial_stream_window_size(window)
+            .initial_connection_window_size(window * 1024);
+    }
+    let channel = endpoint
+        .connect_with_connector(tower::service_fn(move |_: http::Uri| {
+            let at = at.clone();
+            async move {
+                tokio::net::UnixStream::connect(at)
+                    .await
+                    .map(hyper_util::rt::TokioIo::new)
+            }
+        }))
+        .await
+        .expect("a connection to init");
+    let bytes = gib << 30;
+    let (send, receive) = mpsc::channel(4);
+    send.send(exec(&["head", "-c", &bytes.to_string(), "/dev/zero"]))
+        .await
+        .expect("the exec takes its request");
+    let started = std::time::Instant::now();
+    let mut answers = InitClient::new(channel)
+        .exec(ReceiverStream::new(receive))
+        .await
+        .expect("the exec opens")
+        .into_inner();
+    let mut came: u64 = 0;
+    while let Some(Written {
+        written: Some(said),
+    }) = answers.message().await.expect("the exec answers")
+    {
+        if let written::Written::Output(output) = said {
+            came += output.len() as u64;
+        }
+    }
+    let took = started.elapsed();
+    assert_eq!(came, bytes);
+    println!(
+        "virtax-bench: one exec's {gib} GiB out, stream window {}: {:.0} MB/s",
+        window.map_or_else(|| "default".to_owned(), |window| window.to_string()),
+        bytes as f64 / took.as_secs_f64() / 1e6
+    );
+    drop(send);
+    assert!(running.stop().await.success());
+}

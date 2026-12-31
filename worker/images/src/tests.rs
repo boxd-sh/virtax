@@ -1611,6 +1611,34 @@ mod made {
         );
     }
 
+    /// A disk from an image whose layer removes /app and a later one makes it
+    /// again holds in /app only what the later one put there.
+    #[test]
+    fn a_disk_holds_nothing_of_a_directory_a_layer_removes_and_a_later_one_makes_again() {
+        let (image, digest) = crate::served_tests::an_app_removed_and_made_again();
+        let Reach::Public(public) = crate::served_tests::known(&image) else {
+            unreachable!("the registry is reached as public");
+        };
+        let made = made_reaching(
+            &Source::Image {
+                image,
+                digest,
+                credentials: None,
+                size: 64 * MIB,
+                architecture: Architecture::of_this_host(),
+            },
+            &public,
+        );
+        clean(&made.read);
+        let (code, said) = sbin("debugfs", &["-R", "ls -l /app"], &made.read);
+        assert_eq!(code, 0, "{said}");
+        assert!(said.contains("new.conf"), "{said}");
+        assert!(!said.contains("old.conf"), "{said}");
+        let (code, said) = sbin("debugfs", &["-R", "cat /etc/kept"], &made.read);
+        assert_eq!(code, 0, "{said}");
+        assert!(said.starts_with("kept"), "{said}");
+    }
+
     #[test]
     #[ignore = "fetches alpine from Docker Hub"]
     fn alpine_is_a_whole_frozen_layer_with_its_files_and_what_it_says_to_run() {

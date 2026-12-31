@@ -26,8 +26,11 @@ with virtax.Client() as client:
     # A boot disk from an image, made and waited for in one call.
     image = client.image.oci("docker.io/library/nginx:1.29")
 
-    # A machine that boots from it, waited for until it runs.
-    machine = client.machine.create(image, name="quick-start", wait=True).machine
+    # A machine that boots from it, waited for until it runs: anything else, such as a start called off, ends here.
+    arrival = client.machine.create(image, name="quick-start", wait=True)
+    if not isinstance(arrival, virtax.Arrived):
+        raise SystemExit(f"the machine did not start: {arrival}")
+    machine = arrival.machine
 
     # Run a command inside it, send it nothing, and print what it writes.
     with client.inside.exec(machine, ["uname", "-a"]) as command:
@@ -39,8 +42,10 @@ with virtax.Client() as client:
                 case virtax.Exited(code=code):
                     print(f"exited {code}")
 
-    # Stop it, and remove it with its boot disk.
-    client.machine.stop(machine, force=True, wait=True)
+    # Stop it, and once it has stopped remove it with its boot disk.
+    stopped = client.machine.stop(machine, force=True, wait=True)
+    if not isinstance(stopped, virtax.Arrived):
+        raise SystemExit(f"the machine did not stop: {stopped}")
     client.machine.remove(machine, disks="boot")
 ```
 

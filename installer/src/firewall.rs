@@ -133,8 +133,8 @@ pub(crate) fn needs(spec: &ClusterSpec, hosts: &BTreeMap<String, String>) -> Vec
                     }
                     for (port, protocol, _) in ingress_own_ports(spec, public) {
                         match protocol {
-                            "udp" => needs.udp.insert((port, port)),
-                            _ => needs.tcp.insert((port, port)),
+                            crate::one_host::Protocol::Udp => needs.udp.insert((port, port)),
+                            crate::one_host::Protocol::Tcp => needs.tcp.insert((port, port)),
                         };
                     }
                 }

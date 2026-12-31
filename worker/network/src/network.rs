@@ -889,6 +889,12 @@ impl Network {
         Ok(index)
     }
 
+    /// Whether the kernel took the programs for nets of connected networks:
+    /// without them this worker carries the cluster's own nets alone.
+    pub fn carries_connected(&self) -> bool {
+        self.connected
+    }
+
     /// Whether the routes are to be applied again though they did not
     /// change: the last try to write the links' rules again failed.
     pub fn wants_again(&self) -> bool {

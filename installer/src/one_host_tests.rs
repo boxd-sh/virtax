@@ -332,11 +332,40 @@ fn a_single_node_s_host_is_given_its_file_and_every_host_of_another_cluster_has_
         },
     )
     .expect("placed");
-    let env = spec.single_node.as_ref().expect("a single node").env();
+    let single = spec.single_node.as_ref().expect("a single node");
+    assert!(!single.dns, "the starter answers no DNS");
     assert_eq!(
         single_node_files(&spec),
-        [("ubuntu@192.0.2.10".to_owned(), Some(env))]
+        [("ubuntu@192.0.2.10".to_owned(), Some((single.env(), None)))],
+        "and its host has no file of DNS"
     );
+    let mut with_dns = ClusterSpec::parse(&SINGLE_NODE.replace(
+        "# dns = { address = \"192.0.2.10\", name = \"ns1.example.com\" }",
+        "dns = { address = \"192.0.2.10\", name = \"ns1.cluster.internal\" }",
+    ))
+    .expect("the starter answering DNS");
+    place(
+        &mut with_dns,
+        OneHost {
+            host: Ipv4Addr::new(192, 0, 2, 10),
+            range: range("10.255.255.248/29"),
+        },
+    )
+    .expect("placed");
+    let answering = with_dns.single_node.as_ref().expect("a single node");
+    assert!(answering.dns);
+    assert_eq!(
+        single_node_files(&with_dns),
+        [(
+            "ubuntu@192.0.2.10".to_owned(),
+            Some((
+                answering.env(),
+                Some("VIRTAX_SINGLE_NODE_DNS=\"--dns\"\n".to_owned())
+            ))
+        )],
+        "the host is told the ingress node answers DNS, in a file of its own: the set-up's arguments are as before"
+    );
+    assert_eq!(answering.env(), single.env());
     let edited = SINGLE_NODE.replacen(
         "name = \"worker-0\"\n",
         "name = \"worker-0\"\nssh = \"ubuntu@192.0.2.20\"\nat = \"192.0.2.20\"\n",
@@ -930,12 +959,12 @@ fn a_single_node_s_console_or_api_where_the_ingress_node_takes_what_arrives_is_r
         (
             "console_listen = \"192.0.2.10:443\"\n",
             false,
-            "the console would listen at 192.0.2.10:443, on port 443 of the host's address, which the ingress node takes for itself (443/tcp, hosts)",
+            "the console would listen at 192.0.2.10:443, on port 443 of the host's address, which a single node's ingress node always takes (443/tcp)",
         ),
         (
             "console_listen = \"0.0.0.0:80\"\n",
             false,
-            "the console would listen at 0.0.0.0:80, on port 80 of the host's address, which the ingress node takes for itself (80/tcp, hosts)",
+            "the console would listen at 0.0.0.0:80, on port 80 of the host's address, which a single node's ingress node always takes (80/tcp)",
         ),
         (
             "console_listen = \"192.0.2.10:53\"\n",
@@ -945,7 +974,7 @@ fn a_single_node_s_console_or_api_where_the_ingress_node_takes_what_arrives_is_r
         (
             "api_listen = \"192.0.2.10:443\"\n",
             false,
-            "the API would listen at 192.0.2.10:443, on port 443 of the host's address, which the ingress node takes for itself (443/tcp, hosts)",
+            "the API would listen at 192.0.2.10:443, on port 443 of the host's address, which a single node's ingress node always takes (443/tcp)",
         ),
     ] {
         let mut spec = listening_at(lines, dns);

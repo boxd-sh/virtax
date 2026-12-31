@@ -1364,11 +1364,29 @@ async fn somewhere_to_move(
 /// another single node, whose cluster was removed and whose unit stayed, is taken back from it here, its unit stopped
 /// before its file goes ([`single_node_taken_off`]), and install-node.sh then takes the unit off.
 async fn single_node_files(spec: &ClusterSpec) -> Result<()> {
-    for (target, env) in crate::one_host::single_node_files(spec) {
-        match env {
-            Some(env) => {
+    for (target, files) in crate::one_host::single_node_files(spec) {
+        match files {
+            Some((env, dns)) => {
                 ssh::write_root_file(&target, crate::one_host::SINGLE_NODE_ENV, &env, "0644")
                     .await?;
+                match dns {
+                    Some(dns) => {
+                        ssh::write_root_file(
+                            &target,
+                            crate::one_host::SINGLE_NODE_DNS_ENV,
+                            &dns,
+                            "0644",
+                        )
+                        .await?;
+                    }
+                    None => {
+                        ssh::run(
+                            &target,
+                            &format!("sudo rm -f -- {}", crate::one_host::SINGLE_NODE_DNS_ENV),
+                        )
+                        .await?;
+                    }
+                }
             }
             None => {
                 let removed = ssh::run(&target, &single_node_taken_off()).await?;
@@ -1388,8 +1406,9 @@ async fn single_node_files(spec: &ClusterSpec) -> Result<()> {
 /// removed; install-node.sh then takes the unit itself off.
 pub(crate) fn single_node_taken_off() -> String {
     format!(
-        "if [ -e {env} ]; then sudo systemctl disable --now virtax-single-node.service >/dev/null 2>&1 || true; fi; sudo rm -fv -- {env}",
-        env = crate::one_host::SINGLE_NODE_ENV
+        "if [ -e {env} ]; then sudo systemctl disable --now virtax-single-node.service >/dev/null 2>&1 || true; fi; sudo rm -fv -- {env}; sudo rm -f -- {dns}",
+        env = crate::one_host::SINGLE_NODE_ENV,
+        dns = crate::one_host::SINGLE_NODE_DNS_ENV
     )
 }
 

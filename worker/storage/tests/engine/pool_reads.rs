@@ -338,7 +338,8 @@ fn checkpoint_places(place: &Place, layer: &str) -> Vec<u64> {
 #[derive(Default)]
 struct HeldThenFailed {
     armed: AtomicBool,
-    held: Mutex<Vec<ReadDone>>,
+    /// Each read held, with its length.
+    held: Mutex<Vec<(usize, ReadDone)>>,
 }
 
 struct HoldsReads {
@@ -353,7 +354,7 @@ impl through::Through for HoldsReads {
 
     fn read_then(&self, at: u64, len: usize, done: ReadDone) {
         match self.reads.armed.load(Ordering::SeqCst) {
-            true => self.reads.held.lock().expect("held").push(done),
+            true => self.reads.held.lock().expect("held").push((len, done)),
             false => self.pool.read_then(at, len, done),
         }
     }
@@ -362,14 +363,20 @@ impl through::Through for HoldsReads {
 through!(HoldsReads);
 
 impl HeldThenFailed {
-    fn holding(&self) -> usize {
-        self.held.lock().expect("held").len()
+    /// The bytes of the reads it holds.
+    fn held_bytes(&self) -> u64 {
+        self.held
+            .lock()
+            .expect("held")
+            .iter()
+            .map(|(len, _)| *len as u64)
+            .sum()
     }
 
     fn fail_held(&self) {
         self.armed.store(false, Ordering::SeqCst);
         let held = std::mem::take(&mut *self.held.lock().expect("held"));
-        for done in held {
+        for (_, done) in held {
             done(Err(PoolFailure(String::from(
                 "a read the pool did not answer",
             ))));
@@ -422,16 +429,29 @@ fn a_read_that_joins_a_fetch_whose_pool_read_fails_fails_too() {
         })
     };
     let beginning = read_at(0);
+    // Every part of the chunk on its way and held: the pool takes the
+    // fetch's parts one after another, and one it took after the failure
+    // would answer the read that joined.
     let since = Instant::now();
-    while reads.holding() == 0 {
+    while reads.held_bytes() < place.chunk {
         assert!(
-            since.elapsed() < Duration::from_secs(10),
-            "the fetch begins"
+            since.elapsed() < Duration::from_secs(60),
+            "every part of the fetch held, within a minute: {} of {} bytes",
+            reads.held_bytes(),
+            place.chunk
         );
         thread::sleep(Duration::from_millis(5));
     }
+    let joined = disk.fetches_joined();
     let joining = read_at(512 << 10);
-    thread::sleep(Duration::from_millis(200));
+    let since = Instant::now();
+    while disk.fetches_joined() == joined {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "the second read joins the fetch, within a minute"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
     assert!(!joining.is_finished(), "the second read waits on the fetch");
     reads.fail_held();
     let since = Instant::now();

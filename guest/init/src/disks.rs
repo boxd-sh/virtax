@@ -454,11 +454,319 @@ fn links(dev: &Path) {
     }
 }
 
-fn system(source: &CStr, at: &str, kind: &CStr, flags: libc::c_ulong, data: &CStr) {
+/// Mounts as `system` does, and whether it did.
+fn system(source: &CStr, at: &str, kind: &CStr, flags: libc::c_ulong, data: &CStr) -> bool {
     let attempt = place(Path::new(at)).and_then(|at| classic(source, &at, kind, flags, data));
-    if let Err(error) = attempt {
+    if let Err(error) = &attempt {
         tracing::warn!(at, %error, "cannot mount");
     }
+    attempt.is_ok()
+}
+
+/// What [`memory_over`] copied: how much could not be, and whether the place
+/// was off the boot disk, so nothing of it was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Copied {
+    left: usize,
+    off_the_disk: bool,
+}
+
+/// The owner and mode a place in memory has, root's with `mode`, when the
+/// boot disk has no directory there to give it its own: init then makes one
+/// there so, which every later boot finds. `left` is the mode a start of an
+/// earlier release left such a directory with, where that differs: one
+/// found root's, empty and with that mode is taken as so left, and given
+/// `mode` on the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Usual {
+    mode: u32,
+    left: Option<u32>,
+}
+
+/// /run root's alone to write: what an earlier start left it with too.
+const RUN_USUAL: Usual = Usual {
+    mode: 0o755,
+    left: None,
+};
+/// /tmp anyone's, each name there its maker's; an earlier start left a
+/// /tmp it made root's with 755, which no image is known to ship.
+const TMP_USUAL: Usual = Usual {
+    mode: 0o1777,
+    left: Some(0o755),
+};
+
+/// What [`memory_over`] did at a place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Memory {
+    /// The boot disk has a link there: it is left as it is, as a container
+    /// runtime leaves it, and nothing is mounted or copied.
+    Linked,
+    /// A place in memory was made there, with what of the disk's it copied.
+    Made(Copied),
+}
+
+/// Mounts a tmpfs at `at`, as [`system`] does, with what the boot disk has
+/// there copied into it, each with its owner and mode, as a container runtime
+/// gives an image's own files: the place is in memory alone, and what the
+/// machine writes there never reaches the disk. The disk's own directory is
+/// opened before the tmpfs covers it, and read through that descriptor. A
+/// place the disk has as a link is left as it is, and said once: a mount
+/// there would land wherever the link leads. The place itself has the owner
+/// and mode of the disk's directory, or root's with `usual` where the disk
+/// has none there (or one off the disk, which is not read).
+fn memory_over(root: &Path, at: &Path, usual: Usual) -> Memory {
+    if let Ok(link) = std::fs::read_link(at) {
+        tracing::warn!(
+            at = %at.display(),
+            to = ?link,
+            "the image has a link here, and it is left as it is: no place in memory is made there and nothing is copied"
+        );
+        return Memory::Linked;
+    }
+    Memory::Made(made_over(root, at, usual))
+}
+
+fn made_over(root: &Path, at: &Path, usual: Usual) -> Copied {
+    let below = made_on_the_disk(at, usual).or_else(|| File::open(at).ok());
+    let mut copied = Copied {
+        left: 0,
+        off_the_disk: false,
+    };
+    let Some(path) = at.to_str() else {
+        return copied;
+    };
+    // Only what is on the boot disk itself is copied, as `cp -x` would: a
+    // place the image links to another file system (/proc, /sys, /dev are
+    // mounted by now) is never read.
+    let disk = std::fs::metadata(root).map(|found| found.dev()).ok();
+    let below = below.filter(|below| {
+        let on_the_disk = below.metadata().ok().map(|found| found.dev()) == disk;
+        copied.off_the_disk = !on_the_disk;
+        on_the_disk
+    });
+    if let Some(below) = &below {
+        left_by_an_earlier_start(below, path, usual);
+    }
+    // Mounted closed, root's alone, and opened to what the image gives it
+    // by [`owned_as`]: a place that cannot be given it stays closed.
+    let mounted = system(c"tmpfs", path, c"tmpfs", 0, c"mode=0700");
+    if copied.off_the_disk {
+        tracing::warn!(
+            at = path,
+            "what the image has here is not copied into the machine: the place is not on its boot disk"
+        );
+    }
+    // The copy goes into the tmpfs alone, through a descriptor of it opened
+    // after the mount: none when the mount failed and the place is still the
+    // disk's own directory.
+    let placed = File::open(at).ok().filter(|_| mounted);
+    if let Some(placed) = &placed {
+        let own = below
+            .as_ref()
+            .and_then(|below| below.metadata().ok())
+            .map_or((0, 0, usual.mode), |found| {
+                (found.uid(), found.gid(), found.mode() & 0o7777)
+            });
+        if let Err(error) = owned_as(placed, own) {
+            tracing::warn!(
+                at = path,
+                %error,
+                "the place in memory does not have the owner and mode the image gives it"
+            );
+        }
+    }
+    if let (Some(below), Some(disk)) = (below, disk) {
+        let Some(left) = placed.and_then(|placed| copy_into(&below, &placed, disk)) else {
+            tracing::warn!(
+                at = path,
+                "what the image has here is not copied into the machine: no place in memory was made there"
+            );
+            copied.left = 1;
+            return copied;
+        };
+        copied.left = left;
+        if copied.left > 0 {
+            tracing::warn!(
+                at = path,
+                left = copied.left,
+                "what the image has here is not all in the machine: some of it could not be copied, was too deep, or is on another file system"
+            );
+        }
+    }
+    copied
+}
+
+/// Makes the directory `at` on the boot disk where the disk has nothing
+/// there, root's with the usual mode past init's umask, and opens it: a
+/// place the machine's own start made is not the image's, and every boot
+/// finds it as the first did. None when the disk has something there.
+fn made_on_the_disk(at: &Path, usual: Usual) -> Option<File> {
+    match std::fs::symlink_metadata(at) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        _ => return None,
+    }
+    let made = std::fs::create_dir(at).and_then(|()| File::open(at));
+    let made = match made {
+        Ok(made) => made,
+        Err(error) => {
+            tracing::warn!(at = %at.display(), %error, "cannot make the place on the boot disk");
+            return None;
+        }
+    };
+    let owned = std::os::unix::fs::fchown(&made, Some(0), Some(0)).and_then(|()| {
+        made.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(usual.mode))
+    });
+    if let Err(error) = owned {
+        tracing::warn!(at = %at.display(), %error, "the place made on the boot disk does not have the usual owner and mode");
+    }
+    Some(made)
+}
+
+/// Gives `below`, the disk's own directory at a place, the usual mode when
+/// it is as a start of an earlier release left it, root's, empty and with
+/// `usual.left`, and says so once: the next boot finds it so already.
+fn left_by_an_earlier_start(below: &File, at: &str, usual: Usual) {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(left) = usual.left else {
+        return;
+    };
+    let Ok(found) = below.metadata() else {
+        return;
+    };
+    let as_left =
+        found.is_dir() && (found.uid(), found.gid(), found.mode() & 0o7777) == (0, 0, left);
+    let empty = || {
+        std::fs::read_dir(format!("/proc/self/fd/{}", below.as_raw_fd()))
+            .is_ok_and(|mut entries| entries.next().is_none())
+    };
+    if !(as_left && empty()) {
+        return;
+    }
+    match below.set_permissions(std::fs::Permissions::from_mode(usual.mode)) {
+        Ok(()) => tracing::warn!(
+            at,
+            "the boot disk has here what a start of an earlier release left, empty and root's with mode 755: it is given the usual mode, 1777, on the disk"
+        ),
+        Err(error) => tracing::warn!(
+            at,
+            %error,
+            "the boot disk has here what a start of an earlier release left, and it cannot be given the usual mode"
+        ),
+    }
+}
+
+/// Gives `placed`, the tmpfs just mounted, the owner and then the mode
+/// `own` says, through its descriptor: the owner first, since a change of
+/// owner may clear a mode's set-id bits. Nothing when `placed` is no tmpfs.
+fn owned_as(placed: &File, (uid, gid, mode): (u32, u32, u32)) -> io::Result<()> {
+    #[cfg(test)]
+    if memory::REFUSED.get() {
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
+    }
+    let tmpfs = nix::sys::statfs::fstatfs(placed)
+        .is_ok_and(|found| found.filesystem_type() == nix::sys::statfs::TMPFS_MAGIC);
+    if !tmpfs {
+        return Ok(());
+    }
+    std::os::unix::fs::fchown(placed, Some(uid), Some(gid))?;
+    placed.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))
+}
+
+/// How deep the walk goes below a place in memory.
+const MOST_DEPTH: usize = 256;
+
+/// Copies what `below` holds into `placed`, the tmpfs just mounted over it:
+/// how many could not be copied; none when `placed` is no tmpfs of its own.
+fn copy_into(below: &File, placed: &File, disk: u64) -> Option<usize> {
+    let tmpfs = nix::sys::statfs::fstatfs(placed)
+        .is_ok_and(|found| found.filesystem_type() == nix::sys::statfs::TMPFS_MAGIC);
+    let apart = match (below.metadata(), placed.metadata()) {
+        (Ok(below), Ok(placed)) => below.dev() != placed.dev(),
+        _ => false,
+    };
+    if !(tmpfs && apart) {
+        return None;
+    }
+    let (from, to) = (
+        PathBuf::from(format!("/proc/self/fd/{}", below.as_raw_fd())),
+        PathBuf::from(format!("/proc/self/fd/{}", placed.as_raw_fd())),
+    );
+    Some(copied_up(&from, &to, disk))
+}
+
+/// Copies what is in `from` into `to`, never following a link and never
+/// entering a directory off the file system `disk`, each with its owner and
+/// mode: directories, files, links, pipes and devices; a socket is no file to
+/// copy, and the names of one file stay one file. It walks with a stack of
+/// its own, [`MOST_DEPTH`] deep at most. How many could not be copied.
+fn copied_up(from: &Path, to: &Path, disk: u64) -> usize {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let mut left = 0;
+    let mut names: BTreeMap<(u64, u64), PathBuf> = BTreeMap::new();
+    let mut pending = vec![(from.to_path_buf(), to.to_path_buf(), 0)];
+    while let Some((from, to, depth)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&from) else {
+            left += 1;
+            continue;
+        };
+        for entry in entries.flatten() {
+            let (source, target) = (entry.path(), to.join(entry.file_name()));
+            let Ok(found) = std::fs::symlink_metadata(&source) else {
+                left += 1;
+                continue;
+            };
+            let kind = found.file_type();
+            if kind.is_dir() && (found.dev() != disk || depth == MOST_DEPTH) {
+                left += 1;
+                continue;
+            }
+            if kind.is_file() && found.nlink() > 1 {
+                if let Some(first) = names.get(&(found.dev(), found.ino())) {
+                    if std::fs::hard_link(first, &target).is_err() {
+                        left += 1;
+                    }
+                    continue;
+                }
+                names.insert((found.dev(), found.ino()), target.clone());
+            }
+            let made = if kind.is_dir() {
+                std::fs::create_dir(&target).map(|()| {
+                    pending.push((source.clone(), target.clone(), depth + 1));
+                })
+            } else if kind.is_file() {
+                std::fs::copy(&source, &target).map(|_| ())
+            } else if kind.is_symlink() {
+                std::fs::read_link(&source)
+                    .and_then(|link| std::os::unix::fs::symlink(link, &target))
+            } else if kind.is_fifo() || kind.is_char_device() || kind.is_block_device() {
+                let name = CString::new(target.as_os_str().as_bytes()).map_err(io::Error::other);
+                name.and_then(|name| {
+                    // SAFETY: mknod with a C string and plain numbers.
+                    match unsafe { libc::mknod(name.as_ptr(), found.mode(), found.rdev()) } {
+                        0 => Ok(()),
+                        _ => Err(io::Error::last_os_error()),
+                    }
+                })
+            } else {
+                continue;
+            };
+            let owned = made.and_then(|()| {
+                std::os::unix::fs::lchown(&target, Some(found.uid()), Some(found.gid()))
+            });
+            let kept = owned.and_then(|()| match kind.is_symlink() {
+                true => Ok(()),
+                false => std::fs::set_permissions(
+                    &target,
+                    std::fs::Permissions::from_mode(found.mode() & 0o7777),
+                ),
+            });
+            if let Err(error) = kept {
+                tracing::debug!(at = %target.display(), %error, "not copied into the place in memory");
+                left += 1;
+            }
+        }
+    }
+    left
 }
 
 pub fn drop_into_image(devices: &Devices) -> io::Result<()> {
@@ -495,8 +803,8 @@ pub fn drop_into_image(devices: &Devices) -> io::Result<()> {
     );
     system(c"mqueue", "/dev/mqueue", c"mqueue", nosuid, c"");
     links(Path::new("/dev"));
-    system(c"tmpfs", "/run", c"tmpfs", 0, c"");
-    system(c"tmpfs", "/tmp", c"tmpfs", 0, c"");
+    memory_over(Path::new("/"), Path::new("/run"), RUN_USUAL);
+    memory_over(Path::new("/"), Path::new("/tmp"), TMP_USUAL);
     place(Path::new("/virtax"))?;
     mount::attach(assets.as_fd(), ASSETS)?;
     classic(c"", c"/", c"", libc::MS_REC | libc::MS_SHARED, c"")?;
@@ -1065,5 +1373,483 @@ mod way {
         .unwrap();
         let _ = by_name("vdz", dev.as_fd(), Kind::Ext4);
         assert_eq!(std::env::current_dir().unwrap(), before);
+    }
+}
+
+#[cfg(test)]
+mod memory {
+    use std::cell::Cell;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    use super::*;
+
+    thread_local! {
+        /// Whether [`owned_as`] refuses, on this thread alone: a place in
+        /// memory that cannot be given its owner and mode.
+        pub(super) static REFUSED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// What an image's directory holds: a directory, a file, a link and a
+    /// pipe, each with its own mode.
+    fn image_s(at: &Path) {
+        std::fs::create_dir_all(at.join("sshd/inner")).unwrap();
+        std::fs::set_permissions(at.join("sshd"), std::fs::Permissions::from_mode(0o711)).unwrap();
+        std::fs::write(at.join("sshd/inner/kept"), b"kept").unwrap();
+        std::fs::set_permissions(
+            at.join("sshd/inner/kept"),
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("sshd", at.join("link")).unwrap();
+        nix::unistd::mkfifo(
+            &at.join("fifo"),
+            nix::sys::stat::Mode::from_bits_truncate(0o620),
+        )
+        .unwrap();
+        std::fs::set_permissions(at.join("fifo"), std::fs::Permissions::from_mode(0o620)).unwrap();
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    /// What an image has where the machine is given a place in memory (/run,
+    /// /tmp) is there in it, each with its mode: the place is a tmpfs over
+    /// it, and the disk is left as it was.
+    #[test]
+    #[ignore = "run inside a mount namespace of its own by what_an_image_has_under_a_place_in_memory_is_in_it_in_a_namespace_of_its_own"]
+    fn inside_what_an_image_has_under_a_place_in_memory_is_in_it() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
+        let disk = tempfile::tempdir().unwrap();
+        let run = disk.path().join("run");
+        image_s(&run);
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o750)).unwrap();
+        memory_over(disk.path(), &run, RUN_USUAL);
+        assert_eq!(
+            nix::sys::statfs::statfs(&run).unwrap().filesystem_type(),
+            nix::sys::statfs::TMPFS_MAGIC,
+            "a place in memory"
+        );
+        assert_eq!(mode(&run), 0o750, "the place itself has the disk's mode");
+        assert_eq!(mode(&run.join("sshd")), 0o711);
+        assert_eq!(std::fs::read(run.join("sshd/inner/kept")).unwrap(), b"kept");
+        assert_eq!(mode(&run.join("sshd/inner/kept")), 0o640);
+        assert_eq!(
+            std::fs::read_link(run.join("link")).unwrap(),
+            Path::new("sshd")
+        );
+        assert!(
+            std::fs::symlink_metadata(run.join("fifo"))
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+        assert_eq!(mode(&run.join("fifo")), 0o620);
+        std::fs::write(run.join("written"), b"in memory").unwrap();
+        nix::mount::umount2(&run, nix::mount::MntFlags::empty()).unwrap();
+        assert!(!run.join("written").exists(), "the disk is left as it was");
+        assert_eq!(std::fs::read(run.join("sshd/inner/kept")).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn what_an_image_has_under_a_place_in_memory_is_in_it_in_a_namespace_of_its_own() {
+        let mut child =
+            crate::off_the_host::command("unshare", &[crate::off_the_host::Namespace::Mount])
+                .args(["--map-root-user", "--mount"])
+                .arg(std::env::current_exe().expect("the test's own program"))
+                .args([
+                    "disks::memory::inside_",
+                    "--skip",
+                    "inside_its_owners",
+                    "--ignored",
+                ])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("unshare runs");
+        let mut said = String::new();
+        std::io::Read::read_to_string(
+            child.stdout.as_mut().expect("the child's output"),
+            &mut said,
+        )
+        .expect("the child's output is read");
+        // Past the test's capture of its output, so that a pass that did not
+        // run whole is said in the run's own output.
+        for lacking in said.lines().filter(|line| line.starts_with("LACKING ")) {
+            drop(std::io::Write::write_all(
+                &mut std::io::stderr(),
+                format!("{lacking}\n").as_bytes(),
+            ));
+        }
+        let _ = child.wait();
+        assert!(
+            said.contains("test result: ok. 9 passed") && !said.contains("FAILED"),
+            "{said}"
+        );
+    }
+
+    /// Each copied thing keeps its owner, and a device its numbers: a
+    /// directory an image made for a daemon's user stays that user's.
+    #[test]
+    #[ignore = "run inside a mount namespace of its own by as_root_what_an_image_has_under_a_place_in_memory_keeps_its_owners"]
+    fn inside_its_owners_are_kept_under_a_place_in_memory() {
+        use std::os::unix::fs::MetadataExt;
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
+        let disk = tempfile::tempdir().unwrap();
+        let run = disk.path().join("run");
+        image_s(&run);
+        std::os::unix::fs::chown(&run, Some(1004), Some(1005)).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::os::unix::fs::chown(run.join("sshd"), Some(1001), Some(1002)).unwrap();
+        std::os::unix::fs::lchown(run.join("link"), Some(1003), Some(1003)).unwrap();
+        nix::sys::stat::mknod(
+            &run.join("null"),
+            nix::sys::stat::SFlag::S_IFCHR,
+            nix::sys::stat::Mode::from_bits_truncate(0o666),
+            nix::sys::stat::makedev(1, 3),
+        )
+        .unwrap();
+        memory_over(disk.path(), &run, RUN_USUAL);
+        let owner = |path: &str| {
+            let found = std::fs::symlink_metadata(run.join(path)).unwrap();
+            (found.uid(), found.gid())
+        };
+        assert_eq!(
+            owner(""),
+            (1004, 1005),
+            "the place itself is the disk's user's"
+        );
+        assert_eq!(mode(&run), 0o750);
+        let other = tempfile::tempdir().unwrap();
+        let tmp = other.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        std::os::unix::fs::chown(&tmp, Some(1001), Some(1001)).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        memory_over(other.path(), &tmp, TMP_USUAL);
+        assert_eq!(
+            mode(&tmp),
+            0o755,
+            "an empty 755 /tmp of another user is the image's"
+        );
+        nix::mount::umount2(&tmp, nix::mount::MntFlags::empty()).unwrap();
+        assert_eq!(mode(&tmp), 0o755);
+        assert_eq!(owner("sshd"), (1001, 1002));
+        assert_eq!(owner("link"), (1003, 1003));
+        assert_eq!(
+            std::fs::symlink_metadata(run.join("null")).unwrap().rdev(),
+            nix::sys::stat::makedev(1, 3)
+        );
+        nix::mount::umount2(&run, nix::mount::MntFlags::empty()).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs root: ./check runs it with sudo"]
+    fn as_root_what_an_image_has_under_a_place_in_memory_keeps_its_owners() {
+        let mut child =
+            crate::off_the_host::command("unshare", &[crate::off_the_host::Namespace::Mount])
+                .args(["--mount"])
+                .arg(std::env::current_exe().expect("the test's own program"))
+                .args(["disks::memory::inside_its_owners", "--ignored"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("unshare runs");
+        let mut said = String::new();
+        std::io::Read::read_to_string(
+            child.stdout.as_mut().expect("the child's output"),
+            &mut said,
+        )
+        .expect("the child's output is read");
+        let _ = child.wait();
+        assert!(
+            said.contains("test result: ok. 1 passed") && !said.contains("FAILED"),
+            "{said}"
+        );
+    }
+
+    /// A place the boot disk has nothing at is made, in memory, root's with
+    /// the usual mode: /tmp anyone's to make names in, each name its maker's.
+    #[test]
+    #[ignore = "run inside a mount namespace of its own by what_an_image_has_under_a_place_in_memory_is_in_it_in_a_namespace_of_its_own"]
+    fn inside_a_place_the_disk_lacks_is_root_s_with_the_usual_mode() {
+        use std::os::unix::fs::MetadataExt;
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
+        let disk = tempfile::tempdir().unwrap();
+        let tmp = disk.path().join("tmp");
+        assert!(matches!(
+            memory_over(disk.path(), &tmp, TMP_USUAL),
+            Memory::Made(Copied { left: 0, .. })
+        ));
+        assert_eq!(
+            nix::sys::statfs::statfs(&tmp).unwrap().filesystem_type(),
+            nix::sys::statfs::TMPFS_MAGIC
+        );
+        let found = std::fs::metadata(&tmp).unwrap();
+        assert_eq!((found.uid(), found.gid(), mode(&tmp)), (0, 0, 0o1777));
+        nix::mount::umount2(&tmp, nix::mount::MntFlags::empty()).unwrap();
+        let made = std::fs::metadata(&tmp).unwrap();
+        assert_eq!(
+            (made.uid(), made.gid(), mode(&tmp)),
+            (0, 0, 0o1777),
+            "the disk's own, made by the start, has the usual owner and mode"
+        );
+        memory_over(disk.path(), &tmp, TMP_USUAL);
+        assert_eq!(mode(&tmp), 0o1777, "and the next boot finds it so");
+    }
+
+    /// A /tmp the boot disk has root's, empty and 755, as a start of an
+    /// earlier release left it, is given 1777 on the disk and in memory; one
+    /// that holds anything keeps 755, and /run's 755 is its usual mode.
+    #[test]
+    #[ignore = "run inside a mount namespace of its own by what_an_image_has_under_a_place_in_memory_is_in_it_in_a_namespace_of_its_own"]
+    fn inside_a_tmp_an_earlier_start_left_is_given_the_usual_mode_and_no_other() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
+        let disk = tempfile::tempdir().unwrap();
+        let (tmp, run) = (disk.path().join("tmp"), disk.path().join("run"));
+        for place in [&tmp, &run] {
+            std::fs::create_dir(place).unwrap();
+            std::fs::set_permissions(place, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        memory_over(disk.path(), &tmp, TMP_USUAL);
+        memory_over(disk.path(), &run, RUN_USUAL);
+        assert_eq!((mode(&tmp), mode(&run)), (0o1777, 0o755), "in memory");
+        for place in [&tmp, &run] {
+            nix::mount::umount2(place, nix::mount::MntFlags::empty()).unwrap();
+        }
+        assert_eq!((mode(&tmp), mode(&run)), (0o1777, 0o755), "on the disk");
+
+        let kept = tempfile::tempdir().unwrap();
+        let tmp = kept.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(tmp.join("kept"), b"kept").unwrap();
+        memory_over(kept.path(), &tmp, TMP_USUAL);
+        assert_eq!(
+            mode(&tmp),
+            0o755,
+            "a /tmp that holds anything is the image's"
+        );
+        nix::mount::umount2(&tmp, nix::mount::MntFlags::empty()).unwrap();
+        assert_eq!(mode(&tmp), 0o755);
+    }
+
+    /// A place that cannot be given the owner and mode the image gives it
+    /// stays as it was mounted, root's alone with 0700, and the start goes
+    /// on: it fails closed, never open to every user.
+    #[test]
+    #[ignore = "run inside a mount namespace of its own by what_an_image_has_under_a_place_in_memory_is_in_it_in_a_namespace_of_its_own"]
+    fn inside_a_place_that_cannot_be_given_its_owner_and_mode_stays_closed() {
+        use std::os::unix::fs::MetadataExt;
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
+        let disk = tempfile::tempdir().unwrap();
+        let run = disk.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(run.join("kept"), b"kept").unwrap();
+        REFUSED.set(true);
+        let made = memory_over(disk.path(), &run, RUN_USUAL);
+        REFUSED.set(false);
+        assert!(
+            matches!(made, Memory::Made(Copied { left: 0, .. })),
+            "the start goes on, and what the image has is copied: {made:?}"
+        );
+        assert_eq!(
+            nix::sys::statfs::statfs(&run).unwrap().filesystem_type(),
+            nix::sys::statfs::TMPFS_MAGIC
+        );
+        let found = std::fs::metadata(&run).unwrap();
+        assert_eq!((found.uid(), found.gid(), mode(&run)), (0, 0, 0o700));
+        assert_eq!(std::fs::read(run.join("kept")).unwrap(), b"kept");
+    }
+
+    /// A place that is another file system than the boot disk is not read:
+    /// nothing of it is copied, the start goes on, and it is said.
+    #[test]
+    #[ignore = "run inside a mount namespace of its own by what_an_image_has_under_a_place_in_memory_is_in_it_in_a_namespace_of_its_own"]
+    fn inside_a_place_off_the_boot_disk_is_not_read() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
+        let disk = tempfile::tempdir().unwrap();
+        let run = disk.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        nix::mount::mount(
+            Some("tmpfs"),
+            &run,
+            Some("tmpfs"),
+            nix::mount::MsFlags::empty(),
+            None::<&str>,
+        )
+        .unwrap();
+        std::fs::write(run.join("read"), b"never").unwrap();
+        nix::unistd::mkfifo(
+            &run.join("waits"),
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+        .unwrap();
+        let Memory::Made(copied) = memory_over(disk.path(), &run, RUN_USUAL) else {
+            panic!("a directory, not a link");
+        };
+        assert!(copied.off_the_disk, "{copied:?}");
+        assert!(!run.join("read").exists(), "nothing of it is copied");
+    }
+
+    /// A place the image has as a link is left as it is, wherever the link
+    /// leads: to a directory on the disk, out of it, or nowhere. Nothing is
+    /// mounted where it leads, nothing is copied, and nothing is made. An
+    /// image whose /run pointed at /proc would have had init read every file
+    /// there, /proc/kmsg for ever.
+    #[test]
+    #[ignore = "run inside a mount namespace of its own by what_an_image_has_under_a_place_in_memory_is_in_it_in_a_namespace_of_its_own"]
+    fn inside_a_place_the_image_has_as_a_link_is_left_as_it_is() {
+        use std::os::unix::fs::MetadataExt;
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
+        let (disk, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let on_the_disk = disk.path().join("var/tmp");
+        std::fs::create_dir_all(&on_the_disk).unwrap();
+        std::fs::write(on_the_disk.join("kept"), b"kept").unwrap();
+        std::fs::write(outside.path().join("kept"), b"kept").unwrap();
+        let nowhere = disk.path().join("nowhere");
+        let tmp = disk.path().join("tmp");
+        for (kind, to) in [
+            ("on the disk", PathBuf::from("var/tmp")),
+            ("out of the disk", outside.path().to_path_buf()),
+            ("nowhere", nowhere.clone()),
+        ] {
+            let _ = std::fs::remove_file(&tmp);
+            std::os::unix::fs::symlink(&to, &tmp).unwrap();
+            let led = std::fs::metadata(&tmp).ok().map(|found| found.dev());
+            assert_eq!(
+                memory_over(disk.path(), &tmp, TMP_USUAL),
+                Memory::Linked,
+                "{kind}"
+            );
+            assert_eq!(std::fs::read_link(&tmp).unwrap(), to, "{kind}: the link");
+            assert_eq!(
+                std::fs::metadata(&tmp).ok().map(|found| found.dev()),
+                led,
+                "{kind}: nothing is mounted where it leads"
+            );
+        }
+        assert!(
+            !nowhere.exists(),
+            "nothing is made where a link leads nowhere"
+        );
+        assert_eq!(std::fs::read(on_the_disk.join("kept")).unwrap(), b"kept");
+        assert_eq!(std::fs::read(outside.path().join("kept")).unwrap(), b"kept");
+    }
+
+    /// A tree deeper than the walk goes is copied to its depth, and the rest
+    /// is counted as left out: init's stack holds whatever the image has.
+    #[test]
+    #[ignore = "run inside a mount namespace of its own by what_an_image_has_under_a_place_in_memory_is_in_it_in_a_namespace_of_its_own"]
+    fn inside_a_tree_deeper_than_the_walk_goes_is_copied_to_its_depth() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
+        let disk = tempfile::tempdir().unwrap();
+        let run = disk.path().join("run");
+        let mut deep = run.clone();
+        for _ in 0..MOST_DEPTH + 4 {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let copied = memory_over(disk.path(), &run, RUN_USUAL);
+        assert!(
+            matches!(copied, Memory::Made(Copied { left: 1, .. })),
+            "{copied:?}"
+        );
+        let mut kept = run.clone();
+        for _ in 0..MOST_DEPTH {
+            kept.push("d");
+        }
+        assert!(kept.is_dir(), "copied to its depth");
+        assert!(!kept.join("d").exists(), "and no deeper");
+    }
+
+    /// Names of one file are one file in the copy, as on the disk.
+    #[test]
+    #[ignore = "run inside a mount namespace of its own by what_an_image_has_under_a_place_in_memory_is_in_it_in_a_namespace_of_its_own"]
+    fn inside_names_of_one_file_are_one_file_in_the_copy() {
+        use std::os::unix::fs::MetadataExt;
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
+        let disk = tempfile::tempdir().unwrap();
+        let run = disk.path().join("run");
+        std::fs::create_dir_all(run.join("a")).unwrap();
+        std::fs::write(run.join("a/one"), b"shared").unwrap();
+        std::fs::hard_link(run.join("a/one"), run.join("other")).unwrap();
+        memory_over(disk.path(), &run, RUN_USUAL);
+        let (one, other) = (
+            std::fs::metadata(run.join("a/one")).unwrap(),
+            std::fs::metadata(run.join("other")).unwrap(),
+        );
+        assert_eq!(one.ino(), other.ino());
+        assert_eq!(one.nlink(), 2);
+    }
+
+    /// A copy is made into a tmpfs of its own alone: into the very place it
+    /// copies from (a mount that failed leaves the disk's own directory
+    /// there), and into a place that is apart but no tmpfs, nothing is
+    /// copied and it is said. One case on a tmpfs, one on a disk, so that
+    /// each of the two checks is held on its own; the disk's case is said
+    /// skipped where the host has no directory on a disk to give it.
+    #[test]
+    #[ignore = "run inside a mount namespace of its own by what_an_image_has_under_a_place_in_memory_is_in_it_in_a_namespace_of_its_own"]
+    fn inside_a_copy_goes_into_a_tmpfs_of_its_own_alone() {
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
+        let memory = tempfile::tempdir().unwrap();
+        nix::mount::mount(
+            Some("tmpfs"),
+            memory.path(),
+            Some("tmpfs"),
+            nix::mount::MsFlags::empty(),
+            None::<&str>,
+        )
+        .unwrap();
+        // A directory on a disk, not the host's temporary directory, which
+        // is a tmpfs on many hosts: /var/tmp, else where this test's program
+        // was built.
+        let built = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        let on_the_disk = [Some(PathBuf::from("/var/tmp")), built]
+            .into_iter()
+            .flatten()
+            .filter(|at| {
+                nix::sys::statfs::statfs(at)
+                    .is_ok_and(|found| found.filesystem_type() != nix::sys::statfs::TMPFS_MAGIC)
+            })
+            .find_map(|at| tempfile::tempdir_in(at).ok());
+        let place = memory.path().join("run");
+        std::fs::create_dir(&place).unwrap();
+        std::fs::write(place.join("kept"), b"kept").unwrap();
+        let device = std::fs::metadata(memory.path()).unwrap().dev();
+        let below = File::open(&place).unwrap();
+        assert_eq!(
+            copy_into(&below, &File::open(&place).unwrap(), device),
+            None,
+            "the place it copies from, a tmpfs"
+        );
+        assert_eq!(std::fs::read(place.join("kept")).unwrap(), b"kept");
+        let Some(on_the_disk) = on_the_disk else {
+            // Said as ./check counts a test its host cannot run whole: to the
+            // parent, which says it on standard error, and in the file
+            // VIRTAX_CHECK_SKIPPED names.
+            let line = "LACKING disks::memory::inside_a_copy_goes_into_a_tmpfs_of_its_own_alone: the case of a place apart that is no tmpfs, for neither /var/tmp nor the test's own directory is on a disk here\n";
+            drop(std::io::Write::write_all(
+                &mut std::io::stdout(),
+                line.as_bytes(),
+            ));
+            if let Some(file) = std::env::var_os("VIRTAX_CHECK_SKIPPED")
+                && let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(file)
+            {
+                drop(std::io::Write::write_all(&mut file, line.as_bytes()));
+            }
+            return;
+        };
+        assert_eq!(
+            copy_into(&below, &File::open(on_the_disk.path()).unwrap(), device),
+            None,
+            "a place apart that is no tmpfs"
+        );
+        assert!(!on_the_disk.path().join("kept").exists());
     }
 }

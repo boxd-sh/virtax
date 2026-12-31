@@ -16,8 +16,10 @@ import (
 // The image specification's whiteouts (its layer.md): an entry named
 // `.wh.<name>` removes <name>, and all under it, from the layers below its
 // own; one named `.wh..wh..opq` in a directory makes the directory opaque,
-// hiding everything the layers below have in it, while what its own layer
-// has in it stays, before the marker or after it.
+// hiding everything the layers below have in it. Either hides only what the
+// layers below have: what its own layer puts there stays, before it or
+// after it, and a directory removed there and made again by a layer above
+// holds nothing of the layers below.
 const (
 	whiteout = ".wh."
 	opaque   = ".wh..wh..opq"
@@ -25,13 +27,16 @@ const (
 
 // merged is the files of `img`'s layers as one tar, merged as the image
 // specification has them. It is mutate.Extract of go-containerregistry
-// v0.20.2 in all but two things: an opaque directory, which that does not
-// know, and a whiteout that names no sibling, which that applies to its own
-// directory or the one above: the same layers read in the same order, from the topmost down, each
-// entry taken from the first layer that names it, names cleaned, headers
-// kept as their layer has them (owner, mode, times, links) and written as
-// PAX, a file that replaces a directory hiding what was below in it, and the
-// tar ended before a failure to read a layer is told on the stream.
+// v0.20.2 in all but three things: an opaque directory, which that does not
+// know; a whiteout that names no sibling, which that applies to its own
+// directory or the one above; and a whiteout, or a file, below a directory
+// a layer above makes again, which that passes over, so that what was
+// removed comes back. The rest is the same: the layers read from the
+// topmost down, each entry taken from the first layer that names it, names
+// cleaned, headers kept as their layer has them (owner, mode, times, links)
+// and written as PAX, a file that replaces a directory hiding what was below
+// in it, and the tar ended before a failure to read a layer is told on the
+// stream.
 func merged(img v1.Image, scratch string) io.ReadCloser {
 	r, w := io.Pipe()
 	go func() {
@@ -58,9 +63,11 @@ func merge(img v1.Image, w io.Writer, scratch string) error {
 			return fmt.Errorf("reading layer contents: %w", err)
 		}
 		defer from.Close()
-		// What this layer makes opaque hides only the layers below it: kept
+		// What this layer makes opaque or removes hides only the layers below
+		// it, never what this layer itself puts there, before or after: kept
 		// aside until the whole layer is read.
 		opaquedHere := map[string]bool{}
+		removedHere := map[string]bool{}
 		hidden := &hiddenFiles{byName: map[string]*hiddenFile{}, scratch: scratch}
 		// The names this layer took: a second entry of one is no other
 		// name's content.
@@ -95,8 +102,10 @@ func merge(img v1.Image, w io.Writer, scratch string) error {
 				// specification does not have: it is passed over, neither
 				// applied nor written to the disk. Not refused: the image
 				// stays usable, and nothing of it is lost but a name that
-				// could never be a file.
-				if base == "" || base == "." || base == ".." {
+				// could never be a file. So is one that is itself a directory:
+				// a whiteout is a file, and a directory of that name removes
+				// nothing and is not made.
+				if base == "" || base == "." || base == ".." || header.Typeflag == tar.TypeDir {
 					continue
 				}
 			}
@@ -104,25 +113,34 @@ func merge(img v1.Image, w io.Writer, scratch string) error {
 			if header.Typeflag == tar.TypeDir {
 				name = header.Name
 			}
-			_, above := taken[name]
+			if removed {
+				if !under(taken, name) && !within(opaqued, name) {
+					removedHere[name] = true
+				}
+				continue
+			}
+			hides, above := taken[name]
+			if above && !hides && !takenHere[name] && header.Typeflag != tar.TypeDir {
+				// A directory a layer above makes, where this layer has a
+				// file: what the layers below had in it was replaced, for the
+				// layers above this one too.
+				opaquedHere[name] = true
+			}
 			if above || under(taken, name) || within(opaqued, name) {
 				// A file hidden by a layer above may still be this layer's
 				// content of another name of it, a hard link that stays:
 				// kept until the layer is read. Not one this layer gave
 				// twice: the name keeps its first entry, and a link to it
 				// is a link to that.
-				if !removed && isFile(header) && !takenHere[name] {
+				if isFile(header) && !takenHere[name] {
 					if err := hidden.keep(header, files); err != nil {
 						return err
 					}
 				}
 				continue
 			}
-			taken[name] = removed || header.Typeflag != tar.TypeDir
+			taken[name] = header.Typeflag != tar.TypeDir
 			takenHere[name] = true
-			if removed {
-				continue
-			}
 			if header.Typeflag == tar.TypeLink {
 				if kept := hidden.of(header.Linkname); kept != nil {
 					// The first name of the file that stays takes its
@@ -148,6 +166,16 @@ func merge(img v1.Image, w io.Writer, scratch string) error {
 			}
 		}
 		hidden.forget()
+		// A name this layer removes that a layer above, or this one, makes a
+		// directory again: the directory holds nothing of the layers below.
+		// One that nothing above has is removed, with all under it.
+		for name := range removedHere {
+			if hides, above := taken[name]; !above {
+				taken[name] = true
+			} else if !hides {
+				opaquedHere[name] = true
+			}
+		}
 		for dir := range opaquedHere {
 			opaqued[dir] = true
 		}

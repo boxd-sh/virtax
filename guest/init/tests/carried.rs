@@ -2,7 +2,7 @@
 //! vmm: the connections init had stay open in the machine, and the first
 //! byte init writes on one of them is answered with a reset, ending every
 //! call on it. The vmm makes the ask of how the machine's command ends on a
-//! connection of its own (`virtax_vmm::call::on_its_own`), so that its
+//! connection of its own (`virtax_vmm::call::kind`), so that its
 //! answer, written when its wait is up, ends no other call.
 
 mod common;
@@ -18,7 +18,7 @@ use tonic::transport::Channel;
 use virtax_init_proto::init::init_client::InitClient;
 use virtax_init_proto::init::{EndedRequest, ExecRequest};
 use virtax_program::testing::Running;
-use virtax_vmm::call::{Connections, ENDED, Watched, on_its_own};
+use virtax_vmm::call::{Connections, ENDED, Kind, Watched, kind};
 
 const EXEC: &str = "/virtax.init.Init/Exec";
 
@@ -206,13 +206,13 @@ async fn a_command_writing_nothing_runs_on_in_a_machine_carried_on_while_its_end
     })
     .await
     .unwrap();
-    let mut answers = InitClient::new(connections.of(on_its_own(EXEC), 1, open))
+    let mut answers = InitClient::new(connections.of(kind(EXEC), 1, open))
         .exec(ReceiverStream::new(receive))
         .await
         .unwrap()
         .into_inner();
     tokio::spawn(async move { while answers.message().await.ok().flatten().is_some() {} });
-    let mut asking = InitClient::new(connections.of(on_its_own(ENDED), 1, open));
+    let mut asking = InitClient::new(connections.of(kind(ENDED), 1, open));
     let asked = tokio::spawn(async move { asking.ended(EndedRequest { after: 0 }).await });
     for _ in 0..50 {
         if alive(&pid) {
@@ -257,15 +257,18 @@ async fn the_ask_of_how_the_command_ends_is_answered_again_on_a_new_connection_a
         .await
         .expect("the ask is answered, or fails, in time")
     };
-    let first = tokio::spawn(ask(connections.of(true, 1, open)));
+    let first = tokio::spawn(ask(connections.of(Kind::Ended, 1, open)));
     reached_init(&mut reached, 1).await;
     carry.send_replace(true);
     assert!(
         first.await.unwrap().is_err(),
         "the ask on the connection from before the carry-on fails at its answer"
     );
-    assert!(connections.broke(true, 1), "its connection is let go");
-    let again = ask(connections.of(true, 1, open)).await;
+    assert!(
+        connections.broke(Kind::Ended, 1),
+        "its connection is let go"
+    );
+    let again = ask(connections.of(Kind::Ended, 1, open)).await;
     assert!(
         again.is_ok(),
         "asked again on a new connection, it is answered: {again:?}"

@@ -81,7 +81,7 @@ fn a_name_that_resolves_to_a_private_address_fails_and_nothing_is_connected_to()
 #[test]
 fn a_url_to_any_address_that_is_not_public_fails_before_it_is_dialed() {
     for address in [
-        "10.20.63.10:5000",
+        "10.0.63.10:5000",
         "172.16.0.1",
         "192.168.1.1",
         "169.254.169.254",

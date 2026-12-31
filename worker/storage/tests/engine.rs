@@ -21,6 +21,9 @@ use through::Through;
 
 const MIB: u64 = 1 << 20;
 
+/// What a test has the record do once it has answered an ask.
+type AfterAsk = Box<dyn FnOnce(&mut State) + Send>;
+
 struct State {
     volumes: HashMap<VolumeName, Volume>,
     segments: Vec<Segment>,
@@ -40,6 +43,9 @@ struct State {
     /// slow to answer would leave a push to place what a copy began; none,
     /// every loan is answered at once.
     lends_before_held: Option<usize>,
+    /// Set by a test: run on the record once the next ask of a volume is
+    /// answered, so that the ask after it finds what it changed.
+    after_next_volume_ask: Option<AfterAsk>,
 }
 
 impl State {
@@ -106,6 +112,7 @@ impl Record {
                 kept: 0,
                 grants_held: false,
                 lends_before_held: None,
+                after_next_volume_ask: None,
             })),
         }
     }
@@ -244,6 +251,9 @@ impl Cluster for View {
             .filter(|segment| segment.usage != Use::Free)
             .cloned()
             .collect();
+        if let Some(then) = state.after_next_volume_ask.take() {
+            then(&mut state);
+        }
         Ok((found, segments))
     }
 
@@ -1240,6 +1250,13 @@ impl WritesHeld {
 
     fn holds(&self) -> usize {
         self.held.lock().expect("held").as_ref().map_or(0, Vec::len)
+    }
+
+    /// The bytes of the writes it holds.
+    fn held_bytes(&self) -> u64 {
+        self.held.lock().expect("held").as_ref().map_or(0, |held| {
+            held.iter().map(|(_, data, _)| data.len() as u64).sum()
+        })
     }
 
     /// Fails the first write it holds, holding the others still.
@@ -6882,6 +6899,27 @@ fn until_seen(engine: &Engine, tight: bool) {
     }
 }
 
+/// How long a test waits for the room keeper to get somewhere it only has
+/// to get to, at whatever pace the host allows: a bound of the test's own
+/// patience, never a promise of the keeper's.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// As [`until_kept`], within [`PATIENCE`], naming `what` it waited for.
+fn until_kept_for(engine: &Engine, what: &str, done: impl Fn(RoomKept) -> bool) -> RoomKept {
+    let started = std::time::Instant::now();
+    loop {
+        let kept = engine.room_kept();
+        if done(kept) {
+            return kept;
+        }
+        assert!(
+            started.elapsed() < PATIENCE,
+            "{what}: not within {PATIENCE:?}: {kept:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn until_kept(engine: &Engine, within: Duration, done: impl Fn(RoomKept) -> bool) -> RoomKept {
     let started = std::time::Instant::now();
     loop {
@@ -7407,16 +7445,18 @@ fn chunks_kept_while_the_disk_had_room_are_let_go_of_at_once_when_writes_wait_ag
     // Opened before the back-off: only the chunks a read keeps are new.
     let read = other.warm(&volume).expect("warm on another worker");
     let watched = Watched::new(&other, 0);
-    let backing_off = until_kept(&other, Duration::from_secs(8), |kept| kept.turns >= 3);
+    let backing_off = until_kept_for(&other, "three turns that free nothing", |kept| {
+        kept.turns >= 3
+    });
     watched.set(PLENTY);
-    until_kept(&other, Duration::from_secs(3), |kept| kept.back_said == 1);
+    until_kept_for(&other, "the room back said", |kept| kept.back_said == 1);
     let cached = on_disk(&theirs);
     model.check(&read);
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + PATIENCE;
     while on_disk(&theirs) < cached + 8 * MIB {
         assert!(
             std::time::Instant::now() < deadline,
-            "what the read fetched is kept"
+            "what the read fetched is kept, within {PATIENCE:?}"
         );
         thread::sleep(Duration::from_millis(20));
     }
@@ -7427,7 +7467,7 @@ fn chunks_kept_while_the_disk_had_room_are_let_go_of_at_once_when_writes_wait_ag
     );
     let waiting = std::time::Instant::now();
     watched.set(0);
-    until_kept(&other, Duration::from_secs(10), |kept| {
+    until_kept_for(&other, "what was kept let go of", |kept| {
         kept.freed > before.freed
     });
     // At once, not at the end of the back-off: after three turns that freed
@@ -7438,6 +7478,11 @@ fn chunks_kept_while_the_disk_had_room_are_let_go_of_at_once_when_writes_wait_ag
         "what was kept was let go of {:?} after the writes began to wait",
         waiting.elapsed()
     );
+    // Said half a second after the keeper's first chance at the wait; then
+    // a while more says nothing else.
+    until_kept_for(&other, "the wait said", |kept| {
+        kept.short_said > before.short_said
+    });
     thread::sleep(Duration::from_millis(1500));
     let kept = other.room_kept();
     assert_eq!(
@@ -10229,17 +10274,19 @@ fn a_save_whose_write_fails_writes_nothing_again_until_every_write_of_its_try_ha
         let engine = Arc::clone(&engine);
         std::thread::spawn(move || engine.save_memory(&layer, &source))
     };
-    let until = Instant::now() + Duration::from_secs(10);
-    let mut held = 0;
-    loop {
-        std::thread::sleep(Duration::from_millis(100));
-        let now = gated.holds();
-        if now >= 2 && now == held {
-            break;
-        }
-        held = now;
-        assert!(Instant::now() < until, "the save has writes on their way");
+    // Every write of the try on its way: the save is under what the pool
+    // lets be on its way at once, so it issues all of it, and a segment's
+    // header passes, so what is held is the layer's bytes.
+    let until = Instant::now() + Duration::from_secs(60);
+    while gated.held_bytes() < size {
+        assert!(
+            Instant::now() < until,
+            "every write of the save on its way, within a minute: {} of {size} bytes",
+            gated.held_bytes()
+        );
+        std::thread::sleep(Duration::from_millis(5));
     }
+    let held = gated.holds();
     gated.fail_one();
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
@@ -10284,16 +10331,17 @@ fn a_stopped_save_returns_only_once_every_write_it_issued_has_answered() {
         let engine = Arc::clone(&engine);
         std::thread::spawn(move || engine.save_memory(&layer, &source))
     };
-    let until = Instant::now() + Duration::from_secs(10);
-    let mut held = 0;
-    loop {
-        std::thread::sleep(Duration::from_millis(100));
-        let now = gated.holds();
-        if now >= 2 && now == held {
-            break;
-        }
-        held = now;
-        assert!(Instant::now() < until, "the save has writes on their way");
+    // As many writes on their way as the pool lets be at once, a piece
+    // each: the save issues no more until one answers.
+    let most = usize::try_from(PoolIo::writes_in_flight(gated.as_ref()) / MIB).expect("a count");
+    let until = Instant::now() + Duration::from_secs(60);
+    while gated.holds() < most {
+        assert!(
+            Instant::now() < until,
+            "the save has {most} writes on their way, within a minute: {}",
+            gated.holds()
+        );
+        std::thread::sleep(Duration::from_millis(5));
     }
     let _ = engine.stop_within(Duration::from_millis(100));
     gated.let_one_go();

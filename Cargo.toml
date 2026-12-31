@@ -20,6 +20,7 @@ members = [
     "guest/program",
     "guest/kernel",
     "ingress/bin",
+    "ingress/zones",
     "installer",
     "machine",
     "plugins/try",
@@ -70,6 +71,7 @@ virtax-init-proto = { path = "guest/init/proto" }
 virtax-fabric = { path = "fabric" }
 virtax-fabric-maps = { path = "fabric/maps" }
 virtax-network = { path = "worker/network" }
+virtax-zones = { path = "ingress/zones" }
 virtax-forward-path = { path = "worker/network/forward" }
 virtax-network-maps = { path = "worker/network/maps" }
 virtax-machine = { path = "machine" }

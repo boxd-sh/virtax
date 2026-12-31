@@ -3,7 +3,7 @@
 
 use std::error::Error;
 
-use virtax::{Client, HostTarget, Net, PortProtocol, RangeUse, Size, Target};
+use virtax::{Arrival, Client, HostTarget, Net, PortProtocol, RangeUse, Size, Target};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -21,15 +21,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .from_image("docker.io/library/nginx:1.29")
         .await?;
     client.disk(&boot.id).ready().await?;
-    let machine = client
+    // A port and a host are made for it once it runs.
+    let machine = match client
         .machines()
         .create_oci(&boot.id, Size::default())
         .name("reached")
         .net(Net::new("main", &network.id))
         .wait()
         .await?
-        .machine()
-        .clone();
+    {
+        Arrival::Arrived(machine) => machine,
+        other => return Err(format!("the machine did not start: {other:?}").into()),
+    };
 
     let port = client
         .ports()
@@ -53,7 +56,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     client.port(&port.id).release().await?;
-    client.machine(&machine.id).stop().force().wait().await?;
+    // Removed once it has stopped: while it stops, it refuses to be removed.
+    match client.machine(&machine.id).stop().force().wait().await? {
+        Arrival::Arrived(_) => {}
+        other => return Err(format!("the machine did not stop: {other:?}").into()),
+    }
     client.machine(&machine.id).remove().await?;
     client.disk(&boot.id).remove().await?;
     client.network(&network.id).remove().await?;
