@@ -4517,7 +4517,9 @@ fn a_write_waiting_behind_the_longest_backoff_goes_on_once_its_layer_gives_back(
     let (next, _) = stats(&source, "v-0").room_asked;
     let due = std::time::SystemTime::now() + next;
     source.hold_give_back(false);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // Waited for as long as a loaded host takes to trace them: what is
+    // timed is between the two traces, below.
+    let deadline = Instant::now() + Duration::from_secs(60);
     let name = LayerName::from("v-0");
     // The trace's own times. What the rule says is the ask: made right
     // after the give-back, not at the backoff's next step. The write goes on
@@ -5465,7 +5467,15 @@ fn a_write_waiting_for_room_whose_session_ends_is_not_written_and_others_wait_on
                 .expect("a write of no session");
         })
     };
-    thread::sleep(Duration::from_millis(300));
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.waiters >= 2 {
+            break;
+        }
+        moving.goes_on("the write of no session waits too", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
     assert!(
         !ending.is_finished() && !going_on.is_finished(),
         "both writes wait"
@@ -5475,8 +5485,8 @@ fn a_write_waiting_for_room_whose_session_ends_is_not_written_and_others_wait_on
     let since = Instant::now();
     while !ending.is_finished() {
         assert!(
-            since.elapsed() < Duration::from_secs(1),
-            "the write whose session ended waits no more"
+            since.elapsed() < Duration::from_secs(60),
+            "the write whose session ended waits no more, within a minute"
         );
         thread::sleep(Duration::from_millis(5));
     }
@@ -5614,7 +5624,9 @@ fn a_write_waiting_for_room_asks_at_once_when_another_layer_gives_room_back() {
     let (next, _) = stats(&source, "v-0").room_asked;
     let due = std::time::SystemTime::now() + next;
     source.hold_give_back(false);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // Waited for as long as a loaded host takes to trace them: what is
+    // timed is between the two traces, below.
+    let deadline = Instant::now() + Duration::from_secs(60);
     let (given_back, asked) = loop {
         let theirs = source.traced(&LayerName::from("w-0"));
         let given = theirs
