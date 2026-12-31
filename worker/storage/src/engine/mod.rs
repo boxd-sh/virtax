@@ -10,6 +10,7 @@ pub use format::{BLOCK, SegmentHeader, SegmentKind};
 mod import;
 mod layer;
 mod memory;
+mod merge;
 mod pieces;
 mod pin;
 mod place;

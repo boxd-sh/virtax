@@ -342,6 +342,8 @@ impl TryFrom<wire::Ordered> for Order {
                 volume: unchain.volume.into(),
                 layers: unchain.layers.into_iter().map(LayerName::from).collect(),
             },
+            // Not ordered by this worker yet: the rules 17 decider orders them.
+            O::Merge(_) | O::Replace(_) => return Err(()),
             O::Follow(follow) => Order::Follow {
                 volume: follow.volume.into(),
                 through: None,
@@ -2558,6 +2560,8 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Deleting(_)
         | T::Unwritten(_)
         | T::Unchained(_)
+        | T::Merged(_)
+        | T::Replaced(_)
         | T::Empty(_)
         | T::Waiting(_)
         | T::Saving(_)

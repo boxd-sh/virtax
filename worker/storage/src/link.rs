@@ -200,7 +200,9 @@ impl Said {
             | Told::Deleted(_)
             | Told::Deleting(_)
             | Told::Unwritten { .. }
-            | Told::Unchained { .. } => {}
+            | Told::Unchained { .. }
+            | Told::Merged { .. }
+            | Told::Replaced { .. } => {}
         }
     }
 
@@ -685,6 +687,7 @@ impl Link {
             answers_known_store: true,
             keeps_pins: true,
             lets_go: true,
+            merges: true,
         };
         let mut state = self.state();
         state.said.sizes = Some(told.clone());

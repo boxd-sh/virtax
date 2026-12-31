@@ -360,6 +360,18 @@ impl Cluster for View {
                 }
             }
         }
+        // From rules 17 a merge's layer is sealed in the places its merge
+        // names, as a whole that names them is.
+        if let Told::Merged { into, places, .. } = &told {
+            let into = AnyLayer::Disk(into.clone());
+            for segment in &mut state.segments {
+                if places.contains(&(segment.on.clone(), segment.at)) {
+                    segment.usage = Use::Sealed {
+                        layer: into.clone(),
+                    };
+                }
+            }
+        }
         if let Told::GivenBack { layer, segments } = &told {
             for segment in &mut state.segments {
                 let named = segments
@@ -1614,6 +1626,7 @@ fn watch(what: &str, limit: Duration, place: &Place, layers: &[(&Arc<Engine>, &s
     Watch { done }
 }
 
+#[derive(Clone)]
 struct Model {
     bytes: Vec<u8>,
 }
@@ -5443,6 +5456,9 @@ mod set_aside;
 
 #[path = "engine/seen_bench.rs"]
 mod seen_bench;
+
+#[path = "engine/merges.rs"]
+mod merges;
 
 #[path = "engine/pool_reads.rs"]
 mod pool_reads;

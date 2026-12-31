@@ -182,6 +182,20 @@ pub enum Told {
         volume: VolumeName,
         layers: Vec<LayerName>,
     },
+    /// From rules 17: frozen layers `run` of `volume`, bottom to top, merged
+    /// into `into`, whole in the pool in `places`, which this worker holds.
+    Merged {
+        volume: VolumeName,
+        run: Vec<LayerName>,
+        into: LayerName,
+        places: Vec<(PoolName, u64)>,
+    },
+    /// From rules 17: `volume` reads through `into` here, and no read here
+    /// reads the layers its merge replaced any more.
+    Replaced {
+        volume: VolumeName,
+        into: LayerName,
+    },
     Pushed {
         layer: LayerName,
         through: u64,
