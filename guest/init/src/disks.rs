@@ -527,7 +527,12 @@ fn memory_over(root: &Path, at: &Path, usual: Usual) -> Memory {
 }
 
 fn made_over(root: &Path, at: &Path, usual: Usual) -> Copied {
-    let below = made_on_the_disk(at, usual).or_else(|| File::open(at).ok());
+    let made = made_on_the_disk(at, usual);
+    // A place the start made, at this boot or an earlier one, is not the
+    // image's: the place in memory has the usual owner and mode whatever the
+    // disk's directory came to have, a disk that cannot be changed among them.
+    let mut the_start_s = made.is_some();
+    let below = made.or_else(|| File::open(at).ok());
     let mut copied = Copied {
         left: 0,
         off_the_disk: false,
@@ -545,7 +550,7 @@ fn made_over(root: &Path, at: &Path, usual: Usual) -> Copied {
         on_the_disk
     });
     if let Some(below) = &below {
-        left_by_an_earlier_start(below, path, usual);
+        the_start_s |= left_by_an_earlier_start(below, path, usual);
     }
     // Mounted closed, root's alone, and opened to what the image gives it
     // by [`owned_as`]: a place that cannot be given it stays closed.
@@ -563,6 +568,7 @@ fn made_over(root: &Path, at: &Path, usual: Usual) -> Copied {
     if let Some(placed) = &placed {
         let own = below
             .as_ref()
+            .filter(|_| !the_start_s)
             .and_then(|below| below.metadata().ok())
             .map_or((0, 0, usual.mode), |found| {
                 (found.uid(), found.gid(), found.mode() & 0o7777)
@@ -625,13 +631,14 @@ fn made_on_the_disk(at: &Path, usual: Usual) -> Option<File> {
 /// Gives `below`, the disk's own directory at a place, the usual mode when
 /// it is as a start of an earlier release left it, root's, empty and with
 /// `usual.left`, and says so once: the next boot finds it so already.
-fn left_by_an_earlier_start(below: &File, at: &str, usual: Usual) {
+/// Whether it was so left, whether or not the disk could be changed.
+fn left_by_an_earlier_start(below: &File, at: &str, usual: Usual) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let Some(left) = usual.left else {
-        return;
+        return false;
     };
     let Ok(found) = below.metadata() else {
-        return;
+        return false;
     };
     let as_left =
         found.is_dir() && (found.uid(), found.gid(), found.mode() & 0o7777) == (0, 0, left);
@@ -640,7 +647,7 @@ fn left_by_an_earlier_start(below: &File, at: &str, usual: Usual) {
             .is_ok_and(|mut entries| entries.next().is_none())
     };
     if !(as_left && empty()) {
-        return;
+        return false;
     }
     match below.set_permissions(std::fs::Permissions::from_mode(usual.mode)) {
         Ok(()) => tracing::warn!(
@@ -650,9 +657,10 @@ fn left_by_an_earlier_start(below: &File, at: &str, usual: Usual) {
         Err(error) => tracing::warn!(
             at,
             %error,
-            "the boot disk has here what a start of an earlier release left, and it cannot be given the usual mode"
+            "the boot disk has here what a start of an earlier release left, and it cannot be given the usual mode on the disk: the place in memory has it"
         ),
     }
+    true
 }
 
 /// Gives `placed`, the tmpfs just mounted, the owner and then the mode
@@ -1486,7 +1494,7 @@ mod memory {
         }
         let _ = child.wait();
         assert!(
-            said.contains("test result: ok. 9 passed") && !said.contains("FAILED"),
+            said.contains("test result: ok. 10 passed") && !said.contains("FAILED"),
             "{said}"
         );
     }
@@ -1633,6 +1641,62 @@ mod memory {
         );
         nix::mount::umount2(&tmp, nix::mount::MntFlags::empty()).unwrap();
         assert_eq!(mode(&tmp), 0o755);
+    }
+
+    /// A /tmp an earlier start left on a boot disk that cannot be changed,
+    /// root's, empty and 755, stays 755 on the disk, and the place in memory
+    /// has the usual mode all the same: a user that is not root has a /tmp.
+    #[test]
+    #[ignore = "run inside a mount namespace of its own by what_an_image_has_under_a_place_in_memory_is_in_it_in_a_namespace_of_its_own"]
+    fn inside_a_tmp_an_earlier_start_left_on_a_disk_that_cannot_be_changed_is_usual_in_memory() {
+        use std::os::unix::fs::MetadataExt;
+        crate::off_the_host::refuse_on_this_host(&[crate::off_the_host::Namespace::Mount]);
+        let disk = tempfile::tempdir().unwrap();
+        nix::mount::mount(
+            Some("tmpfs"),
+            disk.path(),
+            Some("tmpfs"),
+            nix::mount::MsFlags::empty(),
+            Some("mode=0755"),
+        )
+        .unwrap();
+        let tmp = disk.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        nix::mount::mount(
+            None::<&str>,
+            disk.path(),
+            None::<&str>,
+            nix::mount::MsFlags::MS_REMOUNT | nix::mount::MsFlags::MS_RDONLY,
+            None::<&str>,
+        )
+        .expect("the disk is made read-only");
+        assert_eq!(
+            File::open(&tmp)
+                .unwrap()
+                .set_permissions(std::fs::Permissions::from_mode(0o1777))
+                .expect_err("the disk's directory cannot be changed")
+                .raw_os_error(),
+            Some(libc::EROFS)
+        );
+        let made = memory_over(disk.path(), &tmp, TMP_USUAL);
+        assert!(
+            matches!(made, Memory::Made(Copied { left: 0, .. })),
+            "the start goes on: {made:?}"
+        );
+        assert_eq!(
+            nix::sys::statfs::statfs(&tmp).unwrap().filesystem_type(),
+            nix::sys::statfs::TMPFS_MAGIC
+        );
+        let found = std::fs::metadata(&tmp).unwrap();
+        assert_eq!(
+            (found.uid(), found.gid(), mode(&tmp)),
+            (0, 0, 0o1777),
+            "the place in memory has the usual owner and mode"
+        );
+        nix::mount::umount2(&tmp, nix::mount::MntFlags::empty()).unwrap();
+        assert_eq!(mode(&tmp), 0o755, "the disk is as it was");
+        nix::mount::umount2(disk.path(), nix::mount::MntFlags::empty()).unwrap();
     }
 
     /// A place that cannot be given the owner and mode the image gives it
