@@ -8,6 +8,12 @@
 //!   the module holds of it, or that it has no such layer; changes nothing.
 //!   The module lists no layer names, so names come from the worker's and the
 //!   storage server's logs (worker/try/leftover-layers).
+//! - `cover LAYER...`: the memory layers of one region's chain, oldest first:
+//!   for each, the bytes the module holds of it and how many of them a layer
+//!   above it holds too; and for the chain, the bytes all its layers hold
+//!   together against the bytes of the newest version of each page (what a
+//!   first copy that brings only what no newer layer holds would hold);
+//!   changes nothing.
 //! - `forget LAYER...`: forgets each memory layer named; says what the module
 //!   holds before and after. Only with the worker stopped: it refuses while a
 //!   virtax-worker process runs here (the worker and the storage server both
@@ -30,10 +36,12 @@ enum Command {
     Held,
     Regions,
     Holds(Vec<MemoryLayerName>),
+    Cover(Vec<MemoryLayerName>),
     Forget(Vec<MemoryLayerName>),
 }
 
-const USAGE: &str = "usage: virtax-module-look held | regions | holds LAYER... | forget LAYER...";
+const USAGE: &str =
+    "usage: virtax-module-look held | regions | holds LAYER... | cover LAYER... | forget LAYER...";
 
 fn names(rest: &[String]) -> Result<Vec<MemoryLayerName>, String> {
     if rest.is_empty() {
@@ -52,6 +60,7 @@ fn command(args: &[String]) -> Result<Command, String> {
         [what] if what == "held" => Ok(Command::Held),
         [what] if what == "regions" => Ok(Command::Regions),
         [what, rest @ ..] if what == "holds" => names(rest).map(Command::Holds),
+        [what, rest @ ..] if what == "cover" => names(rest).map(Command::Cover),
         [what, rest @ ..] if what == "forget" => names(rest).map(Command::Forget),
         _ => Err(USAGE.to_owned()),
     }
@@ -148,6 +157,83 @@ fn holds(control: &Control, layers: &[MemoryLayerName]) -> Result<String, String
         })
         .collect::<Result<Vec<_>, _>>()
         .map(|lines| lines.join("\n"))
+}
+
+/// The bytes `runs` and `above` both hold, each a list of runs that do not
+/// overlap one another.
+fn overlap(runs: &[Pages], above: &[(u64, u64)]) -> u64 {
+    runs.iter()
+        .map(|run| {
+            let (from, to) = (run.from.0, run.from.0 + run.size.0);
+            above
+                .iter()
+                .map(|&(start, end)| end.min(to).saturating_sub(start.max(from)))
+                .sum::<u64>()
+        })
+        .sum()
+}
+
+/// `spans` with `runs` added, kept sorted and with overlapping or touching
+/// spans joined.
+fn joined(spans: &[(u64, u64)], runs: &[Pages]) -> Vec<(u64, u64)> {
+    let mut all: Vec<(u64, u64)> = spans
+        .iter()
+        .copied()
+        .chain(runs.iter().map(|run| (run.from.0, run.from.0 + run.size.0)))
+        .collect();
+    all.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(all.len());
+    for (start, end) in all {
+        match out.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => out.push((start, end)),
+        }
+    }
+    out
+}
+
+/// For a chain's layers' runs, oldest first: each layer's held and covered
+/// bytes (covered: held by a layer above it too), and the chain's held
+/// bytes and the bytes of its union.
+fn coverage(chain: &[Vec<Pages>]) -> (Vec<(u64, u64)>, u64, u64) {
+    let mut above: Vec<(u64, u64)> = Vec::new();
+    let mut each = vec![(0, 0); chain.len()];
+    for (at, runs) in chain.iter().enumerate().rev() {
+        let held: u64 = runs.iter().map(|run| run.size.0).sum();
+        each[at] = (held, overlap(runs, &above));
+        above = joined(&above, runs);
+    }
+    let held = each.iter().map(|(held, _)| held).sum();
+    let union = above.iter().map(|(start, end)| end - start).sum();
+    (each, held, union)
+}
+
+fn cover_lines(layers: &[MemoryLayerName], chain: &[Vec<Pages>]) -> String {
+    let (each, held, union) = coverage(chain);
+    let mut lines: Vec<String> = layers
+        .iter()
+        .zip(&each)
+        .map(|(layer, (held, covered))| {
+            format!("{{\"layer\":\"{layer}\",\"bytes\":{held},\"covered\":{covered}}}")
+        })
+        .collect();
+    lines.push(format!(
+        "{{\"chain\":{},\"held\":{held},\"newest\":{union}}}",
+        layers.len()
+    ));
+    lines.join("\n")
+}
+
+fn cover(control: &Control, layers: &[MemoryLayerName]) -> Result<String, String> {
+    let chain = layers
+        .iter()
+        .map(|layer| match control.holds(layer) {
+            Ok(Ok(runs)) => Ok(runs),
+            Ok(Err(_)) => Err(format!("the module has no layer {layer}")),
+            Err(error) => Err(format!("holds {layer}: {error}")),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(cover_lines(layers, &chain))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +347,7 @@ fn main() -> ExitCode {
         Command::Held => held(&control),
         Command::Regions => regions(&control),
         Command::Holds(layers) => holds(&control, layers),
+        Command::Cover(layers) => cover(&control, layers),
         Command::Forget(layers) => forget(&control, layers),
     };
     match answer {
@@ -406,5 +493,44 @@ mod tests {
             r#"{"abi":2,"in_memory":9035776,"put_away":0,"room":0,"layers":2,"regions":0}"#
         );
         assert!(held_line(&held_of(0, 0), None).starts_with(r#"{"abi":null,"#));
+    }
+
+    fn run(from: u64, size: u64) -> Pages {
+        Pages {
+            from: Bytes(from),
+            size: Bytes(size),
+        }
+    }
+
+    /// The issue's shape: 1024 at the bottom, 512 of it written again
+    /// above, then 256 of those again: the chain holds 1792 bytes, of which
+    /// 1024 are the newest of each page; each layer's covered part is what
+    /// the layers above hold of it.
+    #[test]
+    fn a_chain_s_coverage_is_what_the_layers_above_hold_of_each() {
+        let chain = vec![
+            vec![run(0, 1024)],
+            vec![run(0, 256), run(512, 256)],
+            vec![run(0, 128), run(896, 128)],
+        ];
+        let (each, held, union) = coverage(&chain);
+        assert_eq!(each, vec![(1024, 640), (512, 128), (256, 0)]);
+        assert_eq!((held, union), (1792, 1024));
+        assert_eq!(
+            command(&args(&["cover", "mem-a", "mem-b"])),
+            Ok(Command::Cover(vec![layer("mem-a"), layer("mem-b")]))
+        );
+        assert!(
+            cover_lines(&[layer("a"), layer("b"), layer("c")], &chain)
+                .ends_with("{\"chain\":3,\"held\":1792,\"newest\":1024}")
+        );
+    }
+
+    #[test]
+    fn runs_that_touch_are_joined() {
+        assert_eq!(
+            joined(&[(0, 4)], &[run(4, 4), run(10, 2)]),
+            vec![(0, 8), (10, 12)]
+        );
     }
 }
