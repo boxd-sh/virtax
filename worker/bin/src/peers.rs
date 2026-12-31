@@ -892,7 +892,7 @@ mod tests {
             public: vec![
                 virtax_network::PublicFlow {
                     flow,
-                    ingress: "10.20.63.11".parse().unwrap(),
+                    ingress: "10.0.63.11".parse().unwrap(),
                     answers: None,
                 },
                 virtax_network::PublicFlow {
@@ -900,7 +900,7 @@ mod tests {
                         other_port: 40_001,
                         ..flow
                     },
-                    ingress: "10.20.63.11".parse().unwrap(),
+                    ingress: "10.0.63.11".parse().unwrap(),
                     answers: Some("203.0.113.10:443".parse().unwrap()),
                 },
             ],
@@ -909,7 +909,7 @@ mod tests {
                     transport: virtax_network::Transport::Udp,
                     ..flow
                 },
-                card_of: "10.20.63.21".parse().unwrap(),
+                card_of: "10.0.63.21".parse().unwrap(),
                 idle: std::time::Duration::from_millis(1500),
                 left: Some(std::time::Duration::from_secs(60)),
             }],

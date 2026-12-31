@@ -37,8 +37,8 @@ fn rewrite_all<K: virtax_cluster::state::Held>(state: &mut State, change: impl F
 
 fn names() -> Vec<String> {
     vec![
-        String::from("api.staging.virtax.dev"),
-        String::from("app.staging.virtax.dev"),
+        String::from("api.cluster.example.com"),
+        String::from("app.cluster.example.com"),
     ]
 }
 
@@ -58,7 +58,7 @@ fn ingress(health: Health) -> Member {
 
 fn zone() -> Zone {
     Zone {
-        domain: String::from("staging.virtax.dev"),
+        domain: String::from("cluster.example.com"),
         ..Default::default()
     }
 }
@@ -120,7 +120,7 @@ fn a_zone_and_a_live_dns_listener_are_ordered_once() {
 fn http_is_proven_only_with_a_live_ingress_node_that_holds_a_hosts_address() {
     let mut range = Range {
         held: vec![Held {
-            address: String::from("10.20.63.101"),
+            address: String::from("10.0.63.101"),
             by: String::from("ingress-0"),
         }],
         ..Default::default()
@@ -234,13 +234,13 @@ fn an_issuer_that_proves_both_ways_uses_dns_in_a_handed_over_zone_and_http_elsew
         vec![zone()],
         Vec::new(),
     );
-    let inside = vec![String::from("api.staging.virtax.dev")];
+    let inside = vec![String::from("api.cluster.example.com")];
     let outside = vec![String::from("demo3.virtax.dev")];
     let mixed = vec![
-        String::from("api.staging.virtax.dev"),
+        String::from("api.cluster.example.com"),
         String::from("demo3.virtax.dev"),
     ];
-    let wildcard = vec![String::from("*.staging.virtax.dev")];
+    let wildcard = vec![String::from("*.cluster.example.com")];
     assert_eq!(
         way(&state, &inside, &both()),
         configuration::Challenge::Http01,

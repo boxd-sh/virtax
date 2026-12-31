@@ -7604,23 +7604,23 @@ mod tests {
         hold(
             &mut state,
             "ingress-0",
-            Some(("109.94.97.83", "NS1.staging.virtax.dev.")),
+            Some(("203.0.113.83", "NS1.cluster.example.com.")),
         );
         let zone: proto::Zone = done(apply_to(
             &mut state,
             change(Change::CreateZone(proto::CreateZone {
                 id: String::from("z1"),
                 made: None,
-                domain: String::from("staging.virtax.dev"),
+                domain: String::from("cluster.example.com"),
                 name_servers: vec![String::from("1.1.1.1")],
                 described: None,
             })),
         ));
-        assert_eq!(zone.name_servers, ["ns1.staging.virtax.dev"]);
-        let records = records_of(&zone, "ns1.staging.virtax.dev");
+        assert_eq!(zone.name_servers, ["ns1.cluster.example.com"]);
+        let records = records_of(&zone, "ns1.cluster.example.com");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].kind(), proto::RecordKind::A);
-        assert_eq!(records[0].values, ["109.94.97.83"]);
+        assert_eq!(records[0].values, ["203.0.113.83"]);
         assert_eq!(records[0].by(), proto::dns_record::By::Cluster);
 
         hold(
@@ -7630,18 +7630,18 @@ mod tests {
         );
         assert_eq!(
             first_zone(&state).name_servers,
-            ["ns1.staging.virtax.dev", "ns2.example.net"]
+            ["ns1.cluster.example.com", "ns2.example.net"]
         );
         assert!(records_of(first_zone(&state), "ns2.example.net").is_empty());
 
         hold(
             &mut state,
             "ingress-0",
-            Some(("109.94.97.84", "ns1.staging.virtax.dev")),
+            Some(("203.0.113.84", "ns1.cluster.example.com")),
         );
-        let records = records_of(first_zone(&state), "ns1.staging.virtax.dev");
+        let records = records_of(first_zone(&state), "ns1.cluster.example.com");
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].values, ["109.94.97.84"]);
+        assert_eq!(records[0].values, ["203.0.113.84"]);
 
         done::<proto::Member>(apply_to(
             &mut state,
@@ -7660,7 +7660,7 @@ mod tests {
             })),
         ));
         assert_eq!(first_zone(&state).name_servers, ["ns2.example.net"]);
-        assert!(records_of(first_zone(&state), "ns1.staging.virtax.dev").is_empty());
+        assert!(records_of(first_zone(&state), "ns1.cluster.example.com").is_empty());
 
         hold(&mut state, "ingress-1", None);
         assert!(first_zone(&state).name_servers.is_empty());

@@ -132,8 +132,8 @@ mod tests {
             Api::Own("api.example.com".parse().unwrap())
         );
         assert_eq!(
-            "10.20.63.10".parse::<Api>().unwrap(),
-            Api::Own("10.20.63.10".parse().unwrap())
+            "10.0.63.10".parse::<Api>().unwrap(),
+            Api::Own("10.0.63.10".parse().unwrap())
         );
         let outside = "https://api.example.com".parse::<Api>().unwrap();
         assert_eq!(
