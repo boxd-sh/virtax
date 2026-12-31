@@ -22,7 +22,28 @@ pub(super) struct Journal(
     /// Places given back while their layer may still write them, found as
     /// each give-back is applied: what, the place, the layer.
     Arc<Mutex<Vec<Wrong>>>,
+    /// The stretches of the log the journal may have missed, and why.
+    Arc<Mutex<Vec<Gap>>>,
+    /// Held by the follow that reads now: a newer one waits for it.
+    Arc<tokio::sync::Mutex<()>>,
+    /// Moved on at each follow: the one before reads what it was told
+    /// already, and ends.
+    Arc<tokio::sync::watch::Sender<u64>>,
 );
+
+/// Log indices the journal may have missed, from and through, and why: a
+/// change agreed there is in the record and not in the journal.
+pub(super) type Gap = (u64, u64, &'static str);
+
+/// Why the journal may have missed what came before its next change.
+const STARTED_AGAIN: &str =
+    "the control node started again, and the journal follows it only once it is up";
+const FELL_BEHIND: &str =
+    "the journal fell behind the control node's changes, which let the oldest go";
+
+/// How long a follow of a control node started again waits for the follow
+/// before to read what it was told: past it, it reads on its own.
+const HANDED_OVER: Duration = Duration::from_secs(5);
 
 /// A change applied: its log index, how it shows, the places it names.
 type Applied = (u64, String, BTreeSet<u64>);
@@ -91,45 +112,113 @@ impl Journal {
     }
 
     /// Keeps every change `control`, the control node started again, applies
-    /// from now on, after what its run before applied.
+    /// from now on, after what its run before applied. The follow before
+    /// reads what it was told and ends first; what the new node applied
+    /// before it is followed is a gap, said with the indices it spans.
     pub(super) fn follow(&self, control: &Nodes, pool: &Path, stop: &CancellationToken) {
-        let journal = self;
         let (pool, nodes) = (pool.to_owned(), control.repository().clone());
         let mut agreed = control
             .repository()
             .subscribe()
             .expect("the control node keeps the agreed state");
-        let (kept, stop) = (journal.clone(), stop.clone());
+        let after_another = !self.0.lock().unwrap().is_empty();
+        self.4.send_modify(|follows| *follows += 1);
+        let mut newer = self.4.subscribe();
+        newer.mark_unchanged();
+        let (kept, stop) = (self.clone(), stop.clone());
         tokio::spawn(async move {
+            let _reading = tokio::time::timeout(HANDED_OVER, Arc::clone(&kept.3).lock_owned())
+                .await
+                .ok();
+            let mut behind = after_another.then_some(STARTED_AGAIN);
             loop {
                 tokio::select! {
                     () = stop.cancelled() => return,
-                    next = agreed.recv() => match next {
-                        Ok(applied) => {
-                            // A control node started again may apply again
-                            // what it applied before it stopped.
-                            if kept.0.lock().unwrap().last().is_some_and(|(at, _, _)| *at >= applied.at.0) {
-                                continue;
-                            }
-                            let shown = format!("{:?}", applied.change.change);
-                            let places = places_named(&applied.change, &shown);
-                            kept.0.lock().unwrap().push((applied.at.0, shown, places));
-                            if let Some((layer, by, given)) = given_back(&applied.change) {
-                                let found = freed_while_written(&pool, &nodes.agreed().1, &layer, &given);
-                                for (at, what) in found {
-                                    kept.1.lock().unwrap().push((
-                                        format!("#{}: {by} gave back p0 at {at} of {layer}: {what}", applied.at.0),
-                                        at,
-                                        Some(layer.clone()),
-                                    ));
+                    _ = newer.changed() => {
+                        // A newer follow waits: what this one was told
+                        // already is read, and it ends.
+                        loop {
+                            match agreed.try_recv() {
+                                Ok(applied) => kept.take(&pool, &nodes, &applied, &mut behind),
+                                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                                    behind = Some(FELL_BEHIND);
                                 }
+                                Err(_) => return,
                             }
                         }
-                        Err(_) => return,
+                    }
+                    next = agreed.recv() => match next {
+                        Ok(applied) => kept.take(&pool, &nodes, &applied, &mut behind),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            behind = Some(FELL_BEHIND);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                     },
                 }
             }
         });
+    }
+
+    /// Keeps `applied`, unless it is kept already (a control node started
+    /// again may apply again what it applied before it stopped); a gap
+    /// `behind` left before it is said with the indices it spans.
+    fn take(
+        &self,
+        pool: &Path,
+        nodes: &virtax_cluster::Repository,
+        applied: &virtax_cluster::Agreed,
+        behind: &mut Option<&'static str>,
+    ) {
+        let last = self.0.lock().unwrap().last().map(|(at, _, _)| *at);
+        if last.is_some_and(|last| last >= applied.at.0) {
+            return;
+        }
+        if let Some(why) = behind.take()
+            && let Some(last) = last
+            && applied.at.0 > last + 1
+        {
+            self.2
+                .lock()
+                .unwrap()
+                .push((last + 1, applied.at.0 - 1, why));
+        }
+        let shown = format!("{:?}", applied.change.change);
+        let places = places_named(&applied.change, &shown);
+        self.0.lock().unwrap().push((applied.at.0, shown, places));
+        if let Some((layer, by, given)) = given_back(&applied.change) {
+            let found = freed_while_written(pool, &nodes.agreed().1, &layer, &given);
+            for (at, what) in found {
+                self.1.lock().unwrap().push((
+                    format!(
+                        "#{}: {by} gave back p0 at {at} of {layer}: {what}",
+                        applied.at.0
+                    ),
+                    at,
+                    Some(layer.clone()),
+                ));
+            }
+        }
+    }
+
+    /// The stretches of the log the journal may have missed.
+    pub(super) fn gaps(&self) -> Vec<Gap> {
+        self.2.lock().unwrap().clone()
+    }
+
+    /// The log index of the last give-back of place `at` by layer `layer`
+    /// the journal saw, and of the last grant of it to `to`.
+    fn given_and_granted(&self, at: u64, layer: &str, to: &str) -> (Option<u64>, Option<u64>) {
+        let applied = self.0.lock().unwrap();
+        let last_of = |what: &str, of: &str| {
+            applied
+                .iter()
+                .rev()
+                .find(|(_, shown, places)| {
+                    places.contains(&at) && shown.contains(what) && shown.contains(of)
+                })
+                .map(|(index, _, _)| *index)
+        };
+        (last_of("GivenBack", layer), last_of("Granted", to))
     }
 
     /// Every change applied so far, as it shows.
@@ -299,12 +388,15 @@ impl Bench {
     /// on now, and every change of the record naming each place: all a
     /// reader needs, from this one run.
     pub(super) fn fail(&self, what: &str) -> ! {
-        let wrong = self.wrongs(&[]);
+        let (wrong, stale) = self.wrongs(&[]);
         let mut said = format!(
             "{what}\nthe record and the pool now disagree on {} things:\n",
             wrong.len()
         );
         said.push_str(&self.shown_wrongs(&wrong));
+        for found in &stale {
+            said.push_str(&format!("- {}\n", self.shown_stale(found, None)));
+        }
         panic!("{said}");
     }
 
@@ -338,40 +430,202 @@ impl Bench {
     }
 
     /// Checks the record against the pool after `step`, `moved_away`
-    /// naming each volume moved between workers: panics with what a reader
-    /// needs on the first thing wrong.
-    pub(super) fn check(&self, step: &str, moved_away: &[&str]) {
+    /// naming each volume moved between workers, and reads back each of
+    /// `disks`: panics with what a reader needs on the first thing wrong.
+    ///
+    /// A place held for a layer whose header is another layer's fails the
+    /// test only as a loss: once a read-back fails, or when it is not
+    /// explained as a grant not written yet over what an older segment of
+    /// that layer left: below that layer's newest held log segment (or a
+    /// layer no chain names), and its holder's header written within
+    /// [`STALE_BOUND`]. Each such grant is counted and said.
+    pub(super) async fn check(&self, step: &str, moved_away: &[&str], disks: &[(&str, &Writing)]) {
         // The pool is written while it is read, after the record: a place
         // granted and written between the two reads looks free with the
         // header of its new segment. What is wrong stays wrong: only what
         // three reads apart all find is said.
-        let mut wrong = self.wrongs(moved_away);
+        let (mut wrong, stale) = self.wrongs(moved_away);
         for _ in 0..2 {
             if wrong.is_empty() {
-                return;
+                break;
             }
-            std::thread::sleep(Duration::from_millis(300));
-            let again = self.wrongs(moved_away);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let (again, _) = self.wrongs(moved_away);
             wrong.retain(|(_, at, layer)| {
                 again
                     .iter()
                     .any(|(_, at_again, layer_again)| at == at_again && layer == layer_again)
             });
         }
-        if wrong.is_empty() {
-            return;
+        if !wrong.is_empty() {
+            let said = format!(
+                "after {step}, the record and the pool disagree ({} things):\n{}",
+                wrong.len(),
+                self.shown_wrongs(&wrong)
+            );
+            panic!("{said}");
         }
-        let said = format!(
-            "after {step}, the record and the pool disagree ({} things):\n{}",
-            wrong.len(),
-            self.shown_wrongs(&wrong)
-        );
-        panic!("{said}");
+        let written = self.until_written_over(&stale).await;
+        let mut lost = Vec::new();
+        for (disk, writing) in disks {
+            if let Err(why) = writing.read_back().await {
+                lost.push(format!("the read-back of {disk} fails: {why}"));
+            }
+        }
+        let shown: Vec<String> = stale
+            .iter()
+            .zip(&written)
+            .map(|(found, written)| self.shown_stale(found, Some(*written)))
+            .collect();
+        if !lost.is_empty() {
+            panic!(
+                "after {step}, a loss: {}\nthe places held for a layer whose header is another layer's:\n{}",
+                lost.join("; "),
+                shown.join("\n")
+            );
+        }
+        let unexplained: Vec<&String> = stale
+            .iter()
+            .zip(&written)
+            .zip(&shown)
+            .filter(|((found, written), _)| !found.explained(**written))
+            .map(|(_, shown)| shown)
+            .collect();
+        if !unexplained.is_empty() {
+            panic!(
+                "after {step}, the read-backs pass, but places held for a layer carry another layer's header unexplained:\n{}",
+                unexplained
+                    .iter()
+                    .map(|shown| shown.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
+        for ((_, written), shown) in stale.iter().zip(&written).zip(&shown) {
+            let seen = STALE_SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let (took, how) = match written {
+                Written::Within(took) => (took, "until its holder's header was written"),
+                Written::LetGo(took) => (took, "until the record let it go unwritten"),
+                Written::Not => continue,
+            };
+            eprintln!(
+                "after {step}: a granted place not yet written carried an older layer's header for {} ms, {how} ({seen} this run): {shown}",
+                took.as_millis()
+            );
+            tracing::info!(
+                step,
+                seen,
+                took_ms = took.as_millis(),
+                how,
+                "a granted place not yet written carried an older layer's header"
+            );
+        }
+    }
+
+    /// Watches each of `stale` until its header is its holder's, the record
+    /// no longer holds it for its holder, or [`STALE_BOUND`] passes.
+    async fn until_written_over(&self, stale: &[Stale]) -> Vec<Written> {
+        let since = std::time::Instant::now();
+        let mut written: Vec<Option<Written>> = vec![None; stale.len()];
+        while written.iter().any(Option::is_none) {
+            let agreed = self.agreed();
+            let pool = std::fs::File::open(&self.pool).expect("the pool file");
+            for (found, written) in stale.iter().zip(written.iter_mut()) {
+                if written.is_some() {
+                    continue;
+                }
+                let held = agreed
+                    .segments()
+                    .at("p0", found.at)
+                    .is_some_and(|(_, segment)| {
+                        matches!(&segment.r#use, Some(Use::Held(held))
+                        if disk_name(held.layer.as_ref()) == Some(found.held_for.as_str()))
+                    });
+                if !held {
+                    *written = Some(Written::LetGo(since.elapsed()));
+                } else if header(&pool, found.at).is_some_and(|now| now.layer == found.held_for) {
+                    *written = Some(Written::Within(since.elapsed()));
+                }
+            }
+            if since.elapsed() >= STALE_BOUND {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        written
+            .into_iter()
+            .map(|written| written.unwrap_or(Written::Not))
+            .collect()
+    }
+
+    /// What `found` is, with all the judge knows of it.
+    fn shown_stale(&self, found: &Stale, written: Option<Written>) -> String {
+        let other = &found.header.layer;
+        let (given, granted) = self
+            .journal
+            .given_and_granted(found.at, other, &found.held_for);
+        let gaps = self.journal.gaps();
+        let of = match &found.other {
+            Other::Live {
+                volume,
+                open,
+                newest,
+            } => format!(
+                "{other} is the live layer of {volume}, open on {open:?}, whose newest log segment held there is {newest:?}: segment {} is {}",
+                found.header.ordinal,
+                match newest {
+                    Some(newest) if found.header.ordinal < *newest => "below it",
+                    Some(_) => "NOT below it",
+                    None => "of a layer whose newest is not known",
+                }
+            ),
+            Other::Frozen { volume } => format!("{other} is frozen in {volume}'s chain"),
+            Other::Gone => format!("{other} is named by no chain"),
+        };
+        let journal = match (given, granted) {
+            (Some(given), Some(granted)) => format!(
+                "the journal saw its give-back by {other} at #{given} and its grant to {} at #{granted}",
+                found.held_for
+            ),
+            (None, granted) => format!(
+                "the journal did not see a give-back of it by {other} (grant to {} at {granted:?}); its gaps: {gaps:?}",
+                found.held_for
+            ),
+            (Some(given), None) => format!(
+                "the journal saw its give-back by {other} at #{given}, and no grant of it to {}; its gaps: {gaps:?}",
+                found.held_for
+            ),
+        };
+        let held = match written {
+            Some(Written::Within(took)) => format!(
+                "its header became {}'s after {} ms",
+                found.held_for,
+                took.as_millis()
+            ),
+            Some(Written::LetGo(took)) => format!(
+                "the record let it go after {} ms, its header not written",
+                took.as_millis()
+            ),
+            Some(Written::Not) => format!(
+                "its header was still not {}'s after the bound of {STALE_BOUND:?}",
+                found.held_for
+            ),
+            None => String::from("not watched"),
+        };
+        format!(
+            "p0 at {} is held by {} for {}, and its header says {}; {of}; {journal}; {held}; the record's changes naming it:\n{}",
+            found.at,
+            found.by,
+            found.held_for,
+            shown(Some(&found.header)),
+            self.journal.naming(found.at, None).join("\n")
+        )
     }
 
     /// Everything the record and the pool disagree on: what, the place, and
-    /// the layer.
-    fn wrongs(&self, moved_away: &[&str]) -> Vec<Wrong> {
+    /// the layer; and apart, each place held for a layer whose header is
+    /// another layer's, which [`Self::check`] judges with the read-backs.
+    fn wrongs(&self, moved_away: &[&str]) -> (Vec<Wrong>, Vec<Stale>) {
         let agreed = self.agreed();
         let pool = std::fs::File::open(&self.pool).expect("the pool file");
         let headers: BTreeMap<u64, SegmentHeader> = (0..POOL / SEGMENT)
@@ -386,8 +640,12 @@ impl Bench {
             .map(|segment| (segment.at, segment.clone()))
             .collect();
         let mut wrong = self.journal.freed_while_written();
+        let mut stale = Vec::new();
         // Every place held or sealed for a disk layer holds that layer's
-        // header, or none yet: a grant whose header is not written.
+        // header, or none yet: a grant whose header is not written. One held
+        // with another layer's header may be a grant not written yet over
+        // what that layer left there, or a place taken from it while it was
+        // still needed: said apart, with what tells the two apart.
         for (at, segment) in &listed {
             let (layer, sealed) = match &segment.r#use {
                 Some(Use::Held(held)) => (disk_name(held.layer.as_ref()), false),
@@ -397,6 +655,19 @@ impl Bench {
             let Some(layer) = layer else { continue };
             match headers.get(at) {
                 Some(found) if found.layer == layer => {}
+                Some(found) if !sealed => {
+                    let by = match &segment.r#use {
+                        Some(Use::Held(held)) => held.by.clone(),
+                        _ => String::new(),
+                    };
+                    stale.push(Stale {
+                        at: *at,
+                        held_for: layer.to_owned(),
+                        by,
+                        header: found.clone(),
+                        other: other_of(&agreed, &listed, &headers, &found.layer),
+                    });
+                }
                 Some(found) => wrong.push((
                     format!(
                         "p0 at {at} is {}, and its header says {}",
@@ -493,7 +764,7 @@ impl Bench {
                 }
             }
         }
-        wrong
+        (wrong, stale)
     }
 
     /// Every place of the pool whose header or whose record names `layer`:
@@ -560,4 +831,106 @@ impl Bench {
             })
             .unwrap_or_default()
     }
+}
+
+/// How long a place held for a layer with another layer's header is watched
+/// for its holder's header. A grant whose answer was lost is given to its
+/// storage server only at its layer's next ask, when that layer's log
+/// reaches its next 64 MiB segment: the bench's disks, written all along,
+/// do so within seconds, under a whole run's load within some ten. Thirty
+/// seconds covers that three times over and stays inside the bench's
+/// patience.
+const STALE_BOUND: Duration = Duration::from_secs(30);
+
+/// How many granted places not yet written over another layer's header the
+/// judge has seen in this run.
+static STALE_SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A place the record holds for `held_for` whose header is another layer's.
+pub(super) struct Stale {
+    at: u64,
+    held_for: String,
+    by: String,
+    header: SegmentHeader,
+    other: Other,
+}
+
+impl Stale {
+    /// Whether it is a grant not written yet over what an older segment
+    /// left: written within the bound (or let go unwritten), over a segment
+    /// below its layer's newest held one, or of a layer no chain names.
+    fn explained(&self, written: Written) -> bool {
+        let older = match &self.other {
+            Other::Live { newest, .. } => newest.is_some_and(|newest| self.header.ordinal < newest),
+            Other::Gone => true,
+            Other::Frozen { .. } => false,
+        };
+        older && matches!(written, Written::Within(_) | Written::LetGo(_))
+    }
+}
+
+/// What the layer a stale header names is in the record at the time.
+enum Other {
+    /// The live layer of `volume`, open on `open`, the newest of whose log
+    /// segments held there by its open worker is `newest`.
+    Live {
+        volume: String,
+        open: Option<String>,
+        newest: Option<u32>,
+    },
+    /// A frozen layer of `volume`'s chain: its places are sealed.
+    Frozen { volume: String },
+    /// A layer no chain names.
+    Gone,
+}
+
+/// What became of a place held with another layer's header, watched.
+#[derive(Clone, Copy)]
+enum Written {
+    /// Its holder's header was written after this long.
+    Within(Duration),
+    /// The record let it go after this long, its header not written.
+    LetGo(Duration),
+    /// Neither within the bound.
+    Not,
+}
+
+/// What `layer` is in `agreed`: live, with its newest log segment held by
+/// its open worker; frozen; or named by no chain.
+fn other_of(
+    agreed: &virtax_cluster::state::State,
+    listed: &BTreeMap<u64, virtax_cluster::proto::Segment>,
+    headers: &BTreeMap<u64, SegmentHeader>,
+    layer: &str,
+) -> Other {
+    for volume in agreed.table::<virtax_cluster::state::Volumes>().in_order() {
+        let Some(found) = volume.chain.iter().find(|known| known.layer == layer) else {
+            continue;
+        };
+        if found.is() != Is::Live {
+            return Other::Frozen {
+                volume: volume.name.clone(),
+            };
+        }
+        let newest = listed
+            .iter()
+            .filter(|(_, segment)| {
+                matches!(&segment.r#use, Some(Use::Held(held))
+                    if disk_name(held.layer.as_ref()) == Some(layer)
+                        && volume.open.as_deref() == Some(held.by.as_str()))
+            })
+            .filter_map(|(at, _)| {
+                headers
+                    .get(at)
+                    .filter(|header| header.kind == SegmentKind::Log && header.layer == layer)
+                    .map(|header| header.ordinal)
+            })
+            .max();
+        return Other::Live {
+            volume: volume.name.clone(),
+            open: volume.open.clone(),
+            newest,
+        };
+    }
+    Other::Gone
 }
