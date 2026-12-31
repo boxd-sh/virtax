@@ -689,6 +689,30 @@ async fn a_point_captured_again_and_again_holds_how_much_of_its_layers_twice() {
                 .collect(),
         );
     }
+    // Each layer's runs of pages (first page, pages), oldest first, a line a
+    // layer, for the pool's side of the figure (VIRTAX_TRY_LAYERS_OUT).
+    if let Some(out) = optional("VIRTAX_TRY_LAYERS_OUT") {
+        let lines: Vec<String> = layers
+            .iter()
+            .map(|layer| {
+                let mut runs: Vec<(usize, usize)> = Vec::new();
+                for (page, held) in layer.iter().enumerate() {
+                    if !*held {
+                        continue;
+                    }
+                    match runs.last_mut() {
+                        Some(last) if last.0 + last.1 == page => last.1 += 1,
+                        _ => runs.push((page, 1)),
+                    }
+                }
+                runs.iter()
+                    .map(|(from, count)| format!("{from}+{count}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        std::fs::write(out, lines.join("\n") + "\n").unwrap();
+    }
     for depth in 2..=layers.len() {
         let (held, newest) = first_copy(&layers[..depth]);
         let mib = |pages: usize| pages as f64 * 4096.0 / f64::from(1 << 20);
