@@ -786,3 +786,50 @@ fn a_swap_is_told_replaced_while_a_write_waits_for_room() {
     writer.join().expect("the writer");
     let _ = engine.stop();
 }
+
+/// A test's hold of a merge: the merge makes its layer and waits before it
+/// is told merged; let go, it is told merged once; made to fail, it is not
+/// told, and the merge is left unfinished.
+#[test]
+fn a_held_merge_waits_before_it_is_told_merged_and_goes_on_or_fails_as_its_test_says() {
+    for fails in [false, true] {
+        let place = Place::small();
+        let (engine, _, _, _) = three_frozen(&place, 8 * MIB);
+        let run = vec![name("v-1"), name("v-2")];
+        let held = virtax_storage::engine::merge_held::hold(volume().as_str());
+        let merging = {
+            let (engine, run) = (Arc::clone(&engine), run.clone());
+            thread::spawn(move || engine.merge(&volume(), &run, &name("m-1")))
+        };
+        assert!(
+            held.reached(Duration::from_secs(60)),
+            "the merge reaches its hold"
+        );
+        assert!(
+            merged(&place, "m-1").is_empty(),
+            "not told merged while held"
+        );
+        match fails {
+            false => held.go(),
+            true => held.fail(),
+        }
+        assert!(held.done(Duration::from_secs(10)), "past its hold");
+        let answered = merging.join().expect("the merge");
+        match fails {
+            false => {
+                assert!(answered.is_ok(), "{answered:?}");
+                assert_eq!(merged(&place, "m-1").len(), 1, "told merged once");
+            }
+            true => {
+                assert!(answered.is_err(), "made to fail");
+                assert!(merged(&place, "m-1").is_empty(), "never told merged");
+                assert_eq!(
+                    engine.unfinished_merges().len(),
+                    1,
+                    "left unfinished, as one cut there is"
+                );
+            }
+        }
+        let _ = engine.stop();
+    }
+}

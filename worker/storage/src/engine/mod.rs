@@ -11,6 +11,8 @@ mod import;
 mod layer;
 mod memory;
 mod merge;
+#[cfg(feature = "testing")]
+pub use merge::merge_held;
 mod pieces;
 mod pin;
 mod place;
