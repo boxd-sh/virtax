@@ -1350,6 +1350,9 @@ struct Shared<C, P> {
     /// The disks whose merge the storage server failed, and since when: not
     /// merged again until MERGE_AGAIN has passed.
     disk_merges_failed: Mutex<BTreeMap<VolumeName, Instant>>,
+    /// From rules 17: the Replace orders given, by volume and merged layer,
+    /// kept while the record waits for this worker to let the run go.
+    replacing: Mutex<BTreeSet<(VolumeName, LayerName)>>,
     /// Each region left over that the last listing did not name: one the
     /// next listing leaves out too is taken as gone, never removed by name.
     left_unlisted: Mutex<BTreeSet<(MachineId, RegionName)>>,
@@ -4557,6 +4560,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 disk_merges: Mutex::default(),
                 disk_merges_wait: Mutex::default(),
                 disk_merges_failed: Mutex::default(),
+                replacing: Mutex::default(),
                 left_unlisted: Mutex::default(),
                 receiving: tokio::sync::Mutex::default(),
                 arrivals: Mutex::default(),
@@ -6045,6 +6049,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.heal_open(&state, &node);
         self.know_store(&state, &node);
         self.tell_arrived(&state, &node);
+        self.shared.replace_read_here(&state);
         self.shared
             .parts
             .cluster
@@ -7518,6 +7523,80 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
+    /// From rules 17: orders the merged layer in the run's place here for
+    /// each merge the record took that names this worker among its readers,
+    /// once each, on every volume that names it and is open, held or
+    /// followed here, whatever runs it. A reader with none of them here
+    /// orders it on one that names it: the storage server, which has it
+    /// nowhere, says so at once. Each is answered once no read here holds
+    /// the run, and this worker then lets the run go.
+    fn replace_read_here(&self, state: &State) {
+        if self.parts.cluster.rules() < virtax_cluster::rules::SEVENTEENTH
+            || !self.parts.link.heard.read(|heard| heard.merges)
+        {
+            return;
+        }
+        let node = self.node();
+        let mut ordered = lock(&self.replacing);
+        ordered.retain(|(_, into)| {
+            state
+                .replaced
+                .get(into)
+                .is_some_and(|replaced| replaced.readers.contains(&node))
+        });
+        while let Some((Order::Replace { volume, into, .. }, why)) = self
+            .parts
+            .link
+            .heard
+            .failure(&|order| matches!(order, Order::Replace { .. }))
+        {
+            tracing::warn!(%volume, %into, %why, "the merged layer did not take the run's place here: it is ordered again");
+            ordered.remove(&(volume, into));
+        }
+        let followed = self.parts.link.heard.read(|heard| {
+            heard
+                .followed
+                .keys()
+                .cloned()
+                .collect::<BTreeSet<VolumeName>>()
+        });
+        for (into, replaced) in &state.replaced {
+            if !replaced.readers.contains(&node) {
+                continue;
+            }
+            let namers: Vec<&VolumeName> = state
+                .volumes
+                .iter()
+                .filter(|(_, volume)| volume.frozen.contains(into))
+                .map(|(name, _)| name)
+                .collect();
+            let mut here: Vec<&VolumeName> = namers
+                .iter()
+                .copied()
+                .filter(|name| {
+                    let volume = &state.volumes[*name];
+                    volume.open.as_ref() == Some(&node)
+                        || volume.held.as_ref() == Some(&node)
+                        || followed.contains(*name)
+                })
+                .collect();
+            if here.is_empty() {
+                here.extend(namers.first());
+            }
+            for volume in here {
+                if !ordered.insert((volume.clone(), into.clone())) {
+                    continue;
+                }
+                tracing::info!(%volume, %into, layers = replaced.run.len(), "the record took a merge of a disk's frozen layers: the merged layer takes the run's place here");
+                self.parts.link.order(Order::Replace {
+                    volume: volume.clone(),
+                    run: replaced.run.clone(),
+                    into: into.clone(),
+                });
+            }
+        }
+    }
+
     async fn stock(&self) -> anyhow::Result<()> {
         while lock(&self.spares).len() < self.parts.spare {
             let socket = self.parts.paths.vmms.join(format!("{}.sock", fresh("vmm")));
@@ -11016,7 +11095,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .is_some_and(|found| found.open.as_ref() == Some(&node))
             })
             .collect();
-        self.replace_merged(state, &volumes);
         let taken = |volume: &VolumeName, into: &LayerName| {
             state.replaced.contains_key(into)
                 || state
@@ -11178,41 +11256,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.parts
             .link
             .order(Order::Forget(vec![LocalLayer::Disk(into.clone())]));
-    }
-
-    /// Orders the merged layer in the run's place here for each merge the
-    /// record took that names this worker among its readers, on each of
-    /// `volumes` whose chain the record has with it: the storage server
-    /// answers once no read here holds the run, and this worker then lets
-    /// the run go.
-    fn replace_merged(&self, state: &State, volumes: &[VolumeName]) {
-        let node = self.node();
-        for (into, replaced) in &state.replaced {
-            if !replaced.readers.contains(&node) {
-                continue;
-            }
-            for volume in volumes {
-                let names = state
-                    .volumes
-                    .get(volume)
-                    .is_some_and(|found| found.frozen.contains(into));
-                let order = Order::Replace {
-                    volume: volume.clone(),
-                    run: replaced.run.clone(),
-                    into: into.clone(),
-                };
-                let ordered = !self
-                    .parts
-                    .link
-                    .heard
-                    .unanswered(&|waiting| *waiting == order)
-                    .is_empty();
-                if names && !ordered {
-                    tracing::info!(%volume, %into, layers = replaced.run.len(), "the record took a merge of a disk's frozen layers: the merged layer takes the run's place here");
-                    self.parts.link.order(order);
-                }
-            }
-        }
     }
 
     /// `run`, bottom first, without its lowest layer while that one holds

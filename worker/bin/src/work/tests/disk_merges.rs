@@ -346,3 +346,96 @@ async fn its_own_merge_cut_by_a_restart_is_given_again_and_never_forgotten() {
     assert!(!forgets(&bench, &into), "its own merge is not forgotten");
     bench.end().await;
 }
+
+/// The record took a merge made on worker-1 whose run `copy`, a volume no
+/// machine here runs, names; `copy` is open on `open` and held by `held`.
+fn read_here_only(state: &mut State, open: Option<&str>, held: Option<&str>) {
+    let into = LayerName::from("far.root.merged");
+    state.volumes.insert(
+        VolumeName::from("copy"),
+        crate::state::Volume {
+            size: 64 << 20,
+            frozen: vec![into.clone()],
+            live: Some(LayerName::from("copy.live")),
+            open: open.map(crate::names::NodeName::from),
+            held: held.map(crate::names::NodeName::from),
+            lost: None,
+            left: None,
+        },
+    );
+    state.replaced.insert(
+        into,
+        crate::state::Replaced {
+            run: vec![LayerName::from("far.root.a"), LayerName::from("far.root.b")],
+            readers: BTreeSet::from(["worker-0".into(), "worker-1".into()]),
+        },
+    );
+}
+
+async fn let_go_by_worker_0(bench: &Bench) {
+    eventually("the merged layer is ordered in the run's place", || {
+        bench
+            .here
+            .lock()
+            .unwrap()
+            .replaced
+            .contains(&(String::from("copy"), String::from("far.root.merged")))
+    })
+    .await;
+    eventually(
+        "this worker lets the run go, and the row waits for worker-1 only",
+        || {
+            bench.local.state().replaced[&LayerName::from("far.root.merged")].readers
+                == BTreeSet::from(["worker-1".into()])
+        },
+    )
+    .await;
+    tokio::time::sleep(crate::work::TICK + Duration::from_secs(1)).await;
+    assert_eq!(
+        bench
+            .here
+            .lock()
+            .unwrap()
+            .replaced
+            .iter()
+            .filter(|(volume, _)| volume == "copy")
+            .count(),
+        1,
+        "ordered once"
+    );
+}
+
+/// A worker that only holds a disk it runs no machine of, whose chain names
+/// a run merged on another worker, swaps it and lets the run go.
+#[tokio::test]
+async fn a_disk_held_here_that_no_machine_here_runs_swaps_a_run_merged_elsewhere() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        here.lock().unwrap().merges = true;
+    })
+    .await;
+    bench
+        .local
+        .change(|state| read_here_only(state, Some("worker-1"), Some("worker-0")))
+        .unwrap();
+    let_go_by_worker_0(&bench).await;
+    bench.end().await;
+}
+
+/// A reader the record waits for that has no volume naming the merged
+/// layer here orders the swap on one that does, which its storage server
+/// answers at once: the record waits for it no more.
+#[tokio::test]
+async fn a_reader_with_no_volume_here_that_names_the_merge_lets_the_run_go() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        here.lock().unwrap().merges = true;
+    })
+    .await;
+    bench
+        .local
+        .change(|state| read_here_only(state, Some("worker-1"), None))
+        .unwrap();
+    let_go_by_worker_0(&bench).await;
+    bench.end().await;
+}
