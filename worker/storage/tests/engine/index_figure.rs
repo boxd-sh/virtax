@@ -71,7 +71,11 @@ fn a_point_s_chain_read_from_its_indexes_is_held_how_much_twice() {
             reads: AtomicU64::new(0),
         };
         saver.save_memory(&layer, &source).expect("saved");
-        let segments = place.record.view("tool").layer(&layer).expect("its segments");
+        let segments = place
+            .record
+            .view("tool")
+            .layer(&layer)
+            .expect("its segments");
         let runs_read = virtax_storage::engine::memory_layer_runs(
             NodeName::from("tool"),
             place.segment,
@@ -80,7 +84,11 @@ fn a_point_s_chain_read_from_its_indexes_is_held_how_much_twice() {
             &segments,
         )
         .expect("its runs");
-        assert_eq!(bytes(&runs_read), bytes(runs), "the index holds what was saved");
+        assert_eq!(
+            bytes(&runs_read),
+            bytes(runs),
+            "the index holds what was saved"
+        );
         read.push(runs_read);
     }
     for depth in 2..=read.len() {
