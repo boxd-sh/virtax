@@ -7531,7 +7531,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// nowhere, says so at once. Each is answered once no read here holds
     /// the run, and this worker then lets the run go.
     fn replace_read_here(&self, state: &State) {
-        if self.parts.cluster.rules() < virtax_cluster::rules::SEVENTEENTH
+        if !virtax_cluster::rules::seventeenth_number(self.parts.cluster.rules())
             || !self.parts.link.heard.read(|heard| heard.merges)
         {
             return;
@@ -11075,7 +11075,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// the run's place here for each merge the record took that this worker
     /// still reads.
     fn merge_disks(&self, state: &State, id: &MachineId) {
-        if self.parts.cluster.rules() < virtax_cluster::rules::SEVENTEENTH
+        if !virtax_cluster::rules::seventeenth_number(self.parts.cluster.rules())
             || !self.parts.link.heard.read(|heard| heard.merges)
         {
             return;
