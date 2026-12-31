@@ -577,3 +577,212 @@ fn a_merge_not_taken_is_given_up_and_one_taken_is_refused_then_settled_by_its_sw
     assert!(unfinished(&engine).is_empty());
     let _ = engine.stop();
 }
+
+/// A volume written all the time by two writers, frozen, its two newest
+/// frozen layers merged (the live layer's parent among them) and swapped in,
+/// round after round: every write is answered within a bound.
+#[test]
+fn every_write_is_answered_across_freezes_merges_and_swaps_round_after_round() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let place = Place::small();
+    let size = 8 * MIB;
+    let mut model = Model::new(size);
+    open_on(&place, "worker-0");
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume()).expect("warm");
+    scribble(&mut model, &disk, 61, 40);
+    let stop = Arc::new(AtomicBool::new(false));
+    // When each writer's write under way began, in ms since `epoch`; 0 for none.
+    let epoch = Instant::now();
+    let began: Arc<Vec<AtomicU64>> = Arc::new((0..2).map(|_| AtomicU64::new(0)).collect());
+    let writers: Vec<_> = (0..2u64)
+        .map(|writer| {
+            let (disk, stop, began) = (Arc::clone(&disk), Arc::clone(&stop), Arc::clone(&began));
+            thread::spawn(move || {
+                let mut state = 7 + writer;
+                let mut written = 0u64;
+                while !stop.load(Ordering::Acquire) {
+                    state = next(state);
+                    let len = ((state >> 40) % 16 + 1) * 4096;
+                    let at = (state >> 9) % ((size - len) / 4096) * 4096;
+                    began[writer as usize]
+                        .store(epoch.elapsed().as_millis() as u64 + 1, Ordering::Release);
+                    disk.write(at, &pattern(state, len as usize))
+                        .expect("a write");
+                    began[writer as usize].store(0, Ordering::Release);
+                    written += 1;
+                }
+                written
+            })
+        })
+        .collect();
+    let watching = {
+        let (stop, began) = (Arc::clone(&stop), Arc::clone(&began));
+        thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                let now = epoch.elapsed().as_millis() as u64 + 1;
+                for (writer, at) in began.iter().enumerate() {
+                    let at = at.load(Ordering::Acquire);
+                    if at != 0 && now - at > 60_000 {
+                        eprintln!(
+                            "writer {writer}'s write is not answered after {} ms",
+                            now - at
+                        );
+                        std::process::abort();
+                    }
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+        })
+    };
+    let mut frozen: Vec<LayerName> = Vec::new();
+    for round in 0..300u32 {
+        // The live layer is v-{round}; the freeze makes v-{round + 1}.
+        engine
+            .freeze(&volume(), name(&format!("v-{}", round + 1)))
+            .expect("a freeze");
+        frozen.push(name(&format!("v-{round}")));
+        if frozen.len() >= 3 {
+            let run = frozen[frozen.len() - 2..].to_vec();
+            let into = name(&format!("m-{round}"));
+            let since = Instant::now();
+            while let Err(error) = engine.merge(&volume(), &run, &into) {
+                assert!(
+                    since.elapsed() < Duration::from_secs(30),
+                    "round {round}: the run is not merged within 30 s: {error}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            engine.replace(&volume(), &run, &into).expect("a swap");
+            until_replaced(&place, into.as_str(), 1);
+            // As the record does once every reader let the run go.
+            {
+                let gone: Vec<AnyLayer> = run.iter().cloned().map(AnyLayer::Disk).collect();
+                let mut state = place.record.state.lock().expect("record");
+                for segment in &mut state.segments {
+                    if segment.layer().is_some_and(|layer| gone.contains(layer)) {
+                        segment.usage = Use::Free;
+                    }
+                }
+            }
+            frozen.truncate(frozen.len() - 2);
+            frozen.push(into);
+        }
+        if round % 10 == 0 {
+            eprintln!(
+                "round {round}: free {} chain {:?}",
+                place.record.state.lock().expect("record").free(),
+                engine
+                    .chain_names(&volume())
+                    .map(|(_, frozen)| frozen.len())
+            );
+        }
+        let now = epoch.elapsed().as_millis() as u64 + 1;
+        for (writer, at) in began.iter().enumerate() {
+            let at = at.load(Ordering::Acquire);
+            assert!(
+                at == 0 || now - at < 10_000,
+                "round {round}: writer {writer}'s write is not answered after {} ms; chain {:?}",
+                now - at,
+                engine.chain_names(&volume())
+            );
+        }
+    }
+    stop.store(true, Ordering::Release);
+    watching.join().expect("the watch");
+    for writer in writers {
+        assert!(writer.join().expect("a writer") > 0);
+    }
+    let _ = engine.stop();
+}
+
+/// A write that waits for room in the pool while a merge's swap is made
+/// holds no chain: the swap is told replaced while the write still waits,
+/// so that the record can free the run's places, which are its room.
+#[test]
+fn a_swap_is_told_replaced_while_a_write_waits_for_room() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let place = Place::small();
+    let size = 8 * MIB;
+    let (engine, disk, _, _) = three_frozen(&place, size);
+    let run = vec![name("v-1"), name("v-2")];
+    engine
+        .merge(&volume(), &run, &name("m-1"))
+        .expect("the merge");
+    // No room left: every free place is another worker's.
+    let taken: Vec<(PoolName, u64)> = {
+        let mut state = place.record.state.lock().expect("record");
+        let mut taken = Vec::new();
+        for segment in &mut state.segments {
+            if segment.usage == Use::Free {
+                segment.usage = Use::Held {
+                    by: NodeName::from("worker-9"),
+                    layer: AnyLayer::Disk(name("elsewhere")),
+                };
+                taken.push((segment.on.clone(), segment.at));
+            }
+        }
+        taken
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let written = Arc::new(AtomicU64::new(0));
+    let writer = {
+        let (disk, stop, written) = (Arc::clone(&disk), Arc::clone(&stop), Arc::clone(&written));
+        thread::spawn(move || {
+            let mut state = 91u64;
+            while !stop.load(Ordering::Acquire) {
+                state = next(state);
+                let at = (state >> 9) % (size / MIB) * MIB;
+                disk.write(at, &pattern(state, MIB as usize))
+                    .expect("a write");
+                written.fetch_add(1, Ordering::AcqRel);
+            }
+        })
+    };
+    // The writer waits for room: nothing written for a second.
+    let since = Instant::now();
+    loop {
+        let before = written.load(Ordering::Acquire);
+        thread::sleep(Duration::from_secs(1));
+        if written.load(Ordering::Acquire) == before {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(120),
+            "the writer comes to wait for room"
+        );
+    }
+    let waited_at = written.load(Ordering::Acquire);
+    engine
+        .replace(&volume(), &run, &name("m-1"))
+        .expect("the swap");
+    until_replaced(&place, "m-1", 1);
+    assert_eq!(
+        written.load(Ordering::Acquire),
+        waited_at,
+        "told replaced while the write still waits for room"
+    );
+    // The record frees the run's places and gives the room back.
+    {
+        let gone: Vec<AnyLayer> = run.iter().cloned().map(AnyLayer::Disk).collect();
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if segment.layer().is_some_and(|layer| gone.contains(layer))
+                || taken.contains(&(segment.on.clone(), segment.at))
+            {
+                segment.usage = Use::Free;
+            }
+        }
+    }
+    let since = Instant::now();
+    while written.load(Ordering::Acquire) == waited_at {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "the write that waited is answered once there is room"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    stop.store(true, Ordering::Release);
+    writer.join().expect("the writer");
+    let _ = engine.stop();
+}
