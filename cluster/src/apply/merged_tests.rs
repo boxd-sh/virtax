@@ -471,3 +471,49 @@ fn a_merge_is_refused_changing_nothing_as_the_rule_says() {
         Outcome::Refused(_)
     ));
 }
+
+/// The word that `run` was merged into `into`, whole in the places at `ats`,
+/// each granted to `by` for it first.
+fn merged_in(state: &mut State, by: &str, run: &[&str], into: &str, ats: &[u64]) -> Outcome {
+    for at in ats {
+        grant(state, by, *at, into);
+    }
+    report(
+        state,
+        by,
+        Some(Reported::Merged(proto::Merged {
+            run: run.iter().map(|layer| String::from(*layer)).collect(),
+            into: String::from(into),
+            places: Some(proto::Places {
+                places: ats
+                    .iter()
+                    .map(|at| proto::SegmentAt {
+                        on: String::from("pool-a"),
+                        at: *at,
+                    })
+                    .collect(),
+            }),
+        })),
+    )
+}
+
+#[test]
+fn a_merged_layer_is_taken_only_in_fewer_places_than_its_run_gives_back() {
+    let state = cluster();
+    let mut as_many = state.clone();
+    assert!(matches!(
+        merged_in(&mut as_many, "w1", &["a", "b"], "ab", &[10, 11]),
+        Outcome::Refused(_)
+    ));
+    assert_eq!(chain_of(&as_many, "D"), ["a", "b", "c", "d", "D-live"]);
+    assert_eq!(readers(&as_many, "ab"), None, "no row is written");
+    let mut fewer = state.clone();
+    taken(merged_in(
+        &mut fewer,
+        "w1",
+        &["a", "b", "c"],
+        "abc",
+        &[10, 11],
+    ));
+    assert_eq!(chain_of(&fewer, "D"), ["abc", "d", "D-live"]);
+}

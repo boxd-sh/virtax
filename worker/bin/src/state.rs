@@ -368,6 +368,11 @@ pub struct State {
     /// a store that is gone. Only machines that name one are here.
     #[serde(default)]
     pub unfilled: BTreeMap<MachineId, String>,
+    /// From the seventeenth rules: each frozen layer being merged here, by
+    /// name, with the most places it may be granted: what its run gives
+    /// back less one, out of what is kept for what is new too.
+    #[serde(default)]
+    pub merging: BTreeMap<LayerName, u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -532,6 +537,10 @@ pub enum Refused {
         "a loan of {count} segments to a layer that would give back {returns} is not lent: a layer is lent at most what it gives back"
     )]
     NotLent { count: u32, returns: u32 },
+    #[error(
+        "the merged layer {layer} is lent at most {most} places, one fewer than its run gives back"
+    )]
+    MergeLent { layer: LayerName, most: u32 },
     #[error("{0}")]
     Wrong(String),
 }
@@ -799,6 +808,7 @@ impl State {
             stated: BTreeSet::new(),
             memory_placed: BTreeSet::new(),
             unfilled: BTreeMap::new(),
+            merging: BTreeMap::new(),
         }
     }
 
@@ -1264,6 +1274,62 @@ impl State {
                 .any(|volume| volume.live.as_ref() == Some(name))
     }
 
+    /// Makes `into` a layer here, to be merged from `run` and granted places
+    /// out of all the pool, what is kept for what is new among them, up to
+    /// one fewer than the run's layers hold: what the merge gives back once
+    /// every reader has let them go, so that a merge never takes more room
+    /// than it frees. Answers that most; nothing is made for a run that
+    /// gives back less than two places, which cannot be merged in fewer.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the merge decider lends a merged layer its places through it"
+        )
+    )]
+    pub fn merging(&mut self, into: &LayerName, run: &[LayerName]) -> Result<u32, Refused> {
+        if self.layers.contains_key(into) {
+            return Err(Refused::Exists(format!("layer {into}")));
+        }
+        let mut gives_back = 0usize;
+        for layer in run {
+            let found = self
+                .layers
+                .get(layer)
+                .ok_or_else(|| Refused::NoSuchLayer(layer.clone()))?;
+            gives_back += found.segments.len();
+        }
+        let most = u32::try_from(gives_back.saturating_sub(1)).unwrap_or(u32::MAX);
+        if most == 0 {
+            return Err(Refused::MergeLent {
+                layer: into.clone(),
+                most,
+            });
+        }
+        self.layers.insert(
+            into.clone(),
+            Layer {
+                is: LayerIs::Frozen { whole: false },
+                segments: Vec::new(),
+            },
+        );
+        self.merging.insert(into.clone(), most);
+        Ok(most)
+    }
+
+    /// The merge into `into` is over, taken or not: its layer is lent no
+    /// more.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the merge decider lends a merged layer its places through it"
+        )
+    )]
+    pub fn merge_over(&mut self, into: &LayerName) {
+        self.merging.remove(into);
+    }
+
     pub fn grant(&mut self, layer: &AnyLayer, by: &NodeName) -> Result<Placed, Refused> {
         self.grant_avoiding(layer, by, &BTreeSet::new())
     }
@@ -1311,6 +1377,20 @@ impl State {
             let (free, kept) = (self.free_count(also, by), self.kept(by));
             if free <= kept {
                 return Err(Refused::Reserved { free, kept });
+            }
+        }
+        if let AnyLayer::Disk(name) = layer
+            && let Some(most) = self.merging.get(name)
+        {
+            let granted = self
+                .layers
+                .get(name)
+                .map_or(0, |found| found.segments.len());
+            if granted >= usize::try_from(*most).unwrap_or(usize::MAX) {
+                return Err(Refused::MergeLent {
+                    layer: name.clone(),
+                    most: *most,
+                });
             }
         }
         let (on, at) = self.free(also, by).ok_or(Refused::PoolFull)?;
@@ -2125,6 +2205,95 @@ mod tests {
 
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
+
+    /// At the reserve a merged layer is granted places out of what is kept
+    /// for what is new, while a disk that exists waits; but only one fewer
+    /// than its run holds, so that the merge gives back more than it takes.
+    #[test]
+    fn a_merged_layer_at_the_reserve_is_lent_one_place_fewer_than_its_run_holds() {
+        let mut state = State::new(
+            GIB,
+            vec![Stretch {
+                on: "pool".into(),
+                from: 0,
+                to: 300 * GIB,
+            }],
+        );
+        let live = LayerName::from("lyr_live");
+        let run = [LayerName::from("lyr_a"), LayerName::from("lyr_b")];
+        state.volumes.insert(
+            VolumeName::from("dsk_old"),
+            Volume {
+                size: 10 * GIB,
+                frozen: run.to_vec(),
+                live: Some(live.clone()),
+                open: None,
+                held: None,
+                lost: None,
+                left: None,
+            },
+        );
+        for layer in run.iter().chain([&live]) {
+            state.layers.insert(
+                layer.clone(),
+                Layer {
+                    is: LayerIs::Live { pushed: 0 },
+                    segments: Vec::new(),
+                },
+            );
+        }
+        for layer in &run {
+            for _ in 0..2 {
+                state
+                    .grant(&AnyLayer::Disk(layer.clone()), &node())
+                    .expect("a place of the run");
+            }
+            if let Some(found) = state.layers.get_mut(layer) {
+                found.is = LayerIs::Frozen { whole: true };
+            }
+        }
+        let existing = AnyLayer::Disk(live);
+        while state.grant(&existing, &node()).is_ok() {}
+        let into = LayerName::from("lyr_merged");
+        assert_eq!(state.merging(&into, &run), Ok(3), "four places, less one");
+        let merged = AnyLayer::Disk(into.clone());
+        for _ in 0..3 {
+            state.grant(&merged, &node()).expect("lent at the reserve");
+        }
+        assert_eq!(
+            state.grant(&merged, &node()),
+            Err(Refused::MergeLent {
+                layer: into.clone(),
+                most: 3
+            }),
+            "never as many as the run gives back"
+        );
+        assert!(
+            matches!(
+                state.grant(&existing, &node()),
+                Err(Refused::Reserved { .. })
+            ),
+            "a disk that exists still waits"
+        );
+        state.merge_over(&into);
+        assert!(state.merging.is_empty());
+        assert!(
+            state.merging(&into, &run).is_err(),
+            "a layer made already is not made again"
+        );
+        let lone = [LayerName::from("lyr_lone")];
+        state.layers.insert(
+            lone[0].clone(),
+            Layer {
+                is: LayerIs::Frozen { whole: true },
+                segments: Vec::new(),
+            },
+        );
+        assert!(
+            state.merging(&LayerName::from("lyr_m2"), &lone).is_err(),
+            "a run that gives back too little to merge in fewer"
+        );
+    }
 
     /// At the reserve a live layer of a disk that exists is lent at most what
     /// it gives back, all of a loan or none, out of what is kept; a layer that

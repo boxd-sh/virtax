@@ -71,13 +71,33 @@ fn on_its_way(state: &State, volume: &str) -> bool {
         .any(|machine| machine.moving.is_some() || machine.arriving.is_some())
 }
 
+/// How many places of the pool are sealed for the layers of `run`: what the
+/// merge gives back once every reader has let them go. The merged layer is
+/// taken only in fewer, so that a merge always gives back at least one
+/// place, whatever room was lent to make it.
+fn sealed_places(state: &State, run: &[String]) -> usize {
+    let segments = state.segments();
+    run.iter()
+        .map(|layer| {
+            let name = disk_layer(layer);
+            segments
+                .on_layer(&name)
+                .filter(|(_, segment)| {
+                    matches!(&segment.r#use, Some(Use::Sealed(sealed))
+                        if sealed.layer.as_ref() == Some(&name))
+                })
+                .count()
+        })
+        .sum()
+}
+
 /// A worker's word that its storage server merged `run` into `into`, whole
 /// in `places`. Refused, changing nothing, unless every volume that names a
 /// layer of the run names the whole run, frozen, in order and with nothing
 /// between; each layer of it is whole and no image's; no namer waits for a
 /// capture, is pinned or is on its way to another worker; the reporter has
-/// a namer open and in use as wanted; and every place named is held by the
-/// reporter for `into`.
+/// a namer open and in use as wanted; every place named is held by the
+/// reporter for `into`; and they are fewer than the run's own sealed places.
 pub fn said(state: &mut State, merged: proto::Merged, by: &str) -> Applied {
     let proto::Merged { run, into, places } = merged;
     given(by, "the worker that merged")?;
@@ -168,6 +188,12 @@ pub fn said(state: &mut State, merged: proto::Merged, by: &str) -> Applied {
             return Err(refused("places the reporter holds for the merged layer"));
         }
         named.insert((place.on.clone(), place.at));
+    }
+    let gives_back = sealed_places(state, &run);
+    if named.len() >= gives_back {
+        return Err(refused(
+            "a merged layer in fewer places than the run it replaces gives back",
+        ));
     }
     for (volume_name, bottom) in &at {
         state.update::<Volumes, _>(volume_name, |volume| {
