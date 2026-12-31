@@ -1,7 +1,7 @@
 //! The runs a state keeps of its places, held to a bitmap of the places
-//! after every write a change makes of them, at the fifth rules: vf-places'
-//! model of the runs (hold/places-runs-stopped), written for the runs kept
-//! beside the list.
+//! after every write a change makes of them, at the fifth rules: the model
+//! of the runs (hold/places-runs-stopped), written for the runs kept beside
+//! the list.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 

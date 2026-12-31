@@ -35,8 +35,7 @@ pub(crate) const SINGLE_NODE_DNS_ENV: &str = "/etc/virtax/single-node-dns.env";
 pub(crate) const FAR_END: &str = "vx-ing0";
 
 /// The flags the ingress node of a single node is given beside its edge: its own pins, and the pins of the two
-/// programs on the host that hand the public ports across. The second flag's name is the ingress program's (vf-int's
-/// pull request B).
+/// programs on the host that hand the public ports across. The second flag's name is the ingress program's own.
 pub(crate) const INGRESS_FLAGS: [&str; 4] = [
     "--pins",
     "/sys/fs/bpf/virtax-ingress",

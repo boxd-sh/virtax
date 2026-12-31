@@ -646,7 +646,7 @@ fn from_the_fifth_rules_settling_mints_names_in_the_order_of_the_digests() {
     assert_eq!(layer(2), Some(format!("image-{}-n2", "2".repeat(24))));
 }
 
-/// vf-p8's start: an image of an old name that was never made, whose one
+/// A start from an image of an old name that was never made, whose one
 /// volume waits to be made from it and holds no place: stuck, to be given
 /// a fresh name with its volume moved to it at the next settle.
 fn stuck_start(rules: u32) -> State {

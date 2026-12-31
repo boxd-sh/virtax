@@ -3,7 +3,7 @@
 # here by hand, after asking whether it may be agreed: what the cluster's hosts say of a
 # connected network (its routes, sessions and when it was said) never may.
 # It guards message TYPES only: a new scalar field, or a bytes field that carries an encoded
-# message, passes it unseen, and stays a reader's call.
+# message, passes it unseen, and stays for a person to judge.
 google.protobuf.Timestamp
 virtax.cluster.AcmeAccount
 virtax.cluster.AllocatePort

@@ -626,7 +626,7 @@ jobs:
           retention-days: 30
 
   # The only job that writes anything outside the run: for a version N.N.N
-  # the attestation, the tag and a draft GitHub release, which the lead
+  # the attestation, the tag and a draft GitHub release, which a maintainer
   # publishes by hand once its notes are written (gh release edit
   # v<version> --draft=false), then the bucket.
   publish:
