@@ -7,15 +7,15 @@ fn parse(only: &str) -> Result<Configuration, Unusable> {
         controls = [{{ name = "ctl-0", at = "10.0.0.1" }}]
         node_key = "node"
         ranges = [
-            {{ name = "web", use = "hosts", blocks = ["109.94.97.83/32"] }},
-            {{ name = "public", use = "ports", blocks = ["109.94.97.83/32"]{only} }},
+            {{ name = "web", use = "hosts", blocks = ["203.0.113.83/32"] }},
+            {{ name = "public", use = "ports", blocks = ["203.0.113.83/32"]{only} }},
         ]
 
         [own]
         name = "ctl-0"
         at = "10.0.0.1"
-        addresses = ["109.94.97.83"]
-        dns = {{ address = "109.94.97.83", name = "ns1.example.com" }}
+        addresses = ["203.0.113.83"]
+        dns = {{ address = "203.0.113.83", name = "ns1.example.com" }}
         "#
     ))
     .unwrap()
@@ -26,7 +26,7 @@ fn an_ingress_node_starts_on_one_address_with_hosts_dns_and_the_ports_it_names()
     let configuration =
         parse(", only = [{ from = 20000, to = 29999 }, { from = 61000, to = 65535 }]").unwrap();
     assert_eq!(configuration.ranges.len(), 2);
-    assert!(configuration.holds("109.94.97.83".parse().unwrap()));
+    assert!(configuration.holds("203.0.113.83".parse().unwrap()));
 }
 
 #[test]

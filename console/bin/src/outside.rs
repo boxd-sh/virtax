@@ -107,22 +107,22 @@ mod tests {
     #[test]
     fn behind_the_ingress_the_page_is_on_the_forwarded_name_over_tls() {
         let forwarded = headers(&[
-            ("host", "10.20.63.10:7480"),
+            ("host", "10.0.63.10:7480"),
             ("x-forwarded-proto", "https"),
-            ("x-forwarded-host", "app.staging.virtax.dev"),
+            ("x-forwarded-host", "app.cluster.example.com"),
         ]);
         assert_eq!(Scheme::of(&forwarded), Scheme::Https);
         assert!(own(
             &forwarded,
-            &HeaderValue::from_static("https://app.staging.virtax.dev")
+            &HeaderValue::from_static("https://app.cluster.example.com")
         ));
         assert!(!own(
             &forwarded,
-            &HeaderValue::from_static("http://app.staging.virtax.dev")
+            &HeaderValue::from_static("http://app.cluster.example.com")
         ));
         assert!(!own(
             &forwarded,
-            &HeaderValue::from_static("https://machine.staging.virtax.dev")
+            &HeaderValue::from_static("https://machine.cluster.example.com")
         ));
     }
 

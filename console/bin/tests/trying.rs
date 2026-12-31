@@ -108,25 +108,25 @@ async fn with_a_try_key_every_ask_carries_it_and_the_key_is_never_logged() {
 
     let answer = ask(at, ASKED).await;
     let proving = send(at, "/console/proving", "", "").await;
-    let behind = "X-Forwarded-Proto: https\r\nX-Forwarded-Host: app.staging.virtax.dev\r\n";
+    let behind = "X-Forwarded-Proto: https\r\nX-Forwarded-Host: app.cluster.example.com\r\n";
     let own = send(
         at,
         "/console/ask",
-        &format!("{behind}Origin: https://app.staging.virtax.dev\r\n"),
+        &format!("{behind}Origin: https://app.cluster.example.com\r\n"),
         ASKED,
     )
     .await;
     let elsewhere = send(
         at,
         "/console/ask",
-        &format!("{behind}Origin: https://web.staging.virtax.dev\r\n"),
+        &format!("{behind}Origin: https://web.cluster.example.com\r\n"),
         ASKED,
     )
     .await;
     let plain = send(
         at,
         "/console/ask",
-        &format!("{behind}Origin: http://app.staging.virtax.dev\r\n"),
+        &format!("{behind}Origin: http://app.cluster.example.com\r\n"),
         ASKED,
     )
     .await;

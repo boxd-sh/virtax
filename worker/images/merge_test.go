@@ -3,8 +3,11 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"fmt"
 	"io"
+	"math/rand"
 	"os"
+	"path"
 	"sort"
 	"strings"
 	"testing"
@@ -301,4 +304,312 @@ func TestANameGivenTwiceInALayerAndALinkToItAgree(t *testing.T) {
 	same(t, files(t, twice), map[string]string{"bin": "/", "bin/a": "first", "bin/b": "-> bin/a"})
 	above := layerOf(t, entry{name: "bin/.wh.a"})
 	same(t, files(t, twice, above), map[string]string{"bin": "/", "bin/b": "first"})
+}
+
+// The base of the layers below: a directory with a file and a directory in
+// it, and a file beside it that nothing touches.
+func appWithOldFiles(t *testing.T) v1.Layer {
+	return layerOf(t,
+		entry{name: "app/"}, entry{name: "app/old.conf", text: "old"},
+		entry{name: "app/sub/"}, entry{name: "app/sub/older.conf", text: "older"},
+		entry{name: "etc/kept", text: "kept"})
+}
+
+var appMadeAgain = map[string]string{"app": "/", "app/new.conf": "new", "etc/kept": "kept"}
+
+// A directory a layer removes holds nothing the layers below had in it when
+// a layer above makes it again: the next one, or one further up.
+func TestADirectoryRemovedAndMadeAgainAboveHoldsOnlyWhatIsMadeAgain(t *testing.T) {
+	removed := layerOf(t, entry{name: ".wh.app"})
+	again := layerOf(t, entry{name: "app/"}, entry{name: "app/new.conf", text: "new"})
+	same(t, files(t, appWithOldFiles(t), removed, again), appMadeAgain)
+	between := layerOf(t, entry{name: "etc/kept", text: "kept"})
+	same(t, files(t, appWithOldFiles(t), removed, between, again), appMadeAgain)
+}
+
+// The same when the layer between has a file in the directory's place, or a
+// link: what it replaced is gone for every layer above.
+func TestADirectoryReplacedByAFileAndMadeAgainAboveHoldsOnlyWhatIsMadeAgain(t *testing.T) {
+	again := layerOf(t, entry{name: "app/"}, entry{name: "app/new.conf", text: "new"})
+	file := layerOf(t, entry{name: "app", text: "a file"})
+	same(t, files(t, appWithOldFiles(t), file, again), appMadeAgain)
+	link := layerOf(t, entry{name: "app", link: "etc/kept"})
+	same(t, files(t, appWithOldFiles(t), link, again), appMadeAgain)
+}
+
+// A layer that removes a directory and makes it again, in either order,
+// removes what the layers below had there and keeps what it puts there.
+func TestALayerThatRemovesADirectoryAndMakesItAgainKeepsOnlyItsOwn(t *testing.T) {
+	first := layerOf(t, entry{name: ".wh.app"}, entry{name: "app/"}, entry{name: "app/new.conf", text: "new"})
+	same(t, files(t, appWithOldFiles(t), first), appMadeAgain)
+	last := layerOf(t, entry{name: "app/"}, entry{name: "app/new.conf", text: "new"}, entry{name: ".wh.app"})
+	same(t, files(t, appWithOldFiles(t), last), appMadeAgain)
+	unmade := layerOf(t, entry{name: ".wh.app"}, entry{name: "app/new.conf", text: "new"})
+	same(t, files(t, appWithOldFiles(t), unmade), map[string]string{"app/new.conf": "new", "etc/kept": "kept"})
+}
+
+// A whiteout removes only what the layers below its own have: a file its own
+// layer puts under that name stays, whichever comes first.
+func TestAWhiteoutLeavesTheFileItsOwnLayerPutsThere(t *testing.T) {
+	for _, layer := range [][]entry{
+		{{name: "app/.wh.old.conf"}, {name: "app/old.conf", text: "new"}},
+		{{name: "app/old.conf", text: "new"}, {name: "app/.wh.old.conf"}},
+	} {
+		same(t, files(t, appWithOldFiles(t), layerOf(t, layer...)), map[string]string{
+			"app": "/", "app/old.conf": "new", "app/sub": "/", "app/sub/older.conf": "older", "etc/kept": "kept",
+		})
+	}
+}
+
+// A whiteout of a file under a directory made again removes that file of the
+// layer that made it again and keeps the rest of it.
+func TestAWhiteoutUnderADirectoryMadeAgainRemovesThatFileAlone(t *testing.T) {
+	removed := layerOf(t, entry{name: ".wh.app"})
+	again := layerOf(t, entry{name: "app/"}, entry{name: "app/new.conf", text: "new"}, entry{name: "app/old.conf", text: "again"})
+	above := layerOf(t, entry{name: "app/.wh.old.conf"})
+	same(t, files(t, appWithOldFiles(t), removed, again, above), appMadeAgain)
+}
+
+// A whiteout that removes a directory leaves a hard link to a file in it that
+// stays elsewhere, with the file's content, and the directory made again
+// above has nothing of the old one.
+func TestADirectoryRemovedLeavesAHardLinkElsewhereItsContent(t *testing.T) {
+	below := layerOf(t, entry{name: "data/"}, entry{name: "data/inner", text: "inner"},
+		entry{name: "bin/"}, entry{name: "bin/alias", link: "data/inner"})
+	removed := layerOf(t, entry{name: ".wh.data"})
+	same(t, files(t, below, removed), map[string]string{"bin": "/", "bin/alias": "inner"})
+	again := layerOf(t, entry{name: "data/"}, entry{name: "data/new", text: "new"})
+	same(t, files(t, below, removed, again), map[string]string{
+		"data": "/", "data/new": "new", "bin": "/", "bin/alias": "inner",
+	})
+}
+
+// A layer that removes a directory and makes it again opaque, both, keeps
+// what it puts in it alone.
+func TestALayerThatRemovesADirectoryAndMakesItOpaqueKeepsOnlyItsOwn(t *testing.T) {
+	both := layerOf(t, entry{name: ".wh.app"}, entry{name: "app/"}, entry{name: "app/.wh..wh..opq"},
+		entry{name: "app/new.conf", text: "new"})
+	same(t, files(t, appWithOldFiles(t), both), appMadeAgain)
+}
+
+// A whiteout at the root is the same whiteout written from the root, with
+// "./" or without.
+func TestAWhiteoutAtTheRootIsTheSameWrittenAnyWay(t *testing.T) {
+	for _, way := range []string{"", "/", "./"} {
+		removed := layerOf(t, entry{name: way + ".wh.app"})
+		again := layerOf(t, entry{name: way + "app/"}, entry{name: way + "app/new.conf", text: "new"})
+		same(t, files(t, appWithOldFiles(t), removed, again), appMadeAgain)
+	}
+}
+
+// A whiteout that is itself a directory is no whiteout: it removes nothing
+// of the layers below and is not made.
+func TestAWhiteoutThatIsADirectoryRemovesNothing(t *testing.T) {
+	below := layerOf(t, entry{name: "app/"}, entry{name: "app/a", text: "a"})
+	above := layerOf(t, entry{name: "app/.wh.a/"}, entry{name: ".wh.app/"})
+	same(t, files(t, below, above), map[string]string{"app": "/", "app/a": "a"})
+}
+
+// A random image of `layers` layers over a few names, directories in
+// directories: each layer gives some of them, as files or directories, and
+// removes some, whole directories too, its entries in a random order. With
+// `asExtract`, only what mutate.Extract merges as the specification has it:
+// each name keeps one kind in every layer, and no name a layer removes, nor
+// any under it, is given by that layer or one above; no opaque directory.
+// Without it, opaque markers too, and names given again anywhere.
+func randomLayers(t *testing.T, at *rand.Rand, layers int, asExtract bool) [][]entry {
+	names := []string{"a", "b", "a/c", "a/d", "a/c/e", "a/c/f", "b/g", "h"}
+	isDir := map[string]bool{"a": true, "b": true, "a/c": true}
+	removedAt := map[string]int{}
+	var all [][]entry
+	for layer := 0; layer < layers; layer++ {
+		var here []entry
+		given := map[string]bool{}
+		for _, name := range names {
+			switch at.Intn(5) {
+			case 0, 1:
+				dir := isDir[name]
+				if !asExtract && at.Intn(4) == 0 {
+					dir = !dir
+				}
+				given[name] = true
+				if dir {
+					here = append(here, entry{name: name + "/"})
+				} else {
+					here = append(here, entry{name: name, text: fmt.Sprintf("%s in %d", name, layer)})
+				}
+			case 2:
+				here = append(here, entry{name: path.Join(path.Dir(name), ".wh."+path.Base(name))})
+				removedAt[name] = layer
+			case 3:
+				if !asExtract && isDir[name] {
+					here = append(here, entry{name: name + "/.wh..wh..opq"})
+				}
+			}
+		}
+		if !asExtract {
+			here = extractable(model(all), here)
+		}
+		all = append(all, here)
+	}
+	if asExtract {
+		// A removed name, and all under it, is given by no layer from its
+		// whiteout's up; a whiteout of a name given in its own layer goes.
+		for layer, here := range all {
+			kept := here[:0]
+			for _, e := range here {
+				name := strings.TrimSuffix(e.name, "/")
+				gone := false
+				for removed, from := range removedAt {
+					if layer >= from && (name == removed || strings.HasPrefix(name, removed+"/")) {
+						gone = true
+					}
+				}
+				if !gone || strings.Contains(path.Base(name), ".wh.") {
+					kept = append(kept, e)
+				}
+			}
+			all[layer] = kept
+		}
+		for removed, from := range removedAt {
+			for layer := 0; layer < len(all); layer++ {
+				if layer < from {
+					continue
+				}
+				kept := all[layer][:0]
+				for _, e := range all[layer] {
+					if layer > from && e.name == path.Join(path.Dir(removed), ".wh."+path.Base(removed)) {
+						continue
+					}
+					kept = append(kept, e)
+				}
+				all[layer] = kept
+			}
+		}
+	}
+	for _, here := range all {
+		at.Shuffle(len(here), func(i, j int) { here[i], here[j] = here[j], here[i] })
+	}
+	return all
+}
+
+// model is what the layer.md says the disk holds: the layers applied from
+// the lowest up, each first removing what its whiteouts and opaque markers
+// name from what the layers below left, then putting its own entries, a
+// file in a directory's place taking all under it with it.
+func model(layers [][]entry) map[string]string {
+	disk := map[string]string{}
+	drop := func(name string, itself bool) {
+		for have := range disk {
+			if (itself && have == name) || strings.HasPrefix(have, name+"/") {
+				delete(disk, have)
+			}
+		}
+	}
+	for _, layer := range layers {
+		for _, e := range layer {
+			base := path.Base(e.name)
+			switch {
+			case base == ".wh..wh..opq":
+				drop(path.Dir(e.name), false)
+			case strings.HasPrefix(base, ".wh."):
+				drop(path.Join(path.Dir(e.name), base[len(".wh."):]), true)
+			}
+		}
+		for _, e := range layer {
+			if strings.HasPrefix(path.Base(e.name), ".wh.") {
+				continue
+			}
+			if name, dir := strings.CutSuffix(e.name, "/"); dir {
+				if disk[name] != "/" {
+					delete(disk, name)
+				}
+				disk[name] = "/"
+			} else {
+				drop(name, true)
+				disk[name] = e.text
+			}
+		}
+	}
+	return disk
+}
+
+// extractable is `here` without the entries no tar could put on a disk
+// that `below` is: any under a name that is a file once `here` is put, by
+// `here` itself or from below with `here` not making it a directory.
+func extractable(below map[string]string, here []entry) []entry {
+	given := map[string]string{}
+	for _, e := range here {
+		if name, dir := strings.CutSuffix(e.name, "/"); dir {
+			given[name] = "/"
+		} else if !strings.HasPrefix(path.Base(name), ".wh.") {
+			given[name] = e.text
+		}
+	}
+	under := func(name string) bool {
+		for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
+			kind, ok := given[dir]
+			if !ok {
+				kind, ok = below[dir]
+			}
+			if ok && kind != "/" {
+				return true
+			}
+		}
+		return false
+	}
+	var kept []entry
+	for _, e := range here {
+		if !under(strings.TrimSuffix(e.name, "/")) {
+			kept = append(kept, e)
+		}
+	}
+	return kept
+}
+
+func layersOf(t *testing.T, layers [][]entry) []v1.Layer {
+	var all []v1.Layer
+	for _, here := range layers {
+		all = append(all, layerOf(t, here...))
+	}
+	return all
+}
+
+// Over random images with directories in directories, whole directories
+// removed and entries in any order, the merge's tar is mutate.Extract's,
+// byte for byte, wherever that merges as the specification has it.
+func TestOverRandomImagesWithDirectoriesTheTarIsMutateExtracts(t *testing.T) {
+	at := rand.New(rand.NewSource(1))
+	for round := 0; round < 400; round++ {
+		layers := randomLayers(t, at, 1+at.Intn(5), true)
+		img, err := mutate.AppendLayers(empty.Image, layersOf(t, layers)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ours, err := io.ReadAll(merged(img, t.TempDir()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		theirs, err := io.ReadAll(mutate.Extract(img))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(ours, theirs) {
+			t.Fatalf("round %d: the merge's tar is not mutate.Extract's for %v", round, layers)
+		}
+	}
+}
+
+// Over random images with every shape, opaque directories and names
+// removed and given again too, the disk holds what layer.md says.
+func TestOverRandomImagesTheDiskHoldsWhatTheLayersSay(t *testing.T) {
+	at := rand.New(rand.NewSource(2))
+	for round := 0; round < 400; round++ {
+		layers := randomLayers(t, at, 1+at.Intn(5), false)
+		got := files(t, layersOf(t, layers)...)
+		want := model(layers)
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("round %d: for %v\nthe disk holds %v\nnot %v", round, layers, got, want)
+		}
+	}
 }

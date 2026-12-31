@@ -2717,19 +2717,32 @@ impl Engine {
     /// place sealed for the layer that holds another.
     /// Gives back the strays kept when `volume`'s live layer was opened held,
     /// now that it is resumed here.
-    pub(super) fn give_back_held_strays(&self, volume: &VolumeName) {
+    pub(super) fn give_back_held_strays(&self, volume: &VolumeName, live: Option<Arc<Layer>>) {
         let kept = self
             .held_strays
             .lock()
             .ok()
             .and_then(|mut held| held.remove(volume));
-        if let Some((layer, segments)) = kept {
-            tracing::warn!(%volume, %layer, places = ?segments, "places granted to a held layer hold no header of it; it is resumed here, so they are given back");
-            self.shared.tell(Told::GivenBack {
-                layer: AnyLayer::Disk(layer),
-                segments,
-            });
+        let Some((layer, strays)) = kept else {
+            return;
+        };
+        // Judged at the open, they may be stale by the resume: a place given
+        // back since and granted to this worker again for the layer looks
+        // the same in the record. Judged again before the layer is resumed,
+        // while it asks for nothing: no grant of it can come between this
+        // judging and its tell, as one answered after its layer goes on
+        // reads as a stray until its header is written. Held here for the
+        // layer by the record now, no header of it in the pool now, none the
+        // live layer has.
+        let strays = still_strays(&self.shared, &layer, live.as_deref(), &strays);
+        if strays.is_empty() {
+            return;
         }
+        tracing::warn!(%volume, %layer, places = ?strays, "places granted to a held layer hold no header of it; it is resumed here, so they are given back");
+        self.shared.tell(Told::GivenBack {
+            layer: AnyLayer::Disk(layer),
+            segments: strays,
+        });
     }
 
     /// Forgets the strays kept for `volume`'s held live layer: it is given up
@@ -5350,5 +5363,53 @@ pub fn holding(
         None => Holding::Unknown(format!(
             "the record has no layer at {pool}:{at}, nor has this worker a grant of it on its way"
         )),
+    }
+}
+
+/// Of `strays`, judged at an open, those that still are, by the record and
+/// the pool now: held here for `layer`, no header of it, and none `live`
+/// has. A record not answered keeps them all held: a place left held is
+/// found again; one freed under a segment is lost.
+fn still_strays(
+    shared: &Shared,
+    layer: &LayerName,
+    live: Option<&Layer>,
+    strays: &[(PoolName, u64)],
+) -> Vec<(PoolName, u64)> {
+    let segments = match shared.cluster.disk_layer(layer) {
+        Ok(segments) => segments,
+        Err(error) => {
+            tracing::warn!(%layer, places = ?strays, ?error, "the places of a resumed layer are not answered: what had no header of it at its open stays held");
+            return Vec::new();
+        }
+    };
+    let any = AnyLayer::Disk(layer.clone());
+    let here = &shared.pools.node;
+    let used: BTreeSet<(PoolName, u64)> = live
+        .map(|live| {
+            live.store
+                .places()
+                .into_iter()
+                .map(|place| (place.name, place.at))
+                .collect()
+        })
+        .unwrap_or_default();
+    let held: Vec<Segment> = segments
+        .into_iter()
+        .filter(|segment| {
+            strays.contains(&(segment.on.clone(), segment.at))
+                && !used.contains(&(segment.on.clone(), segment.at))
+                && matches!(&segment.usage, Use::Held { by, layer } if by == here && *layer == any)
+        })
+        .collect();
+    if held.is_empty() {
+        return Vec::new();
+    }
+    match shared.pools.find_all(&any, &held) {
+        Ok(found) => found.strays,
+        Err(error) => {
+            tracing::warn!(%layer, %error, "the strays of a resumed layer are not read again: they stay held");
+            Vec::new()
+        }
     }
 }

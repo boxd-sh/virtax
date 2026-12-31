@@ -25,7 +25,13 @@ mkfs.ext4 -q -F -L virtax-boot -d "$tree" "$cache/boot.ext4" 512M
 # What the image has in /run, which the machine is to have at every boot with its owner and mode
 # (worker/vmm/tests/inside.rs what_the_image_has_in_run_is_in_its_machine_at_every_boot).
 printf 'mkdir /run\nmkdir /run/x\nset_inode_field /run/x uid 1001\nset_inode_field /run/x gid 1001\nset_inode_field /run/x mode 040711\n' |
-    debugfs -w -f - "$cache/boot.ext4" >/dev/null 2>&1
+    debugfs -w -f - "$cache/boot.ext4" >"$cache/debugfs.log" 2>&1
+made=$(debugfs -R 'stat /run/x' "$cache/boot.ext4" 2>/dev/null | sed -n 's/.*Mode: *\([0-7]*\).*/\1/p; s/^User: *\([0-9]*\) *Group: *\([0-9]*\).*/\1:\2/p' | tr '\n' ' ')
+if [ "$made" != "0711 1001:1001 " ]; then
+    echo "virtax-try: the boot disk's /run/x was not made 1001:1001 0711 (debugfs made: ${made:-nothing}); what debugfs said:" >&2
+    cat "$cache/debugfs.log" >&2
+    exit 1
+fi
 rm -f "$cache/data.ext4"
 mkfs.ext4 -q -F -L virtax-data "$cache/data.ext4" 64M
 

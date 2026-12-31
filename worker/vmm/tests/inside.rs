@@ -1077,6 +1077,17 @@ async fn disks_by_their_marks(
 /// command that waits: what init has done at a boot is done once this
 /// returns, and the vmm is answered on its client.
 async fn booted(work: &str, boot: &str) -> (Running, VmmClient<Channel>) {
+    booted_as(work, boot, None, "exec sleep 3600").await
+}
+
+/// As [`booted`], its command `script` (run by /bin/sh) run as `user` where
+/// one is given.
+async fn booted_as(
+    work: &str,
+    boot: &str,
+    user: Option<&str>,
+    script: &str,
+) -> (Running, VmmClient<Channel>) {
     let program =
         optional("VIRTAX_TRY_VMM").unwrap_or_else(|| env!("CARGO_BIN_EXE_virtax-vmm").into());
     let (kernel, assets, library) = (
@@ -1145,8 +1156,9 @@ async fn booted(work: &str, boot: &str) -> (Running, VmmClient<Channel>) {
         "/virtax.init.Init/Begin",
         &init::BeginRequest {
             run: Some(init::Run {
-                command: vec!["/bin/sleep".into()],
-                args: vec!["3600".into()],
+                command: vec!["/bin/sh".into(), "-c".into()],
+                args: vec![script.into()],
+                user: user.map(str::to_owned),
                 ..Default::default()
             }),
             machine: "virtax-places".into(),
@@ -1207,5 +1219,102 @@ async fn what_the_image_has_in_run_is_in_its_machine_at_every_boot() {
     );
     let x = exec(&mut vmm, command(&["stat", "-c", "%u %a", "/run/x"]), &[]).await;
     assert_eq!(x.output.trim(), "1001 711");
+    stopped(running, vmm).await;
+}
+
+/// An exec as `user` of `words`.
+fn command_as(user: &str, words: &[&str]) -> init::ExecRequest {
+    init::ExecRequest {
+        user: Some(user.to_owned()),
+        ..command(words)
+    }
+}
+
+/// What a machine's own user may do, and what stays root's, from its very
+/// start: init opens the machine's network to its users before the command
+/// starts (an exec as nobody listens on :80 and pings), and a machine whose
+/// command runs as another user than root keeps its /dev/null root's.
+#[tokio::test]
+#[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn a_machine_s_own_users_listen_below_1024_and_ping_and_its_dev_null_stays_root_s() {
+    let (work, boot) = (wanted("VIRTAX_TRY_WORK"), wanted("VIRTAX_TRY_BOOT"));
+    // The command, as nobody, listens on :80 and pings first thing: what it
+    // found is what init had set before it started it.
+    let (running, mut vmm) = booted_as(
+        &work,
+        &boot,
+        Some("nobody"),
+        "timeout 1 nc -l -p 80 2>/tmp/listened; ping -c 1 -W 2 127.0.0.1 >/tmp/pinged 2>&1; echo $? >>/tmp/pinged; exec sleep 3600",
+    )
+    .await;
+    let mut first = String::new();
+    for _ in 0..50 {
+        first = exec(
+            &mut vmm,
+            command(&["cat", "/tmp/listened", "/tmp/pinged"]),
+            &[],
+        )
+        .await
+        .output;
+        if first
+            .lines()
+            .last()
+            .is_some_and(|last| last.trim().parse::<i32>().is_ok())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        !first.contains("ermission denied"),
+        "the command, first thing: {first}"
+    );
+    assert_eq!(
+        first.lines().last().map(str::trim),
+        Some("0"),
+        "the command pinged: {first}"
+    );
+    let null = exec(
+        &mut vmm,
+        command(&["stat", "-c", "%u %a", "/dev/null"]),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        null.output.trim(),
+        "0 666",
+        "the machine's /dev/null: {}",
+        null.errors
+    );
+    let listened = exec(
+        &mut vmm,
+        command_as("nobody", &["timeout", "1", "nc", "-l", "-p", "80"]),
+        &[],
+    )
+    .await;
+    assert!(
+        !listened.errors.contains("ermission denied"),
+        "nobody listens on :80: {}",
+        listened.errors
+    );
+    assert_ne!(
+        listened.exited,
+        Some(init::exited::Exited::Code(1)),
+        "{}",
+        listened.errors
+    );
+    let pinged = exec(
+        &mut vmm,
+        command_as("nobody", &["ping", "-c", "1", "-W", "2", "127.0.0.1"]),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        pinged.exited,
+        Some(init::exited::Exited::Code(0)),
+        "nobody pings: {}{}",
+        pinged.output,
+        pinged.errors
+    );
     stopped(running, vmm).await;
 }

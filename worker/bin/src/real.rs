@@ -187,6 +187,10 @@ pub struct Real {
     /// no node, as a node held by a build behind answers.
     #[cfg(test)]
     answered_none_once: std::sync::atomic::AtomicBool,
+    /// For tests: the next grant is left unsure without being proposed, as
+    /// when its proposal was lost before any control node had it.
+    #[cfg(test)]
+    unmade_once: std::sync::atomic::AtomicBool,
     /// For tests: where the loop of this worker's reports stands.
     #[cfg(test)]
     reports_seen: ReportsSeen,
@@ -432,6 +436,31 @@ fn held_unnamed(
     held.into_iter()
         .filter(|place| !making.contains(place))
         .collect()
+}
+
+/// The places this worker's own give-backs on their way (`own`) name, of
+/// any layer: free in the agreed state, perhaps, but not to be granted
+/// while such a give-back may still be applied, for it would free the
+/// place under whatever the layer granted it writes there.
+fn given_back_on_the_way(own: &[cluster::Change], node: &NodeName) -> Places {
+    use cluster::reported::Reported as R;
+    let mut places = Places::default();
+    for change in own {
+        let Some(cluster::change::Change::Reported(reported)) = &change.change else {
+            continue;
+        };
+        if let Some(R::GivenBack(given)) = &reported.reported
+            && given.node == node.0
+        {
+            for segment in &given.segments {
+                places.insert(PoolVolumeName::from(segment.on.as_str()), segment.at);
+            }
+            for (on, at) in virtax_cluster::state::runs::places_of(&given.runs) {
+                places.insert(PoolVolumeName::from(on), at);
+            }
+        }
+    }
+    places
 }
 
 /// The places of `pieces` that some listing of `agreed` holds or seals: the
@@ -690,6 +719,8 @@ impl Real {
             #[cfg(test)]
             answered_none_once: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            unmade_once: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
             reports_seen,
             proof: proof.clone(),
             triggers,
@@ -784,6 +815,25 @@ impl Real {
     #[cfg(test)]
     pub fn answer_the_next_grant_with_no_outcome(&self) {
         self.answered_none_once
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// For tests: whether a give-back of this worker's is still on its way.
+    #[cfg(test)]
+    pub fn gives_back_on_its_way(&self) -> bool {
+        !self
+            .cluster
+            .repository()
+            .with_own(|own| given_back_on_the_way(own, &self.node))
+            .0
+            .is_empty()
+    }
+
+    /// For tests: the next grant is left unsure and never proposed, as when
+    /// its proposal was lost before any control node had it.
+    #[cfg(test)]
+    pub fn leave_the_next_grant_unsure_and_unmade(&self) {
+        self.unmade_once
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
@@ -1798,7 +1848,15 @@ fn checked_against(granted: &mut Granted, free: &Free) {
             .get(&(on.clone(), at))
             .is_none_or(|agreed| *agreed > free.position)
     });
-    let places = &granted.places;
+    // A place left unsure that the agreed state has come past and does not
+    // hold is no layer's to be given: left among the unsure, it would be
+    // given to its layer at that layer's next ask once a later grant of
+    // the same place to the same layer was agreed, a second time.
+    let (places, segments) = (&granted.places, free.agreed.segments());
+    granted.unsure.retain(|_, unsure| {
+        unsure.retain(|(on, at)| places.holds(on, *at) || segments.is_taken(&on.0, *at));
+        !unsure.is_empty()
+    });
     granted
         .agreed_at
         .retain(|(on, at), _| places.holds(on, *at));
@@ -2010,6 +2068,13 @@ impl Real {
         }
         #[cfg(test)]
         if self
+            .unmade_once
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Fate::Unsure(String::from("its proposal was lost, for a test"));
+        }
+        #[cfg(test)]
+        if self
             .unknown_once
             .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
@@ -2095,6 +2160,34 @@ impl Real {
             .entry(layer.clone())
             .or_default()
             .push((placed.on.clone(), placed.at));
+    }
+
+    /// Bounds how long a place left unsure is kept out of the free places:
+    /// once the agreed state checked against has come to `at`, where a
+    /// change proposed after the grant was agreed, the place is let go
+    /// unless that state holds it. Mostly the grant is before `at` in the
+    /// log or never in it; not always: a try given up on a control node
+    /// that does not lead may still be passed on to the leader by it, and be
+    /// appended after `at`. What holds even so is that no place is granted
+    /// twice: a grant is applied only to a place that is free, so this
+    /// worker granting the place again is refused while the late grant holds
+    /// it. Such a late grant holds its place for a layer that was told it
+    /// has none, until that layer goes. Left unbounded, as before, when even
+    /// that change goes unanswered.
+    async fn settle_unsure(&self, placed: &Placed) {
+        let (decided, _, at) = self.report_and_wait_answered(nothing_kept_anew()).await;
+        match (decided, at) {
+            (Ok(()), Some(at)) => {
+                self.granted
+                    .lock()
+                    .expect("the grants are not poisoned")
+                    .agreed_at
+                    .insert((placed.on.clone(), placed.at), at);
+            }
+            (decided, _) => {
+                tracing::warn!(on = %placed.on, at = placed.at, ?decided, "the cluster did not answer after a grant left unsure: its place stays out of the free places until the agreed state holds it");
+            }
+        }
     }
 
     /// Keeps `placed` out of the free places while its grant to `layer` may
@@ -2330,9 +2423,30 @@ impl Real {
             let free = self.free();
             checked_against(granted, &free);
             let places = &granted.places;
-            let taken =
-                |on: &PoolVolumeName, at: u64| free.taken.holds(on, at) || places.holds(on, at);
-            let left = free.free.saturating_sub(granted.unagreed);
+            // A place this worker's own give-back on its way names is not
+            // granted: applied after a grant of it, the give-back would free
+            // it under what its layer writes there.
+            let returning = self
+                .cluster
+                .repository()
+                .with_own(|own| given_back_on_the_way(own, &self.node));
+            let returning_free = returning
+                .0
+                .iter()
+                .flat_map(|(on, ats)| ats.iter().map(move |at| (on, *at)))
+                .filter(|(on, at)| {
+                    !free.taken.holds(on, *at)
+                        && !places.holds(on, *at)
+                        && free.view.places_of_node(&self.node, on, *at)
+                })
+                .count() as u64;
+            let taken = |on: &PoolVolumeName, at: u64| {
+                free.taken.holds(on, at) || places.holds(on, at) || returning.holds(on, at)
+            };
+            let left = free
+                .free
+                .saturating_sub(granted.unagreed)
+                .saturating_sub(returning_free);
             let found = free
                 .view
                 .place_for(layer, &self.node, granted.from, left, &taken, lending);
@@ -2410,6 +2524,7 @@ impl Real {
                         true => {
                             self.unsure(&placed, layer);
                             tracing::warn!(%layer, on = %placed.on, at = placed.at, %why, "the cluster may or may not have agreed a grant: the place is kept out of the free places, and given if the cluster turns out to hold it for the layer");
+                            self.settle_unsure(&placed).await;
                         }
                         false => {
                             self.not_granted(&placed, layer);

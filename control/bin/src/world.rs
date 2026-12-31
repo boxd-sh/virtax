@@ -364,11 +364,11 @@ mod tests {
 
     #[test]
     fn a_host_resolves_when_every_answer_is_an_address_an_ingress_node_holds() {
-        let held: BTreeSet<IpAddr> = ["109.94.97.83".parse().unwrap()].into();
-        let only: BTreeSet<IpAddr> = ["109.94.97.83".parse().unwrap()].into();
+        let held: BTreeSet<IpAddr> = ["203.0.113.83".parse().unwrap()].into();
+        let only: BTreeSet<IpAddr> = ["203.0.113.83".parse().unwrap()].into();
         let more: BTreeSet<IpAddr> = [
-            "109.94.97.83".parse().unwrap(),
-            "10.20.63.101".parse().unwrap(),
+            "203.0.113.83".parse().unwrap(),
+            "10.0.63.101".parse().unwrap(),
         ]
         .into();
         assert!(resolving(&only, &held));
@@ -384,15 +384,15 @@ mod tests {
     #[test]
     fn a_zone_is_delegated_when_the_world_names_one_of_its_name_servers() {
         let zone = Zone {
-            name_servers: vec![String::from("ns1.staging.virtax.dev")],
+            name_servers: vec![String::from("ns1.cluster.example.com")],
             ..Default::default()
         };
-        assert!(handed(&zone, &[String::from("ns1.staging.virtax.dev")]));
+        assert!(handed(&zone, &[String::from("ns1.cluster.example.com")]));
         assert!(!handed(&zone, &[String::from("ns.registrar.example")]));
         assert!(!handed(&zone, &[]));
         assert!(!handed(
             &Zone::default(),
-            &[String::from("ns1.staging.virtax.dev")]
+            &[String::from("ns1.cluster.example.com")]
         ));
     }
 }

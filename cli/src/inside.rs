@@ -372,11 +372,35 @@ impl Logs {
         loop {
             tokio::select! {
                 line = lines.message() => match line {
-                    Ok(None) | Err(_) if self.follow => {
-                        // A followed log goes on from now: what was written while it was away is not repeated.
-                        request.tail = Some(0);
+                    ended @ (Ok(None) | Err(_)) if self.follow => {
+                        // The caller is told of every gap, never handed a log with one it does not know of. A follow
+                        // too slow for the machine goes on from the first line the machine still keeps: every line
+                        // it still keeps is one this follow has not shown. Any other goes on from now: what was
+                        // written while it was away is not repeated.
+                        let behind = matches!(&ended, Err(status) if status.code() == tonic::Code::DataLoss);
+                        cx.out.status(out::Status::Warning, &match ended {
+                            // At the least: more may be let go before it follows again.
+                            Err(status) if behind => format!(
+                                "the log was followed too slowly: at least {}; it goes on from the first line the machine still keeps",
+                                status.message()
+                            ),
+                            Err(status) => format!(
+                                "the log's follow broke ({}); what is written until it goes on again is not shown",
+                                status.message()
+                            ),
+                            Ok(_) => "the log's follow was ended; what is written until it goes on again is not shown"
+                                .to_owned(),
+                        });
+                        request.tail = match behind {
+                            true => None,
+                            false => Some(0),
+                        };
+                        // A follow too slow is followed again at once, so that as few more as can be are let go
+                        // meanwhile; the wait is for a connection that broke.
                         let again = async {
-                            tokio::time::sleep(crate::cluster::FOLLOW_AGAIN_AFTER).await;
+                            if !behind {
+                                tokio::time::sleep(crate::cluster::FOLLOW_AGAIN_AFTER).await;
+                            }
                             logs(cx, &request).await
                         };
                         match interrupt.before(again).await? {
