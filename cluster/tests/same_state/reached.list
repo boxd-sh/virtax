@@ -160,6 +160,7 @@ virtax.cluster.RemoveSecret
 virtax.cluster.RemoveStore
 virtax.cluster.RemoveZone
 virtax.cluster.RenewCertificate
+virtax.cluster.Replaced
 virtax.cluster.Reported
 virtax.cluster.Reported.DiskWaiting
 virtax.cluster.Reported.Dropped
