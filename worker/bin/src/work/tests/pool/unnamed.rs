@@ -274,3 +274,27 @@ async fn a_place_left_unsure_that_the_cluster_never_made_is_kept_out_no_more() {
     );
     pool.down().await;
 }
+
+/// A place left unsure and let go, then granted again to the same layer,
+/// is that layer's once: it is not given to it a second time at its next
+/// ask as one left unsure that the agreed state now holds for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_left_unsure_let_go_and_granted_again_to_its_layer_is_given_once() {
+    let (pool, writer) = up(17).await;
+    writer.leave_the_next_grant_unsure_and_unmade();
+    writer
+        .grant(&live())
+        .await
+        .expect_err("a grant left unsure is not given");
+    let mut given = Vec::new();
+    for _ in 0..4 {
+        given.push(granted(&writer).await);
+    }
+    let unique: BTreeSet<_> = given.iter().cloned().collect();
+    assert_eq!(
+        unique.len(),
+        given.len(),
+        "no place is given twice to the layer: {given:?}"
+    );
+    pool.down().await;
+}

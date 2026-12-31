@@ -1813,8 +1813,9 @@ fn checked_against(granted: &mut Granted, free: &Free) {
             .is_none_or(|agreed| *agreed > free.position)
     });
     // A place left unsure that the agreed state has come past and does not
-    // hold was never granted, or was granted and freed since: it is no
-    // layer's to be given.
+    // hold is no layer's to be given: left among the unsure, it would be
+    // given to its layer at that layer's next ask once a later grant of
+    // the same place to the same layer was agreed, a second time.
     let (places, segments) = (&granted.places, free.agreed.segments());
     granted.unsure.retain(|_, unsure| {
         unsure.retain(|(on, at)| places.holds(on, *at) || segments.is_taken(&on.0, *at));
@@ -2125,13 +2126,18 @@ impl Real {
             .push((placed.on.clone(), placed.at));
     }
 
-    /// Bounds how long a place left unsure is kept out of the free places: a
-    /// change proposed after its grant and agreed at `at` comes after
-    /// wherever the log has the grant, or the log never will. So once the
-    /// agreed state checked against has come to `at`, the place is held
-    /// there (the grant was made), or it is free (never made, or made and
-    /// freed since), and no longer this worker's to keep. Left unbounded,
-    /// as before, when even that change goes unanswered.
+    /// Bounds how long a place left unsure is kept out of the free places:
+    /// once the agreed state checked against has come to `at`, where a
+    /// change proposed after the grant was agreed, the place is let go
+    /// unless that state holds it. Mostly the grant is before `at` in the
+    /// log or never in it; not always: a try given up on a control node
+    /// that does not lead may still be passed on to the leader by it, and be
+    /// appended after `at`. What holds even so is that no place is granted
+    /// twice: a grant is applied only to a place that is free, so this
+    /// worker granting the place again is refused while the late grant holds
+    /// it. Such a late grant holds its place for a layer that was told it
+    /// has none, until that layer goes. Left unbounded, as before, when even
+    /// that change goes unanswered.
     async fn settle_unsure(&self, placed: &Placed) {
         let (decided, _, at) = self.report_and_wait_answered(nothing_kept_anew()).await;
         match (decided, at) {
