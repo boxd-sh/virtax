@@ -5460,6 +5460,9 @@ mod seen_bench;
 #[path = "engine/merges.rs"]
 mod merges;
 
+#[path = "engine/readers.rs"]
+mod readers;
+
 #[path = "engine/whole_names.rs"]
 mod whole_names;
 

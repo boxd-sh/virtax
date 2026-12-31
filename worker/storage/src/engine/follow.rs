@@ -111,6 +111,21 @@ struct CaughtUp {
     again: Option<(u64, Duration)>,
 }
 
+/// A follow let go of because the record took layers it names out of the
+/// volume's chain: the frozen layers it had open, and whether a read of it
+/// is still under way.
+pub(in crate::engine) struct Unfollowed {
+    pub(in crate::engine) layers: Vec<Arc<Layer>>,
+    follower: std::sync::Weak<Follower>,
+}
+
+impl Unfollowed {
+    /// Whether a read of the follow let go of is still under way.
+    pub(in crate::engine) fn read(&self) -> bool {
+        self.follower.strong_count() > 0
+    }
+}
+
 impl Follower {
     fn state(&self) -> MutexGuard<'_, Following> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -292,20 +307,24 @@ impl Engine {
     /// Lets go of the follow of `volume` if its frozen layers include any of
     /// `layers`, which the record has taken out of the volume's chain: the
     /// next follow is made from the record's chain as it is, as for any
-    /// other change of it. Whether one was let go of.
+    /// other change of it. Answers the follow let go of, if one was.
     pub(in crate::engine) fn unfollow_chain(
         &self,
         volume: &VolumeName,
         layers: &[LayerName],
-    ) -> bool {
+    ) -> Option<Unfollowed> {
         let mut followers = self.followers();
         let named = followers
             .get(volume)
             .is_some_and(|follower| follower.frozen.iter().any(|layer| layers.contains(layer)));
-        if named {
-            followers.remove(volume);
+        if !named {
+            return None;
         }
-        named
+        let follower = followers.remove(volume)?;
+        Some(Unfollowed {
+            layers: follower.frozen_layers(),
+            follower: Arc::downgrade(&follower),
+        })
     }
 
     pub(super) fn followed_layers(&self) -> BTreeSet<LayerName> {
