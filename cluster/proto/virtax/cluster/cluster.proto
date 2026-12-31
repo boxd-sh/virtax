@@ -469,6 +469,9 @@ message ImageLayer {
   uint64 size = 5;
   virtax.machine.ImageSays says = 6;
   string maker = 7;
+  // From rules 17: the version of the conversion that made the layer, as its
+  // maker's ReadyDisk said; 0 for a layer made before them.
+  uint32 conversion = 8;
 }
 
 message KeptStore {
@@ -512,6 +515,9 @@ message ReadyDisk {
   // The record takes the disk as ready only when it is the layer the image
   // has; otherwise the disk fails, saying both layers.
   string layer = 4;
+  // From rules 17, of a disk made from an image: the version of the
+  // conversion the worker made its layer by, which the image's row takes.
+  uint32 conversion = 5;
 }
 
 message TakenHere {
@@ -573,6 +579,10 @@ message Reported {
   message Resolved {
     string disk = 1;
     string digest = 2;
+    // The version of the conversion the worker makes an image's layer by
+    // (virtax_images::CONVERSION). From rules 17, an image whose layer an
+    // older one made is made anew under the same image for this disk.
+    uint32 conversion = 3;
   }
   message Unreadable {
     string layer = 1;

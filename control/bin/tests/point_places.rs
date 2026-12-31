@@ -92,6 +92,7 @@ async fn ready(up: &mut Up, disk: &str) {
     report(
         up,
         reported::Reported::Ready(ReadyDisk {
+            conversion: 0,
             layer: String::new(),
             disk: disk.to_owned(),
             size: 0,

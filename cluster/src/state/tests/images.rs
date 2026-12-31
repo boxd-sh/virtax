@@ -210,6 +210,7 @@ fn report(by: &str, sequence: u64, reported: Reported) -> Change {
 
 fn resolved(disk: &str, digest: &str) -> Reported {
     Reported::Resolved(proto::reported::Resolved {
+        conversion: 0,
         disk: String::from(disk),
         digest: String::from(digest),
     })
@@ -264,6 +265,7 @@ fn churned(state: &mut State) -> usize {
                 by,
                 at,
                 Reported::Ready(proto::ReadyDisk {
+                    conversion: 0,
                     layer: String::new(),
                     disk,
                     size: 4096,
@@ -547,6 +549,7 @@ fn a_new_making_or_image_goes_last_and_every_later_write_leaves_it_where_it_stan
             "",
             0,
             Reported::Ready(proto::ReadyDisk {
+                conversion: 0,
                 layer: String::new(),
                 disk: String::from("da"),
                 size: 4096,

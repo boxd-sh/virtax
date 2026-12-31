@@ -88,6 +88,7 @@ fn cluster(rules: u32) -> State {
         done::<model::Disk>(report(
             &mut state,
             Reported::Ready(proto::ReadyDisk {
+                conversion: 0,
                 layer: String::new(),
                 disk: String::from(id),
                 size: 0,

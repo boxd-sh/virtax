@@ -308,6 +308,7 @@ fn every_write_of_a_disk_in_place_keeps_its_place() {
     done(
         &mut state,
         reported(R::Ready(proto::ReadyDisk {
+            conversion: 0,
             layer: String::new(),
             disk: String::from("dsk_c"),
             size: 2 << 30,
@@ -374,6 +375,7 @@ fn every_write_of_a_disk_in_place_answers_the_disk_as_written() {
         (
             "made ready",
             reported(R::Ready(proto::ReadyDisk {
+                conversion: 0,
                 layer: String::new(),
                 disk: String::from("dsk_a"),
                 size: 7 << 30,

@@ -672,6 +672,10 @@ pub enum Change {
         /// record takes a disk made from an image as ready only over its
         /// image's layer.
         layer: Option<LayerName>,
+        /// The version of the conversion the layer was made by: this
+        /// build's for a layer it made, 0 for one found whole at a start,
+        /// which an older build may have made.
+        conversion: u32,
     },
     DiskFailed {
         disk: VolumeName,
