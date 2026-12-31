@@ -392,16 +392,24 @@ impl Disk {
     fn append(&self, write: Write<'_>) -> Result<(), DiskError> {
         let mut waiting: Option<(Instant, Instant)> = None;
         loop {
-            let chain = self.chain();
-            let Some(live) = &chain.live else {
-                return Err(DiskError::ReadOnly(self.volume.clone()));
+            // The live layer alone is held across the append, never the
+            // chain: a write that waits for room would else hold a chain a
+            // merge's swap replaced, whose "replaced" waits until no one
+            // holds it, and the run's places, which that frees, are the room
+            // the write waits for.
+            let live = {
+                let chain = self.chain();
+                let Some(live) = chain.live.clone() else {
+                    return Err(DiskError::ReadOnly(self.volume.clone()));
+                };
+                if let Some(why) = chain.top_down().find_map(|layer| layer.lost()) {
+                    return Err(DiskError::Corrupt(format!(
+                        "volume {} is served here no longer: {why}",
+                        self.volume
+                    )));
+                }
+                live
             };
-            if let Some(why) = chain.top_down().find_map(|layer| layer.lost()) {
-                return Err(DiskError::Corrupt(format!(
-                    "volume {} is served here no longer: {why}",
-                    self.volume
-                )));
-            }
             match live.append(&[write]) {
                 Ok(()) => {
                     if let Some((since, _)) = waiting
