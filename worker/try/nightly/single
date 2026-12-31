@@ -19,8 +19,10 @@ Debian image, its guest on its own KVM, saved while that guest runs and carried 
 on kvm_intel nested, a check: the host fetches the image and the firmware from their own addresses itself, as its
 user, into a directory it removes; only the test runs as root. The firmware is checked by its sha256 and the image
 against Debian's SHA512SUMS beside it, over https: one that does not match fails the check, and nothing is booted
-from it. A fetch that fails (github.com's or cloud.debian.org's, hosts not ours) skips the step, saying the address
-and curl's status: a night does not fail for that. The step works in a directory of the run's own, and removes one
+from it. A fetch that fails on the network (github.com or cloud.debian.org, hosts not ours, not reached) skips the
+step, saying the address and curl's status, and the figure nested_skipped is 1 (0 when the step ran): a night does
+not fail for that, and a streak of skips is judged. An address that answers with an error (a 404: `latest` renamed, a
+release deleted) fails the step. The step works in a directory of the run's own, and removes one
 a killed run left. Its binary is built here (--test firmware), or NIGHTLY_VMM_FIRMWARE_TEST names one.
 
 Figures (judged night to night): up_seconds, cold_boot_ms (create to running), stop_start_ms, wake_ms (a running
@@ -28,7 +30,8 @@ machine hibernated and woken), plug_after_create_ms, plug_disk_mounted_seconds; 
 reach_direct_after_public_tcp_us_median and _worst, reach_direct_after_public_udp_us_median and _worst (a direct
 answer after a public call from the same port, of ten, in microseconds), own_port_round_trip_us (a machine at its own
 public port),
-own_port_4mib_seconds (4 MiB each way through it). A figure hosts-proof does not print, or prints as "?" (the
+own_port_4mib_seconds (4 MiB each way through it); nested_skipped (1 where the nested step could not
+fetch what it boots, 0 where it ran). A figure hosts-proof does not print, or prints as "?" (the
 direct cases when they failed), is left out, and fails nothing.
 
     single --out DIR --budget SECONDS --run RUN --aws FILE
@@ -174,7 +177,7 @@ def nested(stage, file, host):
     # A directory of the run's own; one a run killed past its trap left (the budget's kill) is removed first.
     work = "/var/tmp/virtax-nested-" + "".join(c for c in str(stage.run) if c.isalnum() or c in "-_")
     status, said = aws.host_command(
-        file, host, f"for stale in /var/tmp/virtax-nested*; do [ -e \"$stale\" ] && {{ rm -rf \"$stale\" 2>/dev/null || "
+        file, host, f"for stale in /var/tmp/virtax-nested-*; do [ -e \"$stale\" ] && {{ rm -rf \"$stale\" 2>/dev/null || "
                     f"sudo -n rm -rf \"$stale\"; }}; done; mkdir -p {work}", 60)
     copied = status == 0 and aws.copy_to_host(file, host, test, f"{work}/firmware")
     stage.check("the firmware test is on the host", copied, "" if copied else said.strip()[:300])
@@ -186,12 +189,20 @@ def nested(stage, file, host):
     digest = said_in("worker/vmm/try/firmware-on-worker", "firmware_sha256")
     sums = image.rsplit("/", 1)[0] + "/SHA512SUMS"
     named = image.rsplit("/", 1)[1]
-    # Exit 3: a fetch failed, from a host not ours (the step is skipped, saying so); exit 4: what was fetched does not
-    # match its sum (a failure).
+    # Exit 3: a fetch failed on the network (curl 6, 7, 28, 35, 56: a host not ours is not reached; the step is
+    # skipped, saying so); exit 4: any other refusal (an HTTP error such as a 404, curl 22: the address is gone), or
+    # what was fetched does not match its sum: a failure.
     status, said = aws.host_command(file, host, f"""set -u
 trap 'rm -rf {work} 2>/dev/null || sudo -n rm -rf {work}' EXIT
 for kvm in kvm_intel kvm_amd; do if [ -e /sys/module/$kvm ]; then echo "kvm nested: $kvm $(cat /sys/module/$kvm/parameters/nested)"; fi; done
-fetch() {{ curl -fsSL --proto =https --retry 3 -o "$1" "$2"; got=$?; [ $got -eq 0 ] || {{ echo "fetch failed: $2, curl $got"; exit 3; }}; }}
+fetch() {{
+    curl -fsSL --proto =https --retry 3 -o "$1" "$2"; got=$?
+    case $got in
+    0) ;;
+    6 | 7 | 28 | 35 | 56) echo "fetch failed: $2, curl $got"; exit 3 ;;
+    *) echo "not fetched: $2, curl $got (the host answers, but not with it)"; exit 4 ;;
+    esac
+}}
 fetch {work}/CLOUDHV.fd {shlex.quote(url)}
 echo "{digest}  {work}/CLOUDHV.fd" | sha256sum --check --quiet || {{ echo "mismatch: the firmware is not the one its sha256 names"; exit 4; }}
 fetch {work}/SHA512SUMS {shlex.quote(sums)}
@@ -202,16 +213,18 @@ echo "$sum  {work}/disk.raw" | sha512sum --check --quiet || {{ echo "mismatch: t
 cd {work} && chmod +x firmware || exit 1
 sudo -n env VIRTAX_LOG=warn VIRTAX_TRY_FIRMWARE={work}/CLOUDHV.fd VIRTAX_TRY_DISK={work}/disk.raw ./firmware --ignored --exact {NESTED_TEST} --nocapture""", max(60, min(1200, stage.left())))
     for line in said.splitlines():
-        if line.startswith(("virtax-try", "kvm nested", "test ", "thread ", "fetch failed", "mismatch")) or "panicked" in line:
+        if line.startswith(("virtax-try", "kvm nested", "test ", "thread ", "fetch failed", "not fetched", "mismatch")) or "panicked" in line:
             stage.say(f"| {line}")
     if status == 3:
         why = next((line for line in said.splitlines() if line.startswith("fetch failed")), "a fetch failed")
         stage.check("skipped: a machine running a guest of its own, as the host cannot fetch what it boots", True, why)
         stage.notes.append(f"The nested step was skipped: {why}.")
+        stage.figure("nested_skipped", 1, "", "lower")
         return
+    stage.figure("nested_skipped", 0, "", "lower")
     passed = f"test {NESTED_TEST} ... ok" in said
     failure = next((line.strip() for line in said.splitlines()
-                    if line.startswith(("mismatch", "thread ")) or "panicked" in line), "")
+                    if line.startswith(("not fetched", "mismatch", "thread ")) or "panicked" in line), "")
     stage.check("on this host's KVM: a machine running a guest of its own is carried on whole, six times", passed,
                 "" if passed else failure[:400] or f"the test ended with {status}")
 
