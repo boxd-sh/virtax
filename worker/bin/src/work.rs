@@ -6421,6 +6421,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             warm.into_iter().chain(coming.keys().cloned()).collect()
         };
         self.chains.retain(|volume, _| here.contains(volume));
+        // From rules 17 the layers a merge replaced leave the chain too, by
+        // the swap the storage server makes; they hold what was written,
+        // and are never ordered taken out.
+        let merged_away: BTreeSet<&LayerName> = state
+            .replaced
+            .values()
+            .flat_map(|replaced| replaced.run.iter())
+            .collect();
         // A volume this worker has not seen here before, as after its start
         // or a take-over, may have open here a layer the record took out
         // before: what the storage server keeps of disk layers that no
@@ -6448,7 +6456,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .collect();
             let left: Vec<LayerName> = kept
                 .into_iter()
-                .filter(|layer| !named.contains(layer))
+                .filter(|layer| !named.contains(layer) && !merged_away.contains(layer))
                 .collect();
             // One order a layer: a pinned layer the storage server cannot
             // open refuses its order, and the others are taken out still.
@@ -6474,7 +6482,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .map(|before| {
                     before
                         .iter()
-                        .filter(|layer| !now.contains(layer))
+                        .filter(|layer| !now.contains(layer) && !merged_away.contains(layer))
                         .cloned()
                         .collect()
                 })
@@ -11089,10 +11097,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .iter()
             .map(|disk| disk.volume.clone())
             .filter(|volume| {
-                state
-                    .volumes
-                    .get(volume)
-                    .is_some_and(|found| found.open.as_ref() == Some(&node))
+                state.volumes.get(volume).is_some_and(|found| {
+                    found.open.as_ref() == Some(&node) || found.held.as_ref() == Some(&node)
+                })
             })
             .collect();
         let taken = |volume: &VolumeName, into: &LayerName| {
@@ -11145,19 +11152,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         self.refused_merges();
         lock(&self.disk_merges_failed).retain(|_, since| since.elapsed() < MERGE_AGAIN);
-        // Not while it is held still, moves, has a point being taken, or is
-        // not running here as wanted (as a hibernation begins): the record
-        // refuses then, and nothing is made for nothing.
-        let in_use = |phase: Phase| matches!(phase, Phase::Running | Phase::Paused);
-        let busy = !in_use(machine.phase)
-            || !in_use(machine.wanted)
-            || machine.on.as_ref() != Some(&node)
+        // Not while it moves or is on another worker: the record refuses
+        // then, and nothing is made for nothing. A capture asked or a
+        // hibernation wanted stops nothing: the record takes a run no higher
+        // than each capture's ask, and one it refuses is merged again.
+        let busy = machine.on.as_ref() != Some(&node)
             || machine.moving.is_some()
-            || machine.arriving.is_some()
-            || state
-                .points
-                .values()
-                .any(|point| point.of == *id && !point.ready && !point.failed);
+            || machine.arriving.is_some();
         if busy {
             return;
         }

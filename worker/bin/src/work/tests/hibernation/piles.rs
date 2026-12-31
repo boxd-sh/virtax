@@ -3,10 +3,9 @@
 //! and again, or captured again and again with only its newest point kept.
 //! What the pool holds for the disk must level off: a disk's chain that
 //! grows by a frozen layer each round, each keeping its places for good,
-//! fills any pool. From rules 17 a disk's frozen layers are merged; but the
-//! record takes no merge while a point of the disk waits or its machine is
-//! wanted hibernated, and these rounds come faster than a merge is made, so
-//! they are not run by default: `--ignored` runs them. They print what the pool holds as they go; the machine's
+//! fills any pool. From rules 17 a disk's frozen layers are merged, and the
+//! record takes a merge while a capture waits or a hibernation is wanted,
+//! however fast the rounds come. They print what the pool holds as they go; the machine's
 //! memory is printed too but not held to a level here, since these
 //! machines' processes are fakes that have no regions of memory, so their
 //! layers of memory are never merged: that is the host module's, tested
@@ -212,7 +211,7 @@ fn detach(runtime: &tokio::runtime::Handle, blocks: &Path, volume: &str, attachm
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "#3053: waits for the record to take a merge while a hibernation is wanted, or to merge a disk with no writer; until then every merge here is refused"]
+#[ignore = "#3053: its disk holds level, but by round 200 to 280 a write the guest makes as a merged layer is swapped in is never answered, in the storage server"]
 async fn a_machine_hibernated_and_woken_four_hundred_times_writing_a_little_between_holds_a_level_number_of_places()
  {
     virtax_storage::reserve_for_tests(1 << 30);
@@ -246,7 +245,6 @@ async fn a_machine_hibernated_and_woken_four_hundred_times_writing_a_little_betw
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "#3053: waits for the record to take a merge while a point of the disk waits; until then a merge is refused whenever the next capture comes first, and the chain levels off only on some runs"]
 async fn a_machine_captured_a_hundred_times_keeping_its_newest_point_writing_a_little_between_holds_a_level_number_of_places()
  {
     virtax_storage::reserve_for_tests(1 << 30);
@@ -287,7 +285,6 @@ async fn a_machine_captured_a_hundred_times_keeping_its_newest_point_writing_a_l
 /// little, hibernated and woken again at once, forty times. Its disk's
 /// places and chain must hold level.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "#3053: fails until a merge is taken for a machine hibernated and woken with no pause between; the test of whichever way is chosen"]
 async fn a_machine_hibernated_and_woken_with_no_pause_between_holds_its_disk_level() {
     virtax_storage::reserve_for_tests(1 << 30);
     let staged = Staged::up(15).await;
