@@ -12,10 +12,10 @@ use virtax_machine::{MachineId, Phase};
 
 use crate::addresses::AddressBlock;
 use crate::state::{
-    Certificate, CertificateId, Challenge, DnsName, DnsRecord, Gateway, GatewayId, Held, Host,
-    HostId, HostName, HostTarget, Learned, Machine, Mode, Names, Net, NotAName, OwnName,
-    PortTarget, Program, Protocol, PublicPort, Range, RangeConfig, RangeName, RangeUse, RecordKind,
-    Span, SshKey, SshKeyId, View, Worker, Zone, ZoneId,
+    Certificate, CertificateId, Challenge, Gateway, GatewayId, Held, Host, HostId, HostName,
+    HostTarget, Learned, Machine, Mode, Names, Net, NotAName, OwnName, PortTarget, Program,
+    Protocol, PublicPort, Range, RangeConfig, RangeName, RangeUse, Span, SshKey, SshKeyId, View,
+    Worker, Zone,
 };
 
 /// What the view made of each row of one kind, by the row's key.
@@ -583,41 +583,7 @@ fn host(host: &proto::Host) -> Option<Host> {
 }
 
 fn zone(zone: &proto::Zone) -> Option<Zone> {
-    let read = (|| {
-        Ok::<_, String>(Zone {
-            id: ZoneId::from(zone.id.as_str()),
-            domain: zone
-                .domain
-                .parse::<DnsName>()
-                .map_err(|error| error.to_string())?,
-            name_servers: zone
-                .name_servers
-                .iter()
-                .map(|name| name.parse::<DnsName>().map_err(|error| error.to_string()))
-                .collect::<Result<_, _>>()?,
-            records: zone
-                .records
-                .iter()
-                .map(|record| {
-                    Ok(DnsRecord {
-                        name: HostName::try_from(record.name.clone())
-                            .map_err(|error| error.to_string())?,
-                        kind: match record.kind() {
-                            proto::RecordKind::A => RecordKind::A,
-                            proto::RecordKind::Aaaa => RecordKind::Aaaa,
-                            proto::RecordKind::Cname => RecordKind::Cname,
-                            proto::RecordKind::Txt => RecordKind::Txt,
-                            proto::RecordKind::Mx => RecordKind::Mx,
-                            proto::RecordKind::Caa => RecordKind::Caa,
-                        },
-                        values: record.values.clone(),
-                        ttl: u32::try_from(record.ttl).unwrap_or(u32::MAX),
-                    })
-                })
-                .collect::<Result<_, String>>()?,
-        })
-    })();
-    skipped("zone", &zone.id, read)
+    skipped("zone", &zone.id, Zone::from_proto(zone))
 }
 
 fn opened(kek: Option<&SecretKey>, sealed: &[u8]) -> Result<String, String> {

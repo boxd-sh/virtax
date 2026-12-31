@@ -3356,8 +3356,12 @@ impl Cluster for Real {
         .flatten()
     }
 
-    fn directory(&self) -> crate::dns::Directory {
-        crate::dns::Directory::new(&self.cluster.repository().merged(), &self.node().0)
+    fn directory(&self, previous: &crate::dns::Directory) -> crate::dns::Directory {
+        crate::dns::Directory::after(
+            &self.cluster.repository().merged(),
+            &self.node().0,
+            previous,
+        )
     }
 
     async fn usage(&self, usage: Usage) {

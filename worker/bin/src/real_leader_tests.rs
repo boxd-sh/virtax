@@ -996,7 +996,7 @@ async fn the_worker_reads_its_machines_through_its_calls_in_the_order_they_were_
     assert_eq!(
         bench
             .real
-            .directory()
+            .directory(&crate::dns::Directory::default())
             .addresses_of(Ipv4Addr::new(10, 64, 0, 9), "web"),
         Some(vec![
             Ipv4Addr::new(10, 64, 0, 9),

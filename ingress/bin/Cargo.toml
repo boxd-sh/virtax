@@ -38,6 +38,7 @@ tonic.workspace = true
 tower.workspace = true
 tracing.workspace = true
 virtax-cluster = { workspace = true, features = ["telemetry"] }
+virtax-zones.workspace = true
 virtax-init-proto.workspace = true
 virtax-machine.workspace = true
 virtax-network.workspace = true

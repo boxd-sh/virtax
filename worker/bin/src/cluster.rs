@@ -443,7 +443,9 @@ pub trait Cluster: Send + Sync + 'static {
         crate::speaker::Told::new()
     }
 
-    fn directory(&self) -> crate::dns::Directory {
+    /// The names this node answers, built after `previous`, the directory
+    /// it answered by until now.
+    fn directory(&self, _previous: &crate::dns::Directory) -> crate::dns::Directory {
         crate::dns::Directory::default()
     }
 
