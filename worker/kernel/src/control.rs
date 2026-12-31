@@ -446,6 +446,24 @@ impl Control {
         })
     }
 
+    /// What `layer` is here: whole, held in part (and by which coverers), or
+    /// being received. A module from before layers held in part has no
+    /// such call: the answer is an error that [`before_layers_in_part`]
+    /// says is that, and such a module holds a layer whole or not at all.
+    pub fn state(&self, layer: &MemoryLayerName) -> io::Result<Result<LayerState, NoSuchLayer>> {
+        let mut argument = abi::State::zeroed();
+        argument.layer = layer.encode();
+        // SAFETY: the argument is the struct this ioctl takes, and lives through the call.
+        unsafe { abi::state(self.0.as_raw_fd(), &mut *argument) }?;
+        Ok(match argument.failure {
+            abi::NONE => Ok(LayerState::decode(&argument).map_err(io::Error::other)?),
+            abi::NO_SUCH_LAYER => Err(NoSuchLayer {
+                layer: layer.clone(),
+            }),
+            other => return Err(unknown(other)),
+        })
+    }
+
     pub fn holds(&self, layer: &MemoryLayerName) -> io::Result<Result<Vec<Pages>, NoSuchLayer>> {
         listed(|runs| {
             let mut argument = abi::Holds::zeroed();
@@ -537,6 +555,64 @@ impl Control {
     }
 }
 
+/// What a layer of memory is in the module.
+///
+/// - `Whole`: every page it has. A region may be made over it alone.
+/// - `InPart`: it lacks pages that its coverers hold, which are above it in
+///   every chain it was brought under. `create` makes a region over it only
+///   where every coverer stands above it in `over`, and refuses any other
+///   with LAYER_INCOMPLETE, naming it. Nothing merges it away from them
+///   (a merge takes it only with every coverer inside the merge or above
+///   it), and nothing gives it to the pool (export: NOT_WHOLE).
+/// - `Receiving`: a bring under way, or stopped before its finish: no
+///   region is made over it.
+///
+/// Filled: an incoming bound again to a layer held in part takes writes of
+/// the pages it lacks. A write of a page it holds with the same bytes is
+/// nothing; with other bytes it is refused (EIO) and the page stays as it
+/// was, since running regions read it. Then `finish()`: whole, its
+/// coverers dropped. A bring that left holes ends with
+/// [`crate::Incoming::finish_covered`] instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayerState {
+    Whole,
+    InPart { covered_by: Vec<MemoryLayerName> },
+    Receiving,
+}
+
+impl LayerState {
+    fn decode(state: &abi::State) -> Result<Self, String> {
+        match state.state {
+            abi::WHOLE => Ok(Self::Whole),
+            abi::RECEIVING => Ok(Self::Receiving),
+            abi::IN_PART => {
+                let count = usize::try_from(state.count).map_err(|error| error.to_string())?;
+                let named = state
+                    .covered
+                    .get(..count)
+                    .ok_or_else(|| format!("{count} coverers, more than a chain has"))?;
+                Ok(Self::InPart {
+                    covered_by: named
+                        .iter()
+                        .map(|name| MemoryLayerName(decoded(name)))
+                        .collect(),
+                })
+            }
+            other => Err(format!(
+                "the module says a layer's state {other}, which this build does not know"
+            )),
+        }
+    }
+}
+
+/// Whether `error` is what a module from before layers held in part answers
+/// to [`Control::state`] and [`crate::Incoming::finish_covered`]: it has
+/// no such call. Such a module holds a layer whole or not at all, and a
+/// bring of one is whole, as before.
+pub fn before_layers_in_part(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(nix::errno::Errno::ENOTTY as i32)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Keeping {
     pub keeping: Option<Bytes>,
@@ -566,4 +642,56 @@ pub struct Listed {
     pub away: Bytes,
     pub taken: bool,
     pub mapped: bool,
+}
+
+#[cfg(test)]
+mod layer_state_tests {
+    use super::*;
+    use crate::abi::Plain;
+
+    fn layer(name: &str) -> MemoryLayerName {
+        MemoryLayerName::try_from(name).expect("a layer name")
+    }
+
+    /// The module tells a layer held in part with its coverers, in the order
+    /// it was told them; a whole one and one being received with none; and
+    /// a state this build does not know is said, not guessed.
+    #[test]
+    fn a_layer_s_state_is_read_as_the_module_tells_it() {
+        let mut told = abi::State::zeroed();
+        told.state = abi::IN_PART;
+        told.count = 2;
+        told.covered[0] = layer("mem-a").encode();
+        told.covered[1] = layer("mem-b").encode();
+        assert_eq!(
+            LayerState::decode(&told),
+            Ok(LayerState::InPart {
+                covered_by: vec![layer("mem-a"), layer("mem-b")]
+            })
+        );
+        told.state = abi::WHOLE;
+        assert_eq!(LayerState::decode(&told), Ok(LayerState::Whole));
+        told.state = abi::RECEIVING;
+        assert_eq!(LayerState::decode(&told), Ok(LayerState::Receiving));
+        told.state = 9;
+        assert!(LayerState::decode(&told).is_err());
+        told.state = abi::IN_PART;
+        told.count = 65;
+        assert!(
+            LayerState::decode(&told).is_err(),
+            "more coverers than a chain has"
+        );
+    }
+
+    /// A module from before layers held in part has no such call: ENOTTY,
+    /// and nothing else, reads as that.
+    #[test]
+    fn a_module_without_the_call_is_one_from_before_layers_held_in_part() {
+        assert!(before_layers_in_part(&io::Error::from_raw_os_error(
+            libc::ENOTTY
+        )));
+        assert!(!before_layers_in_part(&io::Error::from_raw_os_error(
+            libc::EINVAL
+        )));
+    }
 }

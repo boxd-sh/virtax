@@ -160,6 +160,27 @@ pub const Receive = extern struct {
     reserved: u32,
 };
 
+/// A layer's state, as `state` tells it.
+pub const LayerState = enum(u32) { whole = 0, in_part = 1, receiving = 2 };
+
+pub const State = extern struct {
+    layer: Name,
+    failure: Failure,
+    state: LayerState,
+    /// How many of `covered` name the layer's coverers (in_part only).
+    count: u32,
+    reserved: u32,
+    covered: [most_layers]Name,
+};
+
+/// What a bring that left holes says of the layer as it finishes it: the
+/// layers above it that hold every page it lacks, its coverers.
+pub const Covered = extern struct {
+    count: u32,
+    reserved: u32,
+    covered: [most_layers]Name,
+};
+
 pub const Holds = extern struct {
     layer: Name,
     /// The address of the caller's array of `capacity` Pages the layer's runs are told in.
@@ -293,6 +314,7 @@ pub const control = struct {
     pub const read = readWrite(14, Read);
     pub const write = readWrite(15, Write);
     pub const regions = readWrite(16, Regions);
+    pub const state = readWrite(17, State);
 };
 
 pub const memory = struct {
@@ -304,10 +326,11 @@ pub const storage = struct {
     pub const incoming = readWrite(2, Open);
     pub const pages = readWrite(3, Runs);
     pub const finish = plain(4);
+    pub const finish_covered = readWrite(5, Covered);
 };
 
 comptime {
-    for (.{ Import, Create, Export, Map, Freeze, Merge, Read, Write, Written, Receive, Holds, Remove, Forget, PutAway, Held, Open, Runs, Take }) |T| {
+    for (.{ Import, Create, Export, Map, Freeze, Merge, Read, Write, Written, Receive, Holds, Remove, Forget, PutAway, Held, Open, Runs, Take, State, Covered }) |T| {
         if (@sizeOf(T) >= 1 << 14) @compileError("an ioctl argument must stay under 16 KiB");
     }
 }
