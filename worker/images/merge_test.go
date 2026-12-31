@@ -302,3 +302,99 @@ func TestANameGivenTwiceInALayerAndALinkToItAgree(t *testing.T) {
 	above := layerOf(t, entry{name: "bin/.wh.a"})
 	same(t, files(t, twice, above), map[string]string{"bin": "/", "bin/b": "first"})
 }
+
+// The base of the layers below: a directory with a file and a directory in
+// it, and a file beside it that nothing touches.
+func appWithOldFiles(t *testing.T) v1.Layer {
+	return layerOf(t,
+		entry{name: "app/"}, entry{name: "app/old.conf", text: "old"},
+		entry{name: "app/sub/"}, entry{name: "app/sub/older.conf", text: "older"},
+		entry{name: "etc/kept", text: "kept"})
+}
+
+var appMadeAgain = map[string]string{"app": "/", "app/new.conf": "new", "etc/kept": "kept"}
+
+// A directory a layer removes holds nothing the layers below had in it when
+// a layer above makes it again: the next one, or one further up.
+func TestADirectoryRemovedAndMadeAgainAboveHoldsOnlyWhatIsMadeAgain(t *testing.T) {
+	removed := layerOf(t, entry{name: ".wh.app"})
+	again := layerOf(t, entry{name: "app/"}, entry{name: "app/new.conf", text: "new"})
+	same(t, files(t, appWithOldFiles(t), removed, again), appMadeAgain)
+	between := layerOf(t, entry{name: "etc/kept", text: "kept"})
+	same(t, files(t, appWithOldFiles(t), removed, between, again), appMadeAgain)
+}
+
+// The same when the layer between has a file in the directory's place, or a
+// link: what it replaced is gone for every layer above.
+func TestADirectoryReplacedByAFileAndMadeAgainAboveHoldsOnlyWhatIsMadeAgain(t *testing.T) {
+	again := layerOf(t, entry{name: "app/"}, entry{name: "app/new.conf", text: "new"})
+	file := layerOf(t, entry{name: "app", text: "a file"})
+	same(t, files(t, appWithOldFiles(t), file, again), appMadeAgain)
+	link := layerOf(t, entry{name: "app", link: "etc/kept"})
+	same(t, files(t, appWithOldFiles(t), link, again), appMadeAgain)
+}
+
+// A layer that removes a directory and makes it again, in either order,
+// removes what the layers below had there and keeps what it puts there.
+func TestALayerThatRemovesADirectoryAndMakesItAgainKeepsOnlyItsOwn(t *testing.T) {
+	first := layerOf(t, entry{name: ".wh.app"}, entry{name: "app/"}, entry{name: "app/new.conf", text: "new"})
+	same(t, files(t, appWithOldFiles(t), first), appMadeAgain)
+	last := layerOf(t, entry{name: "app/"}, entry{name: "app/new.conf", text: "new"}, entry{name: ".wh.app"})
+	same(t, files(t, appWithOldFiles(t), last), appMadeAgain)
+	unmade := layerOf(t, entry{name: ".wh.app"}, entry{name: "app/new.conf", text: "new"})
+	same(t, files(t, appWithOldFiles(t), unmade), map[string]string{"app/new.conf": "new", "etc/kept": "kept"})
+}
+
+// A whiteout removes only what the layers below its own have: a file its own
+// layer puts under that name stays, whichever comes first.
+func TestAWhiteoutLeavesTheFileItsOwnLayerPutsThere(t *testing.T) {
+	for _, layer := range [][]entry{
+		{{name: "app/.wh.old.conf"}, {name: "app/old.conf", text: "new"}},
+		{{name: "app/old.conf", text: "new"}, {name: "app/.wh.old.conf"}},
+	} {
+		same(t, files(t, appWithOldFiles(t), layerOf(t, layer...)), map[string]string{
+			"app": "/", "app/old.conf": "new", "app/sub": "/", "app/sub/older.conf": "older", "etc/kept": "kept",
+		})
+	}
+}
+
+// A whiteout of a file under a directory made again removes that file of the
+// layer that made it again and keeps the rest of it.
+func TestAWhiteoutUnderADirectoryMadeAgainRemovesThatFileAlone(t *testing.T) {
+	removed := layerOf(t, entry{name: ".wh.app"})
+	again := layerOf(t, entry{name: "app/"}, entry{name: "app/new.conf", text: "new"}, entry{name: "app/old.conf", text: "again"})
+	above := layerOf(t, entry{name: "app/.wh.old.conf"})
+	same(t, files(t, appWithOldFiles(t), removed, again, above), appMadeAgain)
+}
+
+// A whiteout that removes a directory leaves a hard link to a file in it that
+// stays elsewhere, with the file's content, and the directory made again
+// above has nothing of the old one.
+func TestADirectoryRemovedLeavesAHardLinkElsewhereItsContent(t *testing.T) {
+	below := layerOf(t, entry{name: "data/"}, entry{name: "data/inner", text: "inner"},
+		entry{name: "bin/"}, entry{name: "bin/alias", link: "data/inner"})
+	removed := layerOf(t, entry{name: ".wh.data"})
+	same(t, files(t, below, removed), map[string]string{"bin": "/", "bin/alias": "inner"})
+	again := layerOf(t, entry{name: "data/"}, entry{name: "data/new", text: "new"})
+	same(t, files(t, below, removed, again), map[string]string{
+		"data": "/", "data/new": "new", "bin": "/", "bin/alias": "inner",
+	})
+}
+
+// A layer that removes a directory and makes it again opaque, both, keeps
+// what it puts in it alone.
+func TestALayerThatRemovesADirectoryAndMakesItOpaqueKeepsOnlyItsOwn(t *testing.T) {
+	both := layerOf(t, entry{name: ".wh.app"}, entry{name: "app/"}, entry{name: "app/.wh..wh..opq"},
+		entry{name: "app/new.conf", text: "new"})
+	same(t, files(t, appWithOldFiles(t), both), appMadeAgain)
+}
+
+// A whiteout at the root is the same whiteout written from the root, with
+// "./" or without.
+func TestAWhiteoutAtTheRootIsTheSameWrittenAnyWay(t *testing.T) {
+	for _, way := range []string{"", "/", "./"} {
+		removed := layerOf(t, entry{name: way + ".wh.app"})
+		again := layerOf(t, entry{name: way + "app/"}, entry{name: way + "app/new.conf", text: "new"})
+		same(t, files(t, appWithOldFiles(t), removed, again), appMadeAgain)
+	}
+}
