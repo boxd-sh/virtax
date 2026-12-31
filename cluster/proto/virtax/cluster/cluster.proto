@@ -693,6 +693,13 @@ message Reported {
     Reached reached = 26;
     Lost lost = 27;
     Found found = 28;
+    // From rules 17: a run of frozen disk layers that everything naming any
+    // of them names all, in order and with nothing between, merged into
+    // one. The record takes `into` in the run's place in every chain.
+    Merged merged = 29;
+    // From rules 17: the reporter reads no more the layers that the merge
+    // into the disk layer of this name replaced.
+    string let_go = 30;
   }
   string by = 100;
   uint64 incarnation = 101;
@@ -702,6 +709,15 @@ message Reported {
   // all and the agreed rules are 4 or newer. Absent, the report is applied as
   // under the rules before.
   Places made_of = 103;
+}
+
+// From rules 17: `run`, bottom to top, is merged into `into`, which the
+// reporter's storage server made whole in `places`: every place of the pool
+// it is made of, held by the reporter for it.
+message Merged {
+  repeated string run = 1;
+  string into = 2;
+  Places places = 3;
 }
 
 message Places {

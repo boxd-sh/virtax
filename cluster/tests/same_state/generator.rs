@@ -3284,6 +3284,14 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
 )]
 pub const NOT_MADE: &[(&str, &str)] = &[
     (
+        "Reported::Merged",
+        "of the seventeenth rules, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before; apply's merged_tests apply it",
+    ),
+    (
+        "Reported::LetGo",
+        "of the seventeenth rules, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before; apply's merged_tests apply it",
+    ),
+    (
         "Reported::HoldsNothing",
         "of the tenth rules, and the fixtures are logs at rules 5: below them it is refused as a report of nothing, as by every build before",
     ),

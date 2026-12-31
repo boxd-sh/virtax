@@ -282,6 +282,23 @@ pub fn sixteenth_number(rules: u32) -> bool {
     rules >= SIXTEENTH
 }
 
+/// The seventeenth rules: a run of a disk's frozen layers that everything
+/// naming any of them names all, in order and with nothing between, is
+/// merged into one in every chain that names it, in one change; the layers
+/// it replaced keep their places until every worker that may read them has
+/// said it reads them no more.
+pub const SEVENTEENTH: u32 = 17;
+
+/// Whether `state` applies changes by the seventeenth rules or newer.
+pub fn seventeenth(state: &crate::state::State) -> bool {
+    seventeenth_number(crate::rules_of(state))
+}
+
+/// [`seventeenth`] for a number of rules that no state holds yet.
+pub fn seventeenth_number(rules: u32) -> bool {
+    rules >= SEVENTEENTH
+}
+
 /// Whether a node whose build said `applies` can apply `rules`: one that
 /// said nothing cannot.
 pub fn can(applies: Option<Applies>, rules: u32) -> bool {
