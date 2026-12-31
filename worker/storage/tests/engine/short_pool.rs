@@ -66,6 +66,24 @@ fn both_slots_placed_and_all_pushed(source: &Arc<Engine>) {
     }
 }
 
+/// Waits until a layer written over and over holds only the segment its
+/// newest write lies in: every one below given back. On a loaded host a
+/// checkpoint, or its copy into the other slot, may still be under way once
+/// everything is pushed, and what it gives back would come later, after a
+/// test holds checkpoints and writes on: room from outside a loan.
+fn the_rest_given_back(source: &Arc<Engine>) {
+    let mut moving = Moving::traced(source, "v-0");
+    loop {
+        let now = stats(source, "v-0");
+        let newest = now.live.keys().next().copied().unwrap_or_default();
+        if now.live.len() == 1 && (0..newest).all(|segment| now.given_back.contains(&segment)) {
+            return;
+        }
+        moving.goes_on("all but the newest write's segment given back", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Another layer takes every free segment but `leave`: room that never
 /// comes back from outside.
 fn fill_to(place: &Place, leave: usize) {
@@ -1899,6 +1917,7 @@ fn a_tail_the_map_mostly_no_longer_reaches_is_lent() {
     disk.flush().expect("a flush");
     settle(&source);
     both_slots_placed_and_all_pushed(&source);
+    the_rest_given_back(&source);
     source.hold_checkpoints(true);
     // The tail: four segments more, the push held in the first of them.
     held.hold();
@@ -1909,20 +1928,25 @@ fn a_tail_the_map_mostly_no_longer_reaches_is_lent() {
     fill_to(&place, KEPT);
     source.hold_checkpoints(false);
     held.let_go();
-    let since = Instant::now();
+    let mut moving = Moving::traced(&source, "v-0");
     loop {
         let now = stats(&source, "v-0");
         if now.borrowed > 0 {
             break;
         }
-        assert!(
-            since.elapsed() < Duration::from_secs(30),
-            "a tail the map mostly no longer reaches is lent: {now:?}"
-        );
+        moving.goes_on("a tail the map mostly no longer reaches is lent", &now);
         fill_to(&place, KEPT);
         thread::sleep(Duration::from_millis(20));
     }
-    let now = repaid(&source, "v-0");
+    let mut moving = Moving::traced(&source, "v-0");
+    let now = loop {
+        let now = stats(&source, "v-0");
+        if now.owed == 0 && now.pushed >= now.end {
+            break now;
+        }
+        moving.goes_on("the loan repaid and everything pushed", &now);
+        thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(now.pushed, now.end, "everything written is pushed: {now:?}");
     assert_eq!(now.owed, 0, "and all it borrowed given back: {now:?}");
     assert!(reserve_whole(&place), "the reserve is whole again: {now:?}");
@@ -1959,6 +1983,7 @@ fn the_segment_a_lent_tail_ends_in_is_not_counted_on() {
     disk.flush().expect("a flush");
     settle(&source);
     both_slots_placed_and_all_pushed(&source);
+    the_rest_given_back(&source);
     source.hold_checkpoints(true);
     held.hold();
     for round in 0..4u64 {
@@ -1970,16 +1995,13 @@ fn the_segment_a_lent_tail_ends_in_is_not_counted_on() {
     fill_to(&place, KEPT);
     source.hold_checkpoints(false);
     held.let_go();
-    let since = Instant::now();
+    let mut moving = Moving::traced(&source, "v-0");
     loop {
         let now = stats(&source, "v-0");
         if now.borrowed > 0 {
             break;
         }
-        assert!(
-            since.elapsed() < Duration::from_secs(30),
-            "the tail is lent: {now:?}"
-        );
+        moving.goes_on("the tail is lent", &now);
         fill_to(&place, KEPT);
         thread::sleep(Duration::from_millis(20));
     }
@@ -2009,7 +2031,15 @@ fn the_segment_a_lent_tail_ends_in_is_not_counted_on() {
     // A write into the segment the log ends in: reached again.
     model.write(&disk, 4 * MIB, &pattern(77, MIB as usize));
     disk.flush().expect("a flush");
-    let now = repaid(&source, "v-0");
+    let mut moving = Moving::traced(&source, "v-0");
+    let now = loop {
+        let now = stats(&source, "v-0");
+        if now.owed == 0 && now.pushed >= now.end {
+            break now;
+        }
+        moving.goes_on("the loan repaid and everything pushed", &now);
+        thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(now.pushed, now.end, "everything written is pushed: {now:?}");
     assert_eq!(now.owed, 0, "and all it borrowed given back: {now:?}");
     assert!(reserve_whole(&place), "the reserve is whole again: {now:?}");

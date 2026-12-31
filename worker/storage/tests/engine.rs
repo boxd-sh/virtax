@@ -6848,6 +6848,27 @@ fn until_seen(engine: &Engine, tight: bool) {
     }
 }
 
+/// How long a test waits for the room keeper to get somewhere it only has
+/// to get to, at whatever pace the host allows: a bound of the test's own
+/// patience, never a promise of the keeper's.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// As [`until_kept`], within [`PATIENCE`], naming `what` it waited for.
+fn until_kept_for(engine: &Engine, what: &str, done: impl Fn(RoomKept) -> bool) -> RoomKept {
+    let started = std::time::Instant::now();
+    loop {
+        let kept = engine.room_kept();
+        if done(kept) {
+            return kept;
+        }
+        assert!(
+            started.elapsed() < PATIENCE,
+            "{what}: not within {PATIENCE:?}: {kept:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn until_kept(engine: &Engine, within: Duration, done: impl Fn(RoomKept) -> bool) -> RoomKept {
     let started = std::time::Instant::now();
     loop {
@@ -7373,16 +7394,18 @@ fn chunks_kept_while_the_disk_had_room_are_let_go_of_at_once_when_writes_wait_ag
     // Opened before the back-off: only the chunks a read keeps are new.
     let read = other.warm(&volume).expect("warm on another worker");
     let watched = Watched::new(&other, 0);
-    let backing_off = until_kept(&other, Duration::from_secs(8), |kept| kept.turns >= 3);
+    let backing_off = until_kept_for(&other, "three turns that free nothing", |kept| {
+        kept.turns >= 3
+    });
     watched.set(PLENTY);
-    until_kept(&other, Duration::from_secs(3), |kept| kept.back_said == 1);
+    until_kept_for(&other, "the room back said", |kept| kept.back_said == 1);
     let cached = on_disk(&theirs);
     model.check(&read);
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + PATIENCE;
     while on_disk(&theirs) < cached + 8 * MIB {
         assert!(
             std::time::Instant::now() < deadline,
-            "what the read fetched is kept"
+            "what the read fetched is kept, within {PATIENCE:?}"
         );
         thread::sleep(Duration::from_millis(20));
     }
@@ -7393,7 +7416,7 @@ fn chunks_kept_while_the_disk_had_room_are_let_go_of_at_once_when_writes_wait_ag
     );
     let waiting = std::time::Instant::now();
     watched.set(0);
-    until_kept(&other, Duration::from_secs(10), |kept| {
+    until_kept_for(&other, "what was kept let go of", |kept| {
         kept.freed > before.freed
     });
     // At once, not at the end of the back-off: after three turns that freed
@@ -7404,6 +7427,11 @@ fn chunks_kept_while_the_disk_had_room_are_let_go_of_at_once_when_writes_wait_ag
         "what was kept was let go of {:?} after the writes began to wait",
         waiting.elapsed()
     );
+    // Said half a second after the keeper's first chance at the wait; then
+    // a while more says nothing else.
+    until_kept_for(&other, "the wait said", |kept| {
+        kept.short_said > before.short_said
+    });
     thread::sleep(Duration::from_millis(1500));
     let kept = other.room_kept();
     assert_eq!(
