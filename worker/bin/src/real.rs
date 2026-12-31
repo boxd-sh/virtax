@@ -189,6 +189,10 @@ pub struct Real {
     /// given back, in place of [`UNSURE_UNTAKEN`].
     #[cfg(test)]
     unsure_untaken: Mutex<Option<Duration>>,
+    /// For tests: the next ask that finds a place left unsure for its layer
+    /// waits here once it has found it, before it takes it.
+    #[cfg(test)]
+    unsure_found_pause: Mutex<Option<Arc<CutPaused>>>,
     /// For tests: the next grant is answered with no outcome and applied by
     /// no node, as a node held by a build behind answers.
     #[cfg(test)]
@@ -729,6 +733,8 @@ impl Real {
             #[cfg(test)]
             unsure_untaken: Mutex::new(None),
             #[cfg(test)]
+            unsure_found_pause: Mutex::new(None),
+            #[cfg(test)]
             answered_none_once: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             unmade_once: std::sync::atomic::AtomicBool::new(false),
@@ -876,6 +882,18 @@ impl Real {
             }
         }
         UNSURE_UNTAKEN
+    }
+
+    /// For tests: the next ask that finds a place left unsure for its layer
+    /// waits, once it has found it, until the pause's `go` gives a permit.
+    #[cfg(test)]
+    pub(crate) fn pause_once_an_unsure_place_is_found(&self) -> Arc<CutPaused> {
+        let paused = Arc::new(CutPaused {
+            reached: std::sync::atomic::AtomicBool::new(false),
+            go: tokio::sync::Semaphore::new(0),
+        });
+        *self.unsure_found_pause.lock().expect("not poisoned") = Some(Arc::clone(&paused));
+        paused
     }
 
     /// For tests: a place left unsure is given back once untaken this long.
@@ -2312,9 +2330,19 @@ impl Real {
 
     /// A place picked for `layer` earlier whose grant was not known to be
     /// agreed and that the agreed state now holds for it: given from now on.
-    fn unsure_now_agreed(&self, layer: &AnyLayer) -> Option<Placed> {
+    async fn unsure_now_agreed(&self, layer: &AnyLayer) -> Option<Placed> {
+        // A place this worker's own give-back on its way names is never
+        // given, as `grant_as` never picks one: the give-back frees it.
+        let returning = self
+            .cluster
+            .repository()
+            .with_own(|own| given_back_on_the_way(own, &self.node));
         let unsure: Vec<(PoolVolumeName, u64)> = {
-            let granted = self.granted.lock().expect("the grants are not poisoned");
+            let mut granted = self.granted.lock().expect("the grants are not poisoned");
+            if let Some(places) = granted.unsure.get_mut(layer) {
+                places.retain(|(on, at)| !returning.holds(on, *at));
+            }
+            granted.unsure.retain(|_, places| !places.is_empty());
             granted.unsure.get(layer).cloned().unwrap_or_default()
         };
         let found = unsure.into_iter().find(|(on, at)| {
@@ -2332,6 +2360,16 @@ impl Real {
             at: found.1,
             by: self.node.clone(),
         };
+        #[cfg(test)]
+        {
+            let paused = self.unsure_found_pause.lock().expect("not poisoned").take();
+            if let Some(paused) = paused {
+                paused
+                    .reached
+                    .store(true, std::sync::atomic::Ordering::Release);
+                let _ = paused.go.acquire().await;
+            }
+        }
         {
             // Given only if still among the unsure: one given back meanwhile
             // is never given.
@@ -2510,7 +2548,7 @@ impl Real {
     /// A grant; `lending`, a place lent to a live layer at a short pool, may
     /// come out of what is kept for what is new.
     async fn grant_as(&self, layer: &AnyLayer, lending: bool) -> Result<Placed, Refused> {
-        if let Some(placed) = self.unsure_now_agreed(layer) {
+        if let Some(placed) = self.unsure_now_agreed(layer).await {
             tracing::info!(%layer, on = %placed.on, at = placed.at, "a place whose grant was not known to be agreed is held for the layer: it is given now");
             return Ok(placed);
         }
