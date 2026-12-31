@@ -311,6 +311,7 @@ fn made(state: &mut State, n: u64, network: &str) -> Outcome {
     reported(
         state,
         Reported::Ready(proto::ReadyDisk {
+            conversion: 0,
             layer: String::new(),
             disk: disk.clone(),
             size: 0,

@@ -106,6 +106,7 @@ pub fn reporting(change: &Change) -> Reporting {
             size,
             says,
             layer,
+            conversion,
         } => R::Ready(cluster::ReadyDisk {
             disk: disk.0.clone(),
             size: *size,
@@ -114,6 +115,7 @@ pub fn reporting(change: &Change) -> Reporting {
                 .as_ref()
                 .map(|layer| layer.0.clone())
                 .unwrap_or_default(),
+            conversion: *conversion,
         }),
         Change::Ended { machine, how } => R::Ended(cluster::Ended {
             machine: machine.0.clone(),
@@ -134,6 +136,7 @@ pub fn reporting(change: &Change) -> Reporting {
         Change::Resolved { disk, digest } => R::Resolved(cluster::reported::Resolved {
             disk: disk.0.clone(),
             digest: digest.0.clone(),
+            conversion: virtax_images::CONVERSION,
         }),
         Change::Unreadable { layer, why } => R::Unreadable(cluster::reported::Unreadable {
             layer: layer.0.clone(),
@@ -410,20 +413,26 @@ mod tests {
         );
     }
 
+    /// A ready disk says the layer it was made into and the conversion it
+    /// was made by, as its change has them.
     #[test]
     fn a_ready_disk_says_the_layer_it_was_made_into() {
-        let Reporting::Reported(reported) = reporting(&Change::DiskReady {
-            disk: "dsk_a".into(),
-            size: 1 << 30,
-            says: None,
-            layer: Some("image-aa0fa572d0630601cc88d8f4-n9".into()),
-        }) else {
-            panic!("a ready disk is reported");
-        };
-        let Some(cluster::reported::Reported::Ready(ready)) = reported.reported else {
-            panic!("as ready");
-        };
-        assert_eq!(ready.layer, "image-aa0fa572d0630601cc88d8f4-n9");
+        for conversion in [0, virtax_images::CONVERSION] {
+            let Reporting::Reported(reported) = reporting(&Change::DiskReady {
+                conversion,
+                disk: "dsk_a".into(),
+                size: 1 << 30,
+                says: None,
+                layer: Some("image-aa0fa572d0630601cc88d8f4-n9".into()),
+            }) else {
+                panic!("a ready disk is reported");
+            };
+            let Some(cluster::reported::Reported::Ready(ready)) = reported.reported else {
+                panic!("as ready");
+            };
+            assert_eq!(ready.layer, "image-aa0fa572d0630601cc88d8f4-n9");
+            assert_eq!(ready.conversion, conversion);
+        }
     }
 
     #[test]
@@ -521,9 +530,9 @@ mod tests {
                 digest: "sha256:ab".into(),
             }),
             Reporting::Reported(cluster::Reported {
-                reported: Some(cluster::reported::Reported::Resolved(cluster::reported::Resolved { disk, digest })),
+                reported: Some(cluster::reported::Reported::Resolved(cluster::reported::Resolved { conversion, disk, digest })),
                 ..
-            }) if disk == "dsk_a" && digest == "sha256:ab"
+            }) if disk == "dsk_a" && digest == "sha256:ab" && conversion == virtax_images::CONVERSION
         ));
         assert!(matches!(
             reporting(&Change::Unreadable {

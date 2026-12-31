@@ -2602,6 +2602,7 @@ impl Log {
                 let at = self.dice.roll(self.from_image.len() as u64) as usize;
                 let (disk, image) = self.from_image[at].clone();
                 self.report(Reported::Resolved(proto::reported::Resolved {
+                    conversion: 0,
                     disk,
                     digest: format!("sha256:{image:064x}"),
                 }));
@@ -3159,6 +3160,7 @@ fn stuck_images(beside: &mut Beside, names: &[&str]) {
         let layer = format!("image{name}-1");
         let disk = format!("dimage-{name}");
         beside.images.push(proto::ImageLayer {
+            conversion: 0,
             digest: digest.clone(),
             generation: 1,
             layer: layer.clone(),
@@ -3207,6 +3209,7 @@ fn settled_image(beside: &mut Beside, name: &str) {
     let layer = format!("image{name}-1");
     let disk = format!("dimage-{name}");
     beside.images.push(proto::ImageLayer {
+        conversion: 0,
         digest,
         generation: 1,
         layer: layer.clone(),
@@ -4022,6 +4025,7 @@ impl Log {
         }));
         let stem = format!("c0ffee{round:018x}");
         self.report(Reported::Resolved(proto::reported::Resolved {
+            conversion: 0,
             disk,
             digest: format!("sha256:{stem}{:040x}", 0),
         }));
@@ -5352,6 +5356,7 @@ impl Log {
         for (disk, image, digest) in &pair {
             made_from(self, disk, image);
             self.report(Reported::Resolved(proto::reported::Resolved {
+                conversion: 0,
                 disk: disk.clone(),
                 digest: digest.clone(),
             }));
@@ -5379,6 +5384,7 @@ impl Log {
         for disk in &makers {
             made_from(self, disk, &image);
             self.report(Reported::Resolved(proto::reported::Resolved {
+                conversion: 0,
                 disk: disk.clone(),
                 digest: shared.clone(),
             }));

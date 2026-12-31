@@ -106,6 +106,7 @@ fn running(rules: u32) -> State {
         &mut state,
         "w1",
         Reported::Ready(proto::ReadyDisk {
+            conversion: 0,
             layer: String::new(),
             disk: String::from("d1"),
             size: 0,

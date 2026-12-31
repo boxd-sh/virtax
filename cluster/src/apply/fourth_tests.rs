@@ -132,6 +132,7 @@ fn moving() -> State {
     done(apply(
         &mut state,
         reported(Reported::Ready(proto::ReadyDisk {
+            conversion: 0,
             layer: String::new(),
             disk: String::from("d1"),
             size: 0,

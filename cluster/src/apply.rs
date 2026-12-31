@@ -6972,6 +6972,7 @@ mod tests {
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Ready(proto::ReadyDisk {
+                    conversion: 0,
                     layer: String::new(),
                     disk: String::from("d1"),
                     size: 0,
@@ -7076,6 +7077,7 @@ mod tests {
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Ready(proto::ReadyDisk {
+                    conversion: 0,
                     layer: String::new(),
                     disk: String::from("d2"),
                     size: 0,
@@ -7290,6 +7292,7 @@ mod tests {
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Ready(proto::ReadyDisk {
+                    conversion: 0,
                     layer: String::new(),
                     disk: String::from("d2"),
                     size: 0,
@@ -7787,6 +7790,7 @@ mod tests {
         done::<model::Disk>(report(
             &mut state,
             Reported::Ready(proto::ReadyDisk {
+                conversion: 0,
                 layer: String::new(),
                 disk: String::from("d2"),
                 size: 0,
@@ -8418,6 +8422,7 @@ mod tests {
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Ready(proto::ReadyDisk {
+                    conversion: 0,
                     layer: String::new(),
                     disk: String::from("d1"),
                     size: 4096,
@@ -8466,6 +8471,7 @@ mod tests {
         report(
             state,
             Reported::Resolved(proto::reported::Resolved {
+                conversion: 0,
                 disk: String::from(disk),
                 digest: String::from(digest),
             }),
@@ -8476,6 +8482,7 @@ mod tests {
         done(report(
             state,
             Reported::Ready(proto::ReadyDisk {
+                conversion: 0,
                 layer: String::new(),
                 disk: String::from(disk),
                 size: 4096,

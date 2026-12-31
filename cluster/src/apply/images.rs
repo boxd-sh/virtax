@@ -279,6 +279,13 @@ pub fn resolved(state: &mut State, resolved: proto::reported::Resolved) -> Appli
             image
         }
     };
+    let image = match crate::rules::seventeenth(state)
+        && image.made
+        && image.conversion < resolved.conversion
+    {
+        true => made_anew(state, &resolved.digest, &digest)?,
+        false => image,
+    };
     let layer = image.layer.clone();
     state.update::<Makings, _>(&resolved.disk, |making| {
         making.digest.clone_from(&resolved.digest);
@@ -397,6 +404,7 @@ pub fn disk_ready(state: &mut State, made: proto::ReadyDisk) -> Applied {
     let Some(digest) = digest else {
         return Ok(answer);
     };
+    let seventeenth = crate::rules::seventeenth(state);
     let Some(Ok(true)) = state.update::<Images, _>(&digest, |image| {
         if image.maker != made.disk {
             return false;
@@ -405,6 +413,9 @@ pub fn disk_ready(state: &mut State, made: proto::ReadyDisk) -> Applied {
         image.size = made.size;
         image.says = made.says.clone();
         image.maker.clear();
+        if seventeenth {
+            image.conversion = made.conversion;
+        }
         true
     }) else {
         return Ok(answer);
@@ -459,6 +470,33 @@ pub fn unreadable(state: &mut State, report: proto::reported::Unreadable) -> App
     noted()
 }
 
+/// The image of `digest`, whose layer an older conversion made, under a fresh
+/// layer to be made anew (from rules 17), as [`give_up`] does it but failing
+/// no disk: the disks made from the old layer keep it in their chains, and
+/// it goes once the last of them does. A maker under way at the raise, by a
+/// worker that read its change before them, makes the row with conversion 0,
+/// and the next disk resolved by a newer worker makes it anew once.
+fn made_anew(
+    state: &mut State,
+    digest: &str,
+    parsed: &Digest<'_>,
+) -> Result<proto::ImageLayer, Refusal> {
+    let next = mint(state.image_names_mut(), &parsed.stem());
+    let Some(Ok(image)) = state.update::<Images, _>(&digest.to_owned(), |known| {
+        known.generation += 1;
+        known.layer = next;
+        known.made = false;
+        known.size = 0;
+        known.says = None;
+        known.maker.clear();
+        known.conversion = 0;
+        known.clone()
+    }) else {
+        return Err(malformed("an image the record has"));
+    };
+    Ok(image)
+}
+
 fn give_up(state: &mut State, digest: &str, why: &str) -> Result<(), Refusal> {
     let next = mint(state.image_names_mut(), &Digest::parse(digest)?.stem());
     let Some(Ok(())) = state.update::<Images, _>(&digest.to_owned(), |known| {
@@ -499,3 +537,6 @@ pub fn removed_disk(state: &mut State, disk: &str) {
 
 #[cfg(test)]
 mod ready_layer_tests;
+
+#[cfg(test)]
+mod conversion_tests;
