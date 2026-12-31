@@ -198,3 +198,79 @@ async fn a_place_whose_grant_is_being_made_is_never_found() {
     assert!(held_for(&pool.agreed(), &(placed.on, placed.at)));
     pool.down().await;
 }
+
+/// A grant left unsure that the cluster made, and then freed before this
+/// worker saw it held: once the agreed state has come past the grant, its
+/// place is free again, the lowest, and granted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_left_unsure_that_the_cluster_made_and_freed_unseen_is_granted_again() {
+    let (pool, writer) = up(15).await;
+    writer.leave_the_next_grant_unsure();
+    writer
+        .grant(&live())
+        .await
+        .expect_err("a grant left unsure is not given");
+    // Read from the record, not asked of the worker: asking would have it
+    // see the place held, which is what this test must not let it do.
+    let agreed = pool.agreed();
+    let held: Vec<(PoolVolumeName, u64)> = agreed
+        .segments()
+        .iter()
+        .map(|segment| (PoolVolumeName::from(segment.on.as_str()), segment.at))
+        .filter(|place| held_for(&agreed, place))
+        .collect();
+    let [unsure] = held.as_slice() else {
+        panic!("the place left unsure is held for the layer: {held:?}");
+    };
+    let unsure = unsure.clone();
+    writer.register(Change::GivenBack {
+        layer: live(),
+        segments: vec![unsure.clone()],
+        by: "worker-1".into(),
+    });
+    pool.until("the give-back is agreed", |pool| {
+        !held_for(&pool.agreed(), &unsure)
+    })
+    .await;
+    assert_eq!(
+        granted(&writer).await,
+        unsure,
+        "the lowest free place, the one left unsure and freed, is granted again"
+    );
+    pool.down().await;
+}
+
+/// A grant left unsure that the cluster never made: once the agreed state
+/// has come past it, its place is kept out of the free places no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_left_unsure_that_the_cluster_never_made_is_kept_out_no_more() {
+    let (pool, writer) = up(16).await;
+    writer.leave_the_next_grant_unsure_and_unmade();
+    writer
+        .grant(&live())
+        .await
+        .expect_err("a grant left unsure is not given");
+    let layer = LayerName::from(LIVE);
+    assert!(
+        writer.unnamed(&layer, &[]).is_empty(),
+        "the cluster never made it: it holds nothing for the layer"
+    );
+    // Each later grant is checked against the agreed state as this worker
+    // has it, which comes past the change agreed after the one left unsure
+    // a moment after that change is answered.
+    let mut kept = writer.granted_kept();
+    for _ in 0..20 {
+        let next = granted(&writer).await;
+        assert!(held_for(&pool.agreed(), &next), "a later grant is made");
+        kept = writer.granted_kept();
+        if kept == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        kept, 0,
+        "once the agreed state has come past it, the place left unsure is kept out no more"
+    );
+    pool.down().await;
+}

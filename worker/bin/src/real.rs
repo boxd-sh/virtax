@@ -187,6 +187,10 @@ pub struct Real {
     /// no node, as a node held by a build behind answers.
     #[cfg(test)]
     answered_none_once: std::sync::atomic::AtomicBool,
+    /// For tests: the next grant is left unsure without being proposed, as
+    /// when its proposal was lost before any control node had it.
+    #[cfg(test)]
+    unmade_once: std::sync::atomic::AtomicBool,
     /// For tests: where the loop of this worker's reports stands.
     #[cfg(test)]
     reports_seen: ReportsSeen,
@@ -690,6 +694,8 @@ impl Real {
             #[cfg(test)]
             answered_none_once: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            unmade_once: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
             reports_seen,
             proof: proof.clone(),
             triggers,
@@ -784,6 +790,14 @@ impl Real {
     #[cfg(test)]
     pub fn answer_the_next_grant_with_no_outcome(&self) {
         self.answered_none_once
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// For tests: the next grant is left unsure and never proposed, as when
+    /// its proposal was lost before any control node had it.
+    #[cfg(test)]
+    pub fn leave_the_next_grant_unsure_and_unmade(&self) {
+        self.unmade_once
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
@@ -1798,7 +1812,14 @@ fn checked_against(granted: &mut Granted, free: &Free) {
             .get(&(on.clone(), at))
             .is_none_or(|agreed| *agreed > free.position)
     });
-    let places = &granted.places;
+    // A place left unsure that the agreed state has come past and does not
+    // hold was never granted, or was granted and freed since: it is no
+    // layer's to be given.
+    let (places, segments) = (&granted.places, free.agreed.segments());
+    granted.unsure.retain(|_, unsure| {
+        unsure.retain(|(on, at)| places.holds(on, *at) || segments.is_taken(&on.0, *at));
+        !unsure.is_empty()
+    });
     granted
         .agreed_at
         .retain(|(on, at), _| places.holds(on, *at));
@@ -2010,6 +2031,13 @@ impl Real {
         }
         #[cfg(test)]
         if self
+            .unmade_once
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Fate::Unsure(String::from("its proposal was lost, for a test"));
+        }
+        #[cfg(test)]
+        if self
             .unknown_once
             .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
@@ -2095,6 +2123,29 @@ impl Real {
             .entry(layer.clone())
             .or_default()
             .push((placed.on.clone(), placed.at));
+    }
+
+    /// Bounds how long a place left unsure is kept out of the free places: a
+    /// change proposed after its grant and agreed at `at` comes after
+    /// wherever the log has the grant, or the log never will. So once the
+    /// agreed state checked against has come to `at`, the place is held
+    /// there (the grant was made), or it is free (never made, or made and
+    /// freed since), and no longer this worker's to keep. Left unbounded,
+    /// as before, when even that change goes unanswered.
+    async fn settle_unsure(&self, placed: &Placed) {
+        let (decided, _, at) = self.report_and_wait_answered(nothing_kept_anew()).await;
+        match (decided, at) {
+            (Ok(()), Some(at)) => {
+                self.granted
+                    .lock()
+                    .expect("the grants are not poisoned")
+                    .agreed_at
+                    .insert((placed.on.clone(), placed.at), at);
+            }
+            (decided, _) => {
+                tracing::warn!(on = %placed.on, at = placed.at, ?decided, "the cluster did not answer after a grant left unsure: its place stays out of the free places until the agreed state holds it");
+            }
+        }
     }
 
     /// Keeps `placed` out of the free places while its grant to `layer` may
@@ -2410,6 +2461,7 @@ impl Real {
                         true => {
                             self.unsure(&placed, layer);
                             tracing::warn!(%layer, on = %placed.on, at = placed.at, %why, "the cluster may or may not have agreed a grant: the place is kept out of the free places, and given if the cluster turns out to hold it for the layer");
+                            self.settle_unsure(&placed).await;
                         }
                         false => {
                             self.not_granted(&placed, layer);
