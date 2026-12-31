@@ -47,6 +47,39 @@ fn here() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/seventeenth-replay")
 }
 
+/// The conversion a newer worker says it makes images by: what
+/// `virtax_images::CONVERSION` is on this branch.
+const CONVERSION: u32 = 2;
+
+/// The fields of the seventeenth rules set in `change`, as a newer node sets
+/// them below the seventeenth: the conversion a worker resolves and makes an
+/// image's layer by.
+fn with_seventeenth_fields(mut change: proto::Change) -> proto::Change {
+    if let Some(Change::Reported(reported)) = &mut change.change {
+        match &mut reported.reported {
+            Some(proto::reported::Reported::Resolved(resolved)) => {
+                resolved.conversion = CONVERSION;
+            }
+            Some(proto::reported::Reported::Ready(ready)) => ready.conversion = CONVERSION,
+            _ => {}
+        }
+    }
+    change
+}
+
+/// `change` with the fields of the seventeenth cleared, as a node of the
+/// sixteenth sends it.
+fn without_seventeenth_fields(mut change: proto::Change) -> proto::Change {
+    if let Some(Change::Reported(reported)) = &mut change.change {
+        match &mut reported.reported {
+            Some(proto::reported::Reported::Resolved(resolved)) => resolved.conversion = 0,
+            Some(proto::reported::Reported::Ready(ready)) => ready.conversion = 0,
+            _ => {}
+        }
+    }
+    change
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -56,10 +89,14 @@ fn change(change: Change) -> proto::Change {
 /// The seed's log at the sixteenth rules, each node it names then found
 /// alive and saying a build of the seventeenth (a control node of itself, as
 /// it does), as a raise needs; and where its raise to the seventeenth is: its
-/// last change, naming the generator's control nodes. The seventeenth rules
-/// add no field to any change yet.
+/// last change, naming the generator's control nodes. The fields of the
+/// seventeenth are set on every change below the raise, as a newer node
+/// sets them.
 fn made(seed: u64) -> (Vec<proto::Change>, usize) {
-    let mut log: Vec<proto::Change> = generator::generated(seed, STEPS, 16);
+    let mut log: Vec<proto::Change> = generator::generated(seed, STEPS, 16)
+        .into_iter()
+        .map(with_seventeenth_fields)
+        .collect();
     let mut named: Vec<String> = Vec::new();
     for change in &log {
         let node = match &change.change {
@@ -254,5 +291,43 @@ fn at_the_raise_only_the_rules_change() {
             ["rules"],
             "seed {seed}: the raise changed {changed:?}"
         );
+    }
+}
+
+/// This build leaves the same outcome and state after every change below the
+/// raise whether the fields of the seventeenth are set or cleared: below the
+/// seventeenth it keeps nothing of them.
+#[test]
+fn below_the_raise_the_fields_of_the_seventeenth_change_nothing_this_build_leaves() {
+    let pool = canonical::descriptors();
+    let shape = canonical::Shape::of(&pool);
+    for seed in SEEDS {
+        let start = generator::start(16, seed);
+        let (set, raised) = made(seed);
+        let unset: Vec<Vec<u8>> = set[..raised]
+            .iter()
+            .cloned()
+            .map(without_seventeenth_fields)
+            .map(|change| change.encode_to_vec())
+            .collect();
+        let set: Vec<Vec<u8>> = set[..raised].iter().map(Message::encode_to_vec).collect();
+        let told = set
+            .iter()
+            .zip(&unset)
+            .filter(|(set, unset)| set != unset)
+            .count();
+        assert!(
+            told > 0,
+            "seed {seed}: some worker says its conversion below the raise"
+        );
+        eprintln!("seed {seed}: {told} changes carry the fields of the seventeenth");
+        let with = run::run(&shape, &start, &set, |_, _, _| {});
+        let without = run::run(&shape, &start, &unset, |_, _, _| {});
+        if let Some(at) = (0..raised).find(|at| with.marks[*at] != without.marks[*at]) {
+            panic!(
+                "seed {seed}: change {at} leaves another state or outcome with the fields of the seventeenth set: {:?}",
+                proto::Change::decode(set[at].as_slice()).expect("it reads")
+            );
+        }
     }
 }

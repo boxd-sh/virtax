@@ -1013,6 +1013,7 @@ fn logged(
     log.coverage();
     if virtax_cluster::rules::seventeenth_number(log.rules) {
         log.merges_said();
+        log.images_made_anew();
     }
     if log.rules >= 7 {
         log.covered_two_scopes();
@@ -2242,6 +2243,34 @@ impl Log {
         );
         for _ in 0..2 {
             self.stamped(on, Reported::LetGo(into.clone()), None);
+        }
+    }
+
+    /// From the seventeenth rules: disks resolved to the image seed 9 starts
+    /// with made (`settled_image`, made before conversions were said): the
+    /// first, by a newer conversion (2), makes it anew and is its maker; the
+    /// next, by the same, and one by an older conversion (1) wait for it. The
+    /// start's own disk keeps the old block. On a start with no such image,
+    /// the first makes the image as a new one. No dice are rolled.
+    fn images_made_anew(&mut self) {
+        let digest = format!("sha256:{}", "d".repeat(64));
+        for (name, conversion) in [("anew", 2), ("after", 2), ("older", 1)] {
+            let disk = format!("dconv-{name}");
+            self.push(C::DiskFromImage(proto::DiskFromImage {
+                architecture: None,
+                id: disk.clone(),
+                made: None,
+                image: String::from("registry.example/imaged:1"),
+                credentials: None,
+                described: None,
+                live: format!("{disk}-live"),
+                credential: String::new(),
+            }));
+            self.report(Reported::Resolved(proto::reported::Resolved {
+                conversion,
+                disk,
+                digest: digest.clone(),
+            }));
         }
     }
 
