@@ -462,7 +462,8 @@ kept!(
     super::TakenOf<super::Points>,
     super::TakenOf<super::Disks>,
     super::PinsHeld,
-    super::WaitingSaid;
+    super::WaitingSaid,
+    super::Replacements;
     #[cfg(test)] tests:
     super::tests::holdings::Clashing,
     super::tests::holdings::Numbered,

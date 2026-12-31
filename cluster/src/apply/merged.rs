@@ -1,0 +1,264 @@
+//! From the seventeenth rules, a run of frozen disk layers that everything
+//! naming any of them names all, in order and with nothing between, is
+//! merged into one. Every namer is a volume: a disk's, a point's disk's or a
+//! copy's, found by its chain. The merged layer takes the run's place in
+//! every chain in one change, sealed in the places the worker that made it
+//! holds for it; a row keeps the run's places until every worker that may
+//! still read them has said it reads them no more.
+
+use super::{
+    Applied, Refusal, disk_layer, given, malformed, noted, proto, settle_points, volume,
+    whole_layer,
+};
+use crate::state::{
+    ByDisk, Disks, Images, MachineDisk, Machines, Points, ReplacedTop, Replacements, State,
+    VolumeByLayer, Volumes,
+};
+use proto::chain_layer::Is;
+use proto::segment::Use;
+use std::collections::BTreeSet;
+
+/// Why a merge is refused, said in the refusal.
+fn refused(why: &str) -> Refusal {
+    malformed(why)
+}
+
+/// The volumes whose chain names `layer`, by name.
+fn namers(state: &State, layer: &str) -> BTreeSet<String> {
+    let key = String::from(layer);
+    state
+        .table::<Volumes>()
+        .by::<VolumeByLayer>(key.clone()..=key)
+        .map(|volume| volume.name.clone())
+        .collect()
+}
+
+/// Where `run` lies in `chain`: the position of its bottom, when the chain
+/// holds it frozen, in order and with nothing between.
+fn lies_at(chain: &[proto::ChainLayer], run: &[String]) -> Option<usize> {
+    let at = chain.iter().position(|known| known.layer == run[0])?;
+    let lies = chain.get(at..at + run.len()).is_some_and(|stretch| {
+        stretch
+            .iter()
+            .zip(run)
+            .all(|(known, layer)| known.is() == Is::Frozen && known.layer == *layer)
+    });
+    lies.then_some(at)
+}
+
+/// Whether what `volume` names is pinned: its own disk, or a point whose
+/// disk it is.
+fn pinned(state: &State, volume: &str) -> bool {
+    let key = String::from(volume);
+    state
+        .table::<Disks>()
+        .get(&key)
+        .is_some_and(|disk| disk.pinned.is_some())
+        || state
+            .table::<Points>()
+            .on::<ByDisk>(&key)
+            .any(|point| point.pinned.is_some())
+}
+
+/// Whether a machine that has `volume` as a disk is on its way to another
+/// worker: a follower there reads its frozen layers and has it neither open
+/// nor held.
+fn on_its_way(state: &State, volume: &str) -> bool {
+    let key = String::from(volume);
+    state
+        .table::<Machines>()
+        .by_in_order::<MachineDisk>(key.clone()..=key)
+        .any(|machine| machine.moving.is_some() || machine.arriving.is_some())
+}
+
+/// A worker's word that its storage server merged `run` into `into`, whole
+/// in `places`. Refused, changing nothing, unless every volume that names a
+/// layer of the run names the whole run, frozen, in order and with nothing
+/// between; each layer of it is whole and no image's; no namer waits for a
+/// capture, is pinned or is on its way to another worker; the reporter has
+/// a namer open and in use as wanted; and every place named is held by the
+/// reporter for `into`.
+pub fn said(state: &mut State, merged: proto::Merged, by: &str) -> Applied {
+    let proto::Merged { run, into, places } = merged;
+    given(by, "the worker that merged")?;
+    given(&into, "the merged layer")?;
+    if run.len() < 2 {
+        return Err(refused("a run of at least two layers"));
+    }
+    let distinct: BTreeSet<&String> = run.iter().collect();
+    if distinct.len() != run.len() || distinct.contains(&into) {
+        return Err(refused(
+            "a run of distinct layers, the merged layer not among them",
+        ));
+    }
+    if !namers(state, &into).is_empty()
+        || state.table::<Replacements>().get(&into).is_some()
+        || state.table::<Images>().names(&into)
+    {
+        return Err(refused("a merged layer that nothing names yet"));
+    }
+    let images = state.table::<Images>();
+    for layer in &run {
+        if images.names(layer) {
+            return Err(refused("a run of no image's layer"));
+        }
+        if !whole_layer(state, &disk_layer(layer)) {
+            return Err(refused("a run of layers the record has whole"));
+        }
+    }
+    let namers_of_all = namers(state, &run[0]);
+    if namers_of_all.is_empty() {
+        return Err(refused("a run that some chain names"));
+    }
+    if run[1..]
+        .iter()
+        .any(|layer| namers(state, layer) != namers_of_all)
+    {
+        return Err(refused(
+            "a run that everything naming any of its layers names all",
+        ));
+    }
+    let mut at: Vec<(String, usize)> = Vec::new();
+    let mut readers: BTreeSet<String> = BTreeSet::from([String::from(by)]);
+    let mut proposer_has_it = false;
+    for name in &namers_of_all {
+        let Some(known) = volume(state, name) else {
+            return Err(refused("a run that some chain names"));
+        };
+        let Some(bottom) = lies_at(&known.chain, &run) else {
+            return Err(refused(
+                "a run every chain that names it holds frozen, in order and with nothing between",
+            ));
+        };
+        if !known.captures.is_empty() {
+            return Err(refused("a run no disk waiting for a capture names"));
+        }
+        if pinned(state, name) {
+            return Err(refused("a run no pinned disk or point names"));
+        }
+        if on_its_way(state, name) {
+            return Err(refused("a run no disk on its way to another worker names"));
+        }
+        proposer_has_it |=
+            known.open.as_deref() == Some(by) && super::eleventh::in_use_on(state, name, by);
+        readers.extend(known.open.iter().chain(&known.held).cloned());
+        at.push((name.clone(), bottom));
+    }
+    if !proposer_has_it {
+        return Err(refused(
+            "a run a disk the reporter has open, in use as wanted, names",
+        ));
+    }
+    let name = disk_layer(&into);
+    let places = places.unwrap_or_default();
+    if places.places.is_empty() {
+        return Err(refused("the places the merged layer is whole in"));
+    }
+    let segments = state.segments();
+    let mut named = BTreeSet::new();
+    for place in &places.places {
+        let held = segments
+            .at(&place.on, place.at)
+            .and_then(|(_, segment)| segment.r#use.as_ref())
+            .is_some_and(|used| {
+                matches!(used, Use::Held(held)
+                    if held.by == by && held.layer.as_ref() == Some(&name))
+            });
+        if !held {
+            return Err(refused("places the reporter holds for the merged layer"));
+        }
+        named.insert((place.on.clone(), place.at));
+    }
+    for (volume_name, bottom) in &at {
+        state.update::<Volumes, _>(volume_name, |volume| {
+            volume.chain.splice(
+                *bottom..*bottom + run.len(),
+                [proto::ChainLayer {
+                    layer: into.clone(),
+                    is: Is::Frozen as i32,
+                }],
+            );
+        });
+    }
+    super::stored_whole(state, name.clone());
+    super::whole::seal(
+        state,
+        &name,
+        by,
+        super::whole::Sealing::Named {
+            named,
+            by: String::from(by),
+        },
+    );
+    let Ok(_) = state.put::<Replacements>(proto::Replaced {
+        into,
+        run,
+        readers: readers.into_iter().collect(),
+    });
+    settle_points(state);
+    noted()
+}
+
+/// A worker's word that it reads no more the layers the merge into `into`
+/// replaced: it leaves the row's readers, and the last one's word takes the
+/// row out, so that the run's places are given back. Noted, changing
+/// nothing, from a worker the row does not wait for, or for no row.
+pub fn let_go(state: &mut State, into: &str, by: &str) -> Applied {
+    given(into, "the merged layer")?;
+    given(by, "the worker that lets the replaced layers go")?;
+    left(state, &BTreeSet::from([String::from(into)]), by);
+    noted()
+}
+
+/// A worker has left the cluster: no row waits for it any more.
+pub fn worker_left(state: &mut State, worker: &str) {
+    if !crate::rules::seventeenth(state) {
+        return;
+    }
+    let rows: BTreeSet<String> = state
+        .table::<Replacements>()
+        .in_order()
+        .filter(|row| row.readers.iter().any(|reader| reader == worker))
+        .map(|row| row.into.clone())
+        .collect();
+    left(state, &rows, worker);
+}
+
+/// `worker` leaves the readers of each row of `rows`; a row no reader is
+/// left in is taken out.
+fn left(state: &mut State, rows: &BTreeSet<String>, worker: &str) {
+    for into in rows {
+        let Some(row) = state.table::<Replacements>().get(into) else {
+            continue;
+        };
+        if !row.readers.iter().any(|reader| reader == worker) {
+            continue;
+        }
+        let mut row = row.clone();
+        row.readers.retain(|reader| reader != worker);
+        if row.readers.is_empty() {
+            state.delete::<Replacements>(into);
+        } else {
+            let Ok(_) = state.put::<Replacements>(row);
+        }
+    }
+}
+
+/// `layer` as a disk's top from a worker's word: the merged layer when it is
+/// the top of a run a row still keeps, which a worker that had not gone over
+/// to the merged layer yet names; `layer` itself otherwise.
+pub fn read_as_merged<'s>(state: &'s State, layer: &'s str) -> &'s str {
+    if layer.is_empty() || !crate::rules::seventeenth(state) {
+        return layer;
+    }
+    let key = String::from(layer);
+    state
+        .table::<Replacements>()
+        .on::<ReplacedTop>(&key)
+        .next()
+        .map_or(layer, |row| row.into.as_str())
+}
+
+#[cfg(test)]
+#[path = "merged_tests.rs"]
+mod tests;

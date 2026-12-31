@@ -175,6 +175,7 @@ fn resolved() -> cluster::Reported {
     cluster::Reported {
         reported: Some(cluster::reported::Reported::Resolved(
             cluster::reported::Resolved {
+                conversion: 0,
                 disk: String::from("dsk_a"),
                 digest: format!("sha256:{}", "ab".repeat(32)),
             },
