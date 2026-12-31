@@ -54,6 +54,7 @@ pub use layer::hold_whole_under;
 #[cfg(feature = "testing")]
 pub use layer::set_aside_cleaning_for;
 pub use layer::{KEPT_FOR_FOLLOWER_MOST, LOG_BOUND_PERCENT, LogStats};
+pub use memory::memory_layer_runs;
 pub use place::{Readability, readability};
 pub use pool::{FilePool, LetGo, PoolFailure, PoolIo, ReadDone, WriteDone};
 pub use room::RoomKept;

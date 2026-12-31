@@ -5444,6 +5444,9 @@ mod set_aside;
 #[path = "engine/seen_bench.rs"]
 mod seen_bench;
 
+#[path = "engine/index_runs.rs"]
+mod index_runs;
+
 #[path = "engine/pool_reads.rs"]
 mod pool_reads;
 

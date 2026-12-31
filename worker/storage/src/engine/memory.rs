@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::mem::DropGuard;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,14 +8,14 @@ use std::time::{Duration, Instant};
 
 use virtax_host_module::Pages;
 
-use super::cluster::{AnyLayer, Asking, MemoryLayerName, PoolName, Segment, Told};
+use super::cluster::{AnyLayer, Asking, MemoryLayerName, NodeName, PoolName, Segment, Told};
 use super::engine::{Engine, InUse};
 use super::format::{
     BLOCK, BLOCK_U64, FormatError, MemoryHeader, MemoryIndex, PIECE, Saving, SavingPlace,
     SegmentKind, data_crc, tag,
 };
 use super::pin::Said;
-use super::place::{PoolPlace, Stream, flush_all};
+use super::place::{PoolPlace, Pools, Stream, flush_all};
 use super::pool::{FilePool, PoolIo};
 use super::store::escaped;
 use super::{EngineError, PageSink, PageSource};
@@ -379,10 +379,39 @@ impl Engine {
         layer: &MemoryLayerName,
         places: &BTreeMap<u32, PoolPlace>,
     ) -> Result<(MemoryHeader, MemoryIndex), EngineError> {
+        whole_index_in(layer, self.shared.segment, places)
+    }
+}
+
+/// The runs of pages `layer` holds, as its index in the pool says: found
+/// among `segments` (the record's for the cluster's pool), read from
+/// `pools` by segments `segment` bytes long, its segments' headers and its
+/// own header and index only. Read only: no page of its data is read, and
+/// nothing is written or adopted. For a tool reading the pool beside a
+/// running worker.
+pub fn memory_layer_runs(
+    node: NodeName,
+    segment: u64,
+    pools: HashMap<PoolName, Arc<dyn PoolIo>>,
+    layer: &MemoryLayerName,
+    segments: &[Segment],
+) -> Result<Vec<Pages>, EngineError> {
+    let pools = Pools::new(node, segment, pools)?;
+    let found = pools.find(&AnyLayer::Memory(layer.clone()), segments)?;
+    let (_, index) = whole_index_in(layer, segment, &found.memory)?;
+    Ok(index.pages)
+}
+
+/// The index of `layer` in `places`, once it and every segment its data
+/// lies in are there.
+fn whole_index_in(
+    layer: &MemoryLayerName,
+    segment: u64,
+    places: &BTreeMap<u32, PoolPlace>,
+) -> Result<(MemoryHeader, MemoryIndex), EngineError> {
+    {
         let any = AnyLayer::Memory(layer.clone());
-        let layout = Stream {
-            segment: self.shared.segment,
-        };
+        let layout = Stream { segment };
         let not_whole = || EngineError::NotWhole(any.clone());
         if !places.contains_key(&0) {
             return Err(not_whole());
@@ -436,7 +465,9 @@ impl Engine {
         }
         Ok((header, index))
     }
+}
 
+impl Engine {
     /// One try of a save. Whatever way it ends, every write it issued has
     /// answered first: the layer's places are given back only after it (by
     /// the cluster once this storage server no longer tells the layer kept,
