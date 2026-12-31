@@ -3745,9 +3745,17 @@ sys.stdin.read()
 
     /// The state of [`zoned`].
     fn zoned_state() -> virtax_cluster::state::State {
+        zoned_state_at(0)
+    }
+
+    /// The same, at the rules `rules`.
+    fn zoned_state_at(rules: u32) -> virtax_cluster::state::State {
         use model::Phase::Running;
         let mut state = crate::machines_held::with(
-            cluster::State::default(),
+            cluster::State {
+                rules,
+                ..Default::default()
+            },
             vec![
                 machine("mch_a", Running, "net_a", "10.64.0.2", &["db.cluster.test"]),
                 machine("mch_e", Running, "net_a", "10.64.0.6", &[]),
@@ -3861,6 +3869,15 @@ sys.stdin.read()
         assert!(
             Arc::ptr_eq(&first.zones.authority, &second.zones.authority),
             "the same authority, kept"
+        );
+        let raised = Directory::after(
+            &zoned_state_at(virtax_cluster::rules::fifth::RULES),
+            "worker-0",
+            &first,
+        );
+        assert!(
+            !Arc::ptr_eq(&first.zones.authority, &raised.zones.authority),
+            "the same zones under rules raised past the fifth, built anew"
         );
         let mut zone = changed
             .table::<virtax_cluster::state::Zones>()
