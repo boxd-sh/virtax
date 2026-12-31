@@ -633,3 +633,110 @@ fn a_device_for_names_given_another_hardware_address_has_the_gateway_s_again_at_
         assert_eq!(netlink.hardware(index).expect("read"), Some(gateway));
     });
 }
+
+/// As udev does: watches for `device` to appear and, when the host says the
+/// address it was born with was not set but made up (`addr_assign_type` 1,
+/// a tap's at its making), writes another over it a moment later, whatever
+/// was given in between. Ends once it has seen the device, or after `within`.
+fn writes_its_own_address_as_udev_does(
+    device: String,
+    within: Duration,
+) -> std::thread::JoinHandle<Option<u8>> {
+    std::thread::spawn(move || {
+        // The host's /sys shows the devices of the namespace it was mounted
+        // in: this thread mounts one of its own, in a mount namespace of its
+        // own, to see those of the test's.
+        let sys = std::env::temp_dir().join(format!("vx-sys-{}", std::process::id()));
+        std::fs::create_dir_all(&sys).expect("a place for a sysfs");
+        let at = std::ffi::CString::new(sys.to_str().expect("a path")).expect("a path");
+        // SAFETY: unshare touches no memory; the flags move only this thread.
+        let unshared = unsafe { libc::unshare(libc::CLONE_FS | libc::CLONE_NEWNS) };
+        assert_eq!(unshared, 0, "unshare: {}", io::Error::last_os_error());
+        // SAFETY: each pointer is a NUL-ended string that lives across its call.
+        let mounted = unsafe {
+            libc::mount(
+                std::ptr::null(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            ) == 0
+                && libc::mount(
+                    c"sysfs".as_ptr(),
+                    at.as_ptr(),
+                    c"sysfs".as_ptr(),
+                    0,
+                    std::ptr::null(),
+                ) == 0
+        };
+        assert!(
+            mounted,
+            "a sysfs of the test's: {}",
+            io::Error::last_os_error()
+        );
+        let kind = sys.join(format!("class/net/{device}/addr_assign_type"));
+        let deadline = std::time::Instant::now() + within;
+        while std::time::Instant::now() < deadline {
+            let Ok(born) = std::fs::read_to_string(&kind) else {
+                continue;
+            };
+            let born: u8 = born.trim().parse().unwrap_or(u8::MAX);
+            if born == 1 {
+                std::thread::sleep(Duration::from_millis(20));
+                sh(&format!(
+                    "ip link set dev {device} address 02:5e:5e:5e:5e:5e"
+                ));
+            }
+            return Some(born);
+        }
+        None
+    })
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_question_in_a_new_device_for_names_first_moment_is_answered_whatever_udev_writes() {
+    isolated("names-first", |settings| {
+        if !dummies() {
+            eprintln!(
+                "LACKING {}: this host's kernel has no dummy driver, so its device for names is a tap: worker/kernel/try/in-stock-vm runs it",
+                std::thread::current().name().unwrap_or("a test")
+            );
+            return;
+        }
+        sh("for k in all default; do echo 0 > /proc/sys/net/ipv4/conf/$k/rp_filter; done");
+        let device = crate::names_device(vni(VNI));
+        let udev = writes_its_own_address_as_udev_does(device.clone(), Duration::from_secs(5));
+        let (_network, _own, connected) = two_scopes_at_one_address(settings);
+        let made = std::time::Instant::now();
+        let born = udev.join().expect("the stand-in for udev");
+        let connected_udp = bound(libc::SOCK_DGRAM, &device);
+        let answers = answer_as(&connected_udp, b"connected");
+        let question = udp_frame((SHARED, 5353), (GATEWAY, 53), b"who");
+        assert!(
+            made.elapsed() < Duration::from_millis(100),
+            "asked in the device's first 100 ms: {:?}",
+            made.elapsed()
+        );
+        std::io::Write::write_all(&mut &connected, &question).expect("the machine asks once");
+        let heard = receive(&connected, Duration::from_millis(400), |seen| {
+            seen.from == GATEWAY && seen.to == (SHARED, 5353) && seen.payload == b"connected"
+        });
+        assert!(
+            heard.is_some(),
+            "the one question, asked at once, is answered (the device was born with its address {})",
+            match born {
+                Some(1) => "made up, and udev wrote its own",
+                Some(3) => "set",
+                _ => "of a kind unknown",
+            }
+        );
+        assert_eq!(
+            born,
+            Some(3),
+            "the device is born with its address set, so udev leaves it (1 is made up, 3 set)"
+        );
+        drop(connected_udp);
+        answers.join().expect("the names");
+    });
+}

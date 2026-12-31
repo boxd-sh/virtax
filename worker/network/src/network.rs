@@ -1499,7 +1499,6 @@ impl Network {
         match made {
             Ok(naming::Made::Ready(index)) => {
                 self.names_made.insert(vni, index);
-                self.look_soon(&naming::device(vni), index);
             }
             Ok(naming::Made::NotOurs) => {}
             Err(error) => {
