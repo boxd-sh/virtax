@@ -5532,6 +5532,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 }
                 runs::found(&self.shared.runs, &id, phase == Phase::Running);
                 run_freely(&mut orders, &id, &self.shared.maybe_slowed).await;
+                // A worker that ended in a point's hold left its vmm holding the
+                // machine still: that hold is over, and what is asked of the
+                // machine is answered as a paused machine answers until this
+                // worker resumes it, never left waiting.
+                if phase == Phase::Paused
+                    && let Err(status) = orders.pause(vmm::PauseRequest { still: false }).await
+                {
+                    tracing::warn!(%id, %status, "the vmm found paused was not told that no hold is under way");
+                }
                 crate::waiting::found(&id);
                 self.shared.attach_vmm_telemetry(&socket, orders.clone());
                 self.shared.sockets_insert(&id, &socket);

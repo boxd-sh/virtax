@@ -1116,6 +1116,8 @@ struct Held {
     saves: usize,
     /// The shares its machine's processors were told to run, in order.
     throttles: Vec<f64>,
+    /// Whether each pause held the machine still for a moment, in order.
+    stills: Vec<bool>,
     /// Whether it refuses to let its machine's processors run freely again.
     refuses_freeing: bool,
     /// How many times it was ordered to pause its machine.
@@ -1747,8 +1749,16 @@ impl Vmm for FakeVmm {
         self.to(machine::Phase::Stopped)
     }
 
-    async fn pause(&self, _: Request<vmm::PauseRequest>) -> Result<Response<vmm::Busy>, Status> {
+    async fn pause(
+        &self,
+        request: Request<vmm::PauseRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
         self.0.lock().unwrap().pauses += 1;
+        self.0
+            .lock()
+            .unwrap()
+            .stills
+            .push(request.into_inner().still);
         let paused = self.to(machine::Phase::Paused);
         let machine = self
             .0
@@ -2293,6 +2303,22 @@ impl FakeProcesses {
     }
 
     /// The shares the vmm of `machine` was told its processors run, in order.
+    /// Whether each pause of `machine`'s vmm held it still, in order.
+    fn stills(&self, machine: &str) -> Vec<bool> {
+        self.running
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, vmm)| vmm.0.lock().unwrap())
+            .filter(|held| {
+                held.holding
+                    .as_ref()
+                    .is_some_and(|(holding, _)| holding.id == machine)
+            })
+            .flat_map(|held| held.stills.clone())
+            .collect()
+    }
+
     fn throttles(&self, machine: &str) -> Vec<f64> {
         self.running
             .lock()
@@ -3654,6 +3680,143 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
 
     stop.cancel();
     working.await.unwrap().unwrap();
+    let _ = serving.await;
+}
+
+/// A worker that ended while a point's hold held a machine still leaves its
+/// vmm paused and holding it still: the worker that starts over it tells it
+/// at once that no hold is under way, so that what is asked of the machine is
+/// answered as a paused machine answers, not left waiting on a hold that no
+/// one will end.
+#[tokio::test]
+async fn a_restarted_worker_tells_a_vmm_it_finds_paused_that_no_hold_is_under_way() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let serving_stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let serving = {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            serving_stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+                here: Arc::default(),
+                lives: Arc::default(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        })
+    };
+    let memory = FakeMemory::default();
+    let processes = Arc::new(FakeProcesses::default());
+    let start = |sockets: Sockets| {
+        Worker::new(Parts {
+            cluster: local.clone(),
+            link: Link::open(link_at.clone(), local.clone()),
+            memory: Arc::new(memory.clone()),
+            processes: processes.clone(),
+            paths: Paths {
+                vmm: "virtax-vmm".into(),
+                vmms: directory.path().join("vmm"),
+                blocks: directory.path().join("blocks.sock"),
+                held: directory.path().join("held.json"),
+                taps: "vx".into(),
+            },
+            spare: 2,
+            sockets,
+            maker: None,
+            network: None,
+            nets: nets(),
+        })
+        .unwrap()
+    };
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: Vec::new(),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+            begin: None,
+        },
+    )
+    .await;
+    let stop = CancellationToken::new();
+    let working = tokio::spawn(start(Sockets::default()).work(stop.clone()));
+    want(&local, phase_of("m", Phase::Running)).await;
+    want(
+        &local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Paused,
+        },
+    )
+    .await;
+    want(&local, phase_of("m", Phase::Paused)).await;
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let before = processes.stills("m").len();
+
+    let sockets = Sockets::default();
+    let stop = CancellationToken::new();
+    let working = tokio::spawn(start(sockets.clone()).work(stop.clone()));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !sockets.read().unwrap().contains_key(&MachineId::from("m")) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine is found again");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while processes.stills("m").len() == before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the vmm found paused is told");
+    assert_eq!(
+        processes.stills("m")[before..],
+        [false],
+        "told once, that no hold is under way"
+    );
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    serving_stop.cancel();
     let _ = serving.await;
 }
 
