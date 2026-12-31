@@ -3870,11 +3870,9 @@ sys.stdin.read()
             Arc::ptr_eq(&first.zones.authority, &second.zones.authority),
             "the same authority, kept"
         );
-        let raised = Directory::after(
-            &zoned_state_at(virtax_cluster::rules::fifth::RULES),
-            "worker-0",
-            &first,
-        );
+        // The fifth rules, 5, as the worker's other tests write them: only the
+        // rules module compares rules with the fifth.
+        let raised = Directory::after(&zoned_state_at(5), "worker-0", &first);
         assert!(
             !Arc::ptr_eq(&first.zones.authority, &raised.zones.authority),
             "the same zones under rules raised past the fifth, built anew"
