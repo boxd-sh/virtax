@@ -910,9 +910,12 @@ Before=docker.service
 Type=oneshot
 RemainAfterExit=yes
 EnvironmentFile=/etc/virtax/single-node.env
-ExecStart=/usr/local/bin/virtax-ingress single-node up $VIRTAX_SINGLE_NODE_ARGS
-ExecReload=/usr/local/bin/virtax-ingress single-node up $VIRTAX_SINGLE_NODE_ARGS
-ExecStop=/usr/local/bin/virtax-ingress single-node down $VIRTAX_SINGLE_NODE_ARGS
+# Where the ingress node answers DNS on the host's address, and missing where it does not: then nothing.
+Environment=VIRTAX_SINGLE_NODE_DNS=
+EnvironmentFile=-/etc/virtax/single-node-dns.env
+ExecStart=/usr/local/bin/virtax-ingress single-node up $VIRTAX_SINGLE_NODE_ARGS $VIRTAX_SINGLE_NODE_DNS
+ExecReload=/usr/local/bin/virtax-ingress single-node up $VIRTAX_SINGLE_NODE_ARGS $VIRTAX_SINGLE_NODE_DNS
+ExecStop=/usr/local/bin/virtax-ingress single-node down $VIRTAX_SINGLE_NODE_ARGS $VIRTAX_SINGLE_NODE_DNS
 
 [Install]
 WantedBy=multi-user.target
@@ -949,9 +952,11 @@ single_node_put() {
 }
 
 # Brings the host to the single node's network /etc/virtax/single-node.env says: the unit that makes it, each node
-# unit's drop-in, and the network itself, made again when what it is given changed.
+# unit's drop-in, and the network itself, made again when what it is given changed. Whether the ingress node answers
+# DNS there (/etc/virtax/single-node-dns.env) changes only what the host may listen on, so a change of it alone makes
+# the network again in place, as another program does: never taken off under the nodes.
 ensure_single_node() {
-    local unit applied program record
+    local unit applied program dns record
     single_node_changed=0
     single_node_put "$single_node_root/etc/systemd/system/virtax-single-node.service" "$(single_node_unit)"$'\n'
     for unit in $single_node_units; do
@@ -964,22 +969,29 @@ ensure_single_node() {
     systemctl enable virtax-single-node.service >/dev/null
     applied=$(sha256sum <"$single_node_root/etc/virtax/single-node.env" | awk '{print $1}')
     program=$(sha256sum 2>/dev/null <"$single_node_root/usr/local/bin/virtax-ingress" | awk '{print $1}' || true)
+    # Nothing where there is no such file: a record from before it was read says the same.
+    dns=$(sha256sum 2>/dev/null <"$single_node_root/etc/virtax/single-node-dns.env" | awk '{print $1}' || true)
     record="$single_node_root/var/lib/virtax/single-node.applied"
     if systemctl is-active --quiet virtax-single-node.service &&
         [ "$(sed -n 1p "$record" 2>/dev/null || true)" = "$applied" ]; then
-        if [ "$(sed -n 2p "$record" 2>/dev/null || true)" = "$program" ]; then
+        if [ "$(sed -n 2p "$record" 2>/dev/null || true)" = "$program" ] &&
+            [ "$(sed -n 3p "$record" 2>/dev/null || true)" = "$dns" ]; then
             say "the single node's network is already up to date"
             return 0
         fi
-        # Made by another program: made again in place by the release's, which keeps what is there, so that nothing
-        # of the nodes' network is taken from under them.
+        # Made by another program, or told anew whether the ingress node answers DNS: made again in place, which
+        # keeps what is there, so that nothing of the nodes' network is taken from under them.
         systemctl reload virtax-single-node.service
-        put_text "$record" 0600 "$applied"$'\n'"$program"$'\n'
-        say "the single node's network is made again by the release's program"
+        if [ "$(sed -n 2p "$record" 2>/dev/null || true)" = "$program" ]; then
+            say "the single node's network is made again in place, told anew whether the ingress node answers DNS"
+        else
+            say "the single node's network is made again by the release's program"
+        fi
+        put_text "$record" 0600 "$applied"$'\n'"$program"$'\n'"$dns"$'\n'
         return 0
     fi
     systemctl restart virtax-single-node.service
-    put_text "$record" 0600 "$applied"$'\n'"$program"$'\n'
+    put_text "$record" 0600 "$applied"$'\n'"$program"$'\n'"$dns"$'\n'
     say "the single node's network is made"
 }
 

@@ -26,6 +26,7 @@ tonic.workspace = true
 tonic-prost.workspace = true
 tracing.workspace = true
 virtax-cluster = { workspace = true, features = ["telemetry"] }
+virtax-zones.workspace = true
 virtax-fabric.workspace = true
 virtax-fabric-maps.workspace = true
 virtax-host-module.workspace = true

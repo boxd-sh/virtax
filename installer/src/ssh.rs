@@ -339,12 +339,20 @@ pub(crate) fn client() -> std::path::PathBuf {
         })
 }
 
+/// The computer's ssh, given an empty input: the installer's own input is
+/// never handed on to a host. A call that feeds ssh gives it a pipe instead.
+fn ssh() -> Command {
+    let mut ssh = Command::new(client());
+    ssh.stdin(Stdio::null());
+    ssh
+}
+
 pub struct CommandOutput {
     pub stdout: String,
 }
 
 pub async fn run(target: &str, remote_cmd: &str) -> Result<CommandOutput> {
-    let output = Command::new(client())
+    let output = ssh()
         .args(base_args()?)
         .arg("--")
         .arg(target)
@@ -367,7 +375,7 @@ pub async fn run(target: &str, remote_cmd: &str) -> Result<CommandOutput> {
 }
 
 pub async fn run_stdin(target: &str, remote_cmd: &str, stdin_data: &[u8]) -> Result<CommandOutput> {
-    let child = Command::new(client())
+    let child = ssh()
         .args(base_args()?)
         .arg("--")
         .arg(target)
@@ -453,9 +461,8 @@ impl Tunnel {
         let local_port = free_local_port()?;
         let forward = format!("127.0.0.1:{local_port}:{remote_host}:{remote_port}");
 
-        let mut child = Command::new(client())
+        let mut child = ssh()
             .args(tunnel_args(&forward, ssh_target))
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true)

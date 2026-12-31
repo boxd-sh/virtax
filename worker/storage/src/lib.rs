@@ -18,7 +18,7 @@ pub mod vhost;
 #[cfg(feature = "testing")]
 pub use blocks::paused as attach_paused;
 #[cfg(feature = "testing")]
-pub use blocks::socket_removed_after;
+pub use blocks::removal_held;
 #[cfg(feature = "testing")]
 pub use vhost::ending as vhost_ending;
 #[cfg(feature = "testing")]

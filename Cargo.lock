@@ -5892,6 +5892,7 @@ dependencies = [
  "virtax-machine",
  "virtax-network",
  "virtax-program",
+ "virtax-zones",
  "x509-parser",
 ]
 
@@ -6194,6 +6195,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "clap",
+ "http-body",
  "hyper-util",
  "kvm-bindings",
  "kvm-ioctls",
@@ -6292,8 +6294,22 @@ dependencies = [
  "virtax-program",
  "virtax-storage",
  "virtax-vmm",
+ "virtax-zones",
  "vm-memory",
  "vmm-sys-util",
+]
+
+[[package]]
+name = "virtax-zones"
+version = "0.0.0"
+dependencies = [
+ "hickory-proto",
+ "serde",
+ "sha2 0.11.1",
+ "thiserror",
+ "toml",
+ "tracing",
+ "virtax-cluster",
 ]
 
 [[package]]

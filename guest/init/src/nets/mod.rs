@@ -2457,7 +2457,7 @@ mod tests {
     }
 
     /// A user of the machine other than root listens on a port below 1024,
-    /// and may ping, once init has opened the machine's network to its users:
+    /// and opens a ping socket, once init has opened the machine's network to its users:
     /// the network is the machine's alone.
     #[test]
     #[ignore = "run inside a net namespace of its own by as_root_a_user_of_the_machine_listens_below_1024"]
@@ -2474,19 +2474,28 @@ mod tests {
                 assert_eq!(libc::syscall(libc::SYS_setresgid, 65534, 65534, 65534), 0);
                 assert_eq!(libc::syscall(libc::SYS_setresuid, 65534, 65534, 65534), 0);
             }
-            std::net::TcpListener::bind("0.0.0.0:80")
+            let bound = std::net::TcpListener::bind("0.0.0.0:80")
                 .map(|_| ())
-                .map_err(|error| error.kind())
+                .map_err(|error| error.kind());
+            // As an unprivileged ping does: an ICMP socket of its own.
+            // SAFETY: a socket(2) call; the descriptor is closed below.
+            let ping = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP) };
+            let pinged = match ping {
+                fd if fd >= 0 => {
+                    // SAFETY: closing the descriptor just opened.
+                    unsafe { libc::close(fd) };
+                    Ok(())
+                }
+                _ => Err(std::io::Error::last_os_error().kind()),
+            };
+            (bound, pinged)
         })
         .join()
         .unwrap();
-        assert_eq!(bound, Ok(()));
         assert_eq!(
-            std::fs::read_to_string("/proc/sys/net/ipv4/ping_group_range")
-                .unwrap()
-                .split_whitespace()
-                .collect::<Vec<_>>(),
-            ["0", "2147483647"]
+            bound,
+            (Ok(()), Ok(())),
+            "binding :80, opening a ping socket"
         );
     }
 

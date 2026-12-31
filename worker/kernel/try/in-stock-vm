@@ -4,16 +4,18 @@
 # file system at /sys/fs/bpf as a host has one). What this machine's kernel lacks or does otherwise is tried there:
 # bonds, VLANs, VRFs and dummy cards for the installer's root tests, another verifier for the packet programs. The
 # kernels are Ubuntu 24.04's: 6.8, the oldest virtax supports, and the hardware-enablement kernels 6.17 and 7.0
-# that hosts in the field run. Like in-vm beside it, it fetches what it boots once into the cache, from Launchpad,
-# verified by its sha256, and asks nothing of the host it runs on.
+# that hosts in the field run; and on x86-64 7.4, the newest a host in the field reported, from Ubuntu's mainline
+# builds. Like in-vm beside it, it fetches what it boots once into the cache, Ubuntu 24.04's kernels from Launchpad
+# and 7.4 from kernel.ubuntu.com/mainline, each verified by its sha256, and asks nothing of the host it runs on.
 #
 # usage:
-#   in-stock-vm [--kernel 6.8|6.17|7.0] installer        the installer's root tests, as ./check runs them
-#   in-stock-vm [--kernel 6.8|6.17|7.0] network          the packet programs' tests (virtax-network)
-#   in-stock-vm [--kernel 6.8|6.17|7.0] PROGRAM ARGS...  any program, as root in the machine, from /tmp
-#   in-stock-vm programs     loads every program of the worker, the ingress and the host on 6.8, 6.17 and 7.0 in turn
+#   in-stock-vm [--kernel 6.8|6.17|7.0|7.4] installer        the installer's root tests, as ./check runs them
+#   in-stock-vm [--kernel 6.8|6.17|7.0|7.4] network          the packet programs' tests (virtax-network)
+#   in-stock-vm [--kernel 6.8|6.17|7.0|7.4] PROGRAM ARGS...  any program, as root in the machine, from /tmp
+#   in-stock-vm programs     loads every program of the worker, the ingress and the host on 6.8, 6.17, 7.0 and 7.4 in
+#                            turn
 #   in-stock-vm single-node     a single node's host made ready and taken back, then a single node whole, then an ingress
-#                               node given no edge card reaching a machine, on 6.8, 6.17 and 7.0
+#                               node given no edge card reaching a machine, on 6.8, 6.17, 7.0 and 7.4
 #
 # The kernel is 6.8 unless given. The lines the tests print are passed on as they are; it exits as the program in the
 # machine exits (programs: fails when any kernel refuses any program). The installer's root tests take about two and
@@ -29,7 +31,7 @@ export PATH="$virtme_venv/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH:/usr/sbin:
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../../.." && pwd)
 cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
-kernels="6.8 6.17 7.0"
+kernels="6.8 6.17 7.0 7.4"
 default=6.8
 # On an arm64 host the kernels are the arm64 builds of the same two series: 6.8 is not among them, the host module
 # needing 6.17 or later there.
@@ -46,6 +48,7 @@ usage() {
 # The packages of a kernel series, as Launchpad names them, each with its sha256; sets version and packages. The
 # arm64 ones are the same series' arm64 builds, their sha256 as Ubuntu's signed archive index gives them.
 choose() {
+    archive=
     if [ "$(uname -m)" = aarch64 ]; then
         choose_arm64 "$1"
         return
@@ -67,6 +70,13 @@ linux-modules-extra-$version-generic_$version.42_amd64.deb:00af4cb0f0240518c401f
         version=7.0.0-44
         packages="linux-image-unsigned-$version-generic_$version.44~24.04.1_amd64.deb:28f2944a2c66e472e65d3160113f3055ae467fb4a600008e4180cb01bcd4d10e
 linux-modules-$version-generic_$version.44~24.04.1_amd64.deb:17c1f3a8d3f8e8b0a7fac53939fb90066e2f7a8cd576413e6264d99fa1152683"
+        ;;
+    7.4)
+        # Ubuntu's mainline build: no modules-extra, the sha256 as its CHECKSUMS gives them.
+        version=7.4.0-070400
+        archive=https://kernel.ubuntu.com/mainline/v7.4/amd64
+        packages="linux-image-unsigned-$version-generic_$version.202612202132_amd64.deb:a1a2830f406fec766c0bd1dc5c90926b35a8b2cd4b3b695df97513d6b8313c0e
+linux-modules-$version-generic_$version.202612202132_amd64.deb:1812f0cf1f50c5dc07be712b5910b21df1011cf3661de03302be5b91e85d68ab"
         ;;
     *) usage ;;
     esac
@@ -120,11 +130,15 @@ fetch() {
     mkdir -p "$kernel.part" "$cache"
     while IFS=: read -r package sha256; do
         if ! echo "$sha256  $cache/$package" | sha256sum --check --status 2>/dev/null; then
-            curl -fsSL --retry 3 -o "$cache/$package" "https://launchpad.net/ubuntu/+archive/primary/+files/$package"
+            curl -fsSL --retry 3 -o "$cache/$package" "${archive:-https://launchpad.net/ubuntu/+archive/primary/+files}/$package"
             echo "$sha256  $cache/$package" | sha256sum --check --quiet
         fi
         dpkg-deb -x "$cache/$package" "$kernel.part"
     done <<<"$packages"
+    # A package of a merged /usr (the mainline builds) puts the modules under usr/lib: depmod and vng look in lib.
+    if [ ! -d "$kernel.part/lib/modules" ] && [ -d "$kernel.part/usr/lib/modules" ]; then
+        ln -s usr/lib "$kernel.part/lib"
+    fi
     chmod 644 "$kernel.part/boot/vmlinuz-$version-generic"
     [ "$(uname -m)" != aarch64 ] || unzboot "$kernel.part/boot/vmlinuz-$version-generic"
     depmod -b "$kernel.part" "$version-generic"

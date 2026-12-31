@@ -12,7 +12,7 @@ use super::*;
 
 const AT: &str = "https://acme.test";
 const KEY_ID: &str = "zerossl-kid";
-const NAME: &str = "app.staging.virtax.dev";
+const NAME: &str = "app.cluster.example.com";
 
 fn mac() -> Vec<u8> {
     (0..48u8)

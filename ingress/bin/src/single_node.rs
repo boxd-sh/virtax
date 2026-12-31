@@ -20,6 +20,8 @@ pub const PEER: &str = "vx-ing0";
 /// program writes it into what it hands across without asking.
 pub const PEER_HARDWARE: [u8; 6] = [0x02, 0x76, 0x78, 0x69, 0x6e, 0x67];
 const TABLE: &str = "virtax-single-node";
+/// The port the ingress node answers DNS on, where it answers DNS.
+const DNS: u16 = 53;
 
 #[derive(Debug, Clone)]
 pub struct SingleNode {
@@ -32,6 +34,9 @@ pub struct SingleNode {
     pub prefix: u8,
     pub public_ports: Vec<RangeInclusive<u16>>,
     pub pins: PathBuf,
+    /// Whether the ingress node answers DNS on the address: 53 is then its
+    /// own, and the host's own listener there is refused.
+    pub dns: bool,
 }
 
 /// A span of ports as the flag gives it: `30000-32767`, or one port.
@@ -262,13 +267,17 @@ impl SingleNode {
         // The range's ports are kept from the host's own connections: a
         // range that covers the host's whole local port range would leave it
         // none, and nothing is made.
-        // The ingress node serves 53, 80 and 443 on the address itself, and
-        // the host hands them across whatever the range: a listener of the
-        // host's own there would never be reached, and nothing is made.
-        for (transport, port) in virtax_network::SERVED_HERE {
+        // The ingress node serves 80 and 443 on the address itself, and 53
+        // where it answers DNS there, and the host hands them across whatever
+        // the range: a listener of the host's own there would never be
+        // reached, and nothing is made. Without DNS, 53 stays the host's.
+        let served = virtax_network::SERVED_HERE
+            .into_iter()
+            .filter(|(_, port)| self.dns || *port != DNS);
+        for (transport, port) in served {
             if listened(self.address, transport, port)? {
                 bail!(
-                    "something of the host's own listens on {}:{port} ({}): on a single node the ingress node serves 53, 80 and 443 on the address itself; stop it, or have it listen on another address",
+                    "something of the host's own listens on {}:{port} ({}): on a single node the ingress node serves 80 and 443 on the address itself, and 53 where it answers DNS there; stop it, or have it listen on another address",
                     self.address,
                     match transport {
                         virtax_network::Transport::Tcp => "tcp",
@@ -484,6 +493,7 @@ mod tests {
             prefix: 29,
             public_ports: Vec::new(),
             pins: PathBuf::from("/sys/fs/bpf/virtax-single-node"),
+            dns: false,
         };
         assert_eq!(host.block(), "10.255.255.248/29");
     }

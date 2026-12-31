@@ -16,21 +16,26 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .from_image("docker.io/library/redis:8")
         .await?;
     client.disk(&boot).ready().await?;
-    let machine = client
+    // It is hibernated once it runs: a machine on its way refuses it.
+    let machine = match client
         .machines()
         .create_oci(&boot.id, Size::default())
         .name("sleeper")
         .net(Net::new("main", &network.id))
         .wait()
         .await?
-        .machine()
-        .clone();
+    {
+        Arrival::Arrived(machine) => machine,
+        other => return Err(format!("the machine did not start: {other:?}").into()),
+    };
     let sleeper = client.machine(&machine);
 
     match sleeper.hibernate().wait().await? {
         Arrival::Arrived(_) => println!("{} sleeps, using no worker", machine.id),
-        Arrival::CalledOff { why, .. } => println!("it runs on, because {why}"),
-        Arrival::Overtaken(now) => println!("someone wanted it {} meanwhile", now.wanted),
+        Arrival::CalledOff { why, .. } => return Err(format!("it runs on, because {why}").into()),
+        Arrival::Overtaken(now) => {
+            return Err(format!("someone wanted it {} meanwhile", now.wanted).into());
+        }
     }
 
     let point = sleeper.capture().name("taken while asleep").await?;
@@ -48,7 +53,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Err(other) => return Err(other.into()),
     }
 
-    sleeper.stop().force().wait().await?;
+    // Removed once it has stopped: while it stops, it refuses to be removed.
+    match sleeper.stop().force().wait().await? {
+        Arrival::Arrived(_) => {}
+        other => return Err(format!("the machine did not stop: {other:?}").into()),
+    }
     sleeper.remove().await?;
     client.point(&point).remove().await?;
     client.disk(&boot).remove().await?;

@@ -19,6 +19,12 @@ use crate::state::{DnsName, Learned};
 use self::answer::{Answer, answer};
 use self::zones::Authority;
 
+/// The authority this node answers from: the zones of `view`, a zone that
+/// names no name server standing for this node's `listener`.
+pub(crate) fn authority(view: &crate::state::View, listener: &crate::state::DnsName) -> Authority {
+    Authority::new(&view.zones, Some(listener), view.keyed)
+}
+
 pub const PORT: u16 = 53;
 const PLAIN_UDP: u16 = 512;
 const MOST_UDP: u16 = 1232;
@@ -71,7 +77,7 @@ async fn bind(at: SocketAddr, stop: &CancellationToken) -> Option<(UdpSocket, Tc
 }
 
 fn follow(name: DnsName, mut learned: Learned, stop: CancellationToken) -> Current {
-    let first = Authority::new(&learned.borrow_and_update(), &name);
+    let first = authority(&learned.borrow_and_update(), &name);
     let (send, current) = watch::channel(Arc::new(first));
     tokio::spawn(async move {
         loop {
@@ -84,7 +90,7 @@ fn follow(name: DnsName, mut learned: Learned, stop: CancellationToken) -> Curre
                 }
             }
             let view = learned.borrow_and_update().clone();
-            send.send_replace(Arc::new(Authority::new(&view, &name)));
+            send.send_replace(Arc::new(authority(&view, &name)));
         }
     });
     current
@@ -323,7 +329,7 @@ mod tests {
             "x".repeat(300)
         ))
         .unwrap();
-        Authority::new(&view, &"ns.cluster.test".parse().unwrap())
+        super::authority(&view, &"ns.cluster.test".parse().unwrap())
     }
 
     fn question(name: &str, kind: RecordType, edns: Option<Edns>) -> Vec<u8> {

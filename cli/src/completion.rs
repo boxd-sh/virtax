@@ -21,7 +21,182 @@ const PATIENCE: Duration = Duration::from_secs(1);
 
 static STARTED: OnceLock<Instant> = OnceLock::new();
 
-const SHELLS: Shells<'static> = Shells(&[&Bash, &Keeping, &Fish, &Asking]);
+const SHELLS: Shells<'static> = Shells(&[&Joining, &Keeping, &Fish, &Asking]);
+
+/// bash's completer. bash breaks the word being completed at each character of `COMP_WORDBREAKS`, `=` and `:` among
+/// them, and puts what is offered in place of the part after the last break alone; clap's script passes the parts on
+/// as they are. This one joins a word again where bash broke it at `=` or `:`, asks vx for the whole word, and gives
+/// bash each answer without what comes before that last break. Written for bash 3.2 as well (no associative arrays,
+/// no `mapfile`, no `${var,,}`, no `=~`).
+struct Joining;
+
+const BASH: &str = r#"
+_clap_complete_{name}() {
+    local IFS=$'\013'
+    local _CLAP_COMPLETE_COMP_TYPE=${COMP_TYPE-}
+    if compopt +o nospace 2> /dev/null; then
+        local _CLAP_COMPLETE_SPACE=false
+    else
+        local _CLAP_COMPLETE_SPACE=true
+    fi
+    local line=${COMP_LINE:0:COMP_POINT}
+    local -a words=()
+    local rest=$COMP_LINE piece stripped glued=false last_broken=false at=0 n=-1 k=0 start=0 from=0 skipped
+    while [[ $k -lt ${#COMP_WORDS[@]} ]]; do
+        piece=${COMP_WORDS[k]}
+        stripped=${rest#"${rest%%[![:blank:]]*}"}
+        skipped=$(( ${#rest} - ${#stripped} ))
+        glued=false
+        if [[ $n -ge 0 && $skipped -eq 0 ]]; then
+            if [[ -n $piece && -z ${piece//[=:]/} ]] || [[ $last_broken == true ]]; then
+                glued=true
+            fi
+        fi
+        if [[ $glued == true ]]; then
+            words[n]="${words[n]}$piece"
+        else
+            n=$((n + 1))
+            words[n]=$piece
+            start=$(( ${#COMP_LINE} - ${#stripped} ))
+        fi
+        if [[ -n $piece && -z ${piece//[=:]/} ]]; then
+            last_broken=true
+        else
+            last_broken=false
+        fi
+        if [[ $k -eq $COMP_CWORD ]]; then
+            at=$n
+            from=$start
+        fi
+        rest=${stripped#"$piece"}
+        k=$((k + 1))
+    done
+    if [[ $COMP_CWORD -ge ${#COMP_WORDS[@]} ]]; then
+        n=$((n + 1))
+        words[n]=""
+        at=$n
+        from=$COMP_POINT
+    fi
+    # The whole word up to the cursor, and what bash will put the answer in place of: the part after its last break.
+    local whole=${line:from}
+    if [[ $from -gt $COMP_POINT ]]; then
+        whole=""
+    fi
+    words[at]=$whole
+    local part=$2
+    local before=${whole%"$part"}
+    if [[ "$before$part" != "$whole" ]]; then
+        before=""
+    fi
+    # What vx says, kept whole: never split or expanded as a path by the shell, and a vx that fails ends only this
+    # completion, never a shell that stops at a command that fails.
+    local said
+    said=$( \
+        _CLAP_IFS="$IFS" \
+        _CLAP_COMPLETE_INDEX="$at" \
+        _CLAP_COMPLETE_COMP_TYPE="$_CLAP_COMPLETE_COMP_TYPE" \
+        _CLAP_COMPLETE_SPACE="$_CLAP_COMPLETE_SPACE" \
+        {var}="bash" \
+        {completer} -- "${words[@]}" \
+    ) || { unset COMPREPLY; return 0; }
+    # Each answer, taken from between the separators by parameter expansion alone.
+    COMPREPLY=()
+    local separator=$'\013' answer first="" bare=false probe
+    # bash 3.2's %q leaves every ~ bare, and bash reads a bare one at a word's start or after = or : as a home.
+    printf -v probe '%q' '~'
+    if [[ $probe == '~' ]]; then
+        bare=true
+    fi
+    while [[ -n $said ]]; do
+        answer=${said%%"$separator"*}
+        if [[ $answer == "$said" ]]; then
+            said=""
+        else
+            said=${said#*"$separator"}
+        fi
+        if [[ -z $answer ]]; then
+            continue
+        fi
+        if [[ -z $first ]]; then
+            first=$answer
+        fi
+        # Quoted for bash, so that what is put in the line is one word, read back as the value itself, whatever it
+        # holds; each ~ too where %q leaves it bare.
+        case $answer in
+            "$before"*)
+                printf -v answer '%q' "${answer#"$before"}"
+                if [[ $bare == true ]]; then
+                    answer=${answer//\~/\\~}
+                fi
+                COMPREPLY[${#COMPREPLY[@]}]=$answer
+                ;;
+        esac
+    done
+    if [[ $_CLAP_COMPLETE_SPACE == false ]]; then
+        case $first in
+            *[=/:]) compopt -o nospace ;;
+        esac
+    fi
+    return 0
+}
+if [[ "${BASH_VERSINFO[0]}" -eq 4 && "${BASH_VERSINFO[1]}" -ge 4 || "${BASH_VERSINFO[0]}" -gt 4 ]]; then
+    complete -o nospace -o bashdefault -o nosort -F _clap_complete_{name} {bin}
+else
+    complete -o nospace -o bashdefault -F _clap_complete_{name} {bin}
+fi
+"#;
+
+/// A word as bash reads it within single quotes.
+fn bash_quoted(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+impl EnvCompleter for Joining {
+    fn name(&self) -> &'static str {
+        Bash.name()
+    }
+
+    fn is(&self, name: &str) -> bool {
+        Bash.is(name)
+    }
+
+    fn write_registration(
+        &self,
+        var: &str,
+        name: &str,
+        bin: &str,
+        completer: &str,
+        buf: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        let function: String = name
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() {
+                    character
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let script = BASH
+            .trim_start()
+            .replace("{name}", &function)
+            .replace("{bin}", bin)
+            .replace("{var}", var)
+            .replace("{completer}", &bash_quoted(completer));
+        buf.write_all(script.as_bytes())
+    }
+
+    fn write_complete(
+        &self,
+        cmd: &mut clap::Command,
+        args: Vec<std::ffi::OsString>,
+        current_dir: Option<&std::path::Path>,
+        buf: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        Bash.write_complete(cmd, args, current_dir, buf)
+    }
+}
 
 struct Keeping;
 
@@ -129,8 +304,14 @@ Register-ArgumentCompleter -Native -CommandName {names} -ScriptBlock {
         if (-not $line) { continue }
         $value, $help = "$line" -split "`t", 2
         if (-not $help) { $help = $value }
+        # What goes in the line is one word, read back as the value itself: the value as it is when it holds plain
+        # characters alone, else a single-quoted string, each mark PowerShell reads as a single quote (' and
+        # U+2018 to U+201B) doubled in it.
+        # PowerShell takes --% for its stop-parsing token and passes nothing in its place, quoted or not: a value
+        # that is --% alone could never reach vx, so it is not offered.
+        if ($value -eq '--%') { continue }
         $text = $value
-        if ($value -match '[\s''"`$;,(){}|&<>]|^[@#]') { $text = "'" + ($value -replace "'", "''") + "'" }
+        if ($value -notmatch '^[A-Za-z0-9_./:=+-]+\z') { $text = "'" + ($value -replace '[''\u2018-\u201B]', '$0$0') + "'" }
         [System.Management.Automation.CompletionResult]::new($text, $value, 'ParameterValue', $help)
     }
 }
@@ -197,7 +378,7 @@ impl EnvCompleter for Asking {
 #[command(
     long_about = "Print the script that teaches a shell to complete vx\n\n\
                   Turn completion on by having the shell read the script each time it starts:\n  \
-                  bash: source <(vx completion bash)\n  \
+                  bash: eval \"$(vx completion bash)\"\n  \
                   zsh:  source <(vx completion zsh)\n  \
                   fish: vx completion fish | source\n  \
                   powershell: vx completion powershell | Out-String | Invoke-Expression\n\n\
@@ -223,7 +404,7 @@ enum Shell {
 impl Shell {
     fn completer(self) -> &'static dyn EnvCompleter {
         match self {
-            Self::Bash => &Bash,
+            Self::Bash => &Joining,
             Self::Zsh => &Keeping,
             Self::Fish => &Fish,
             Self::Powershell => &Asking,
@@ -900,11 +1081,15 @@ fn offered(thing: Thing, typed: &str, before: &str, after: &str) -> Vec<Completi
         .collect()
 }
 
+/// The words that fit what is typed, each after `before`. One that holds a control character is never offered: a shell
+/// would take a newline in it for the end of the line, the separator between answers for two answers.
 fn plain(words: BTreeSet<String>, typed: &str, before: &str) -> Vec<CompletionCandidate> {
     words
         .into_iter()
         .filter(|word| word.starts_with(typed))
-        .map(|word| CompletionCandidate::new(format!("{before}{word}")))
+        .map(|word| format!("{before}{word}"))
+        .filter(|word| !word.chars().any(char::is_control))
+        .map(CompletionCandidate::new)
         .collect()
 }
 

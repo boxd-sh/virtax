@@ -466,7 +466,7 @@ async fn a_session_that_ends_after_the_next_attaches_leaves_the_next_ones_socket
     let worker = server.talk().await;
     let answering = tokio::spawn(answer_everything(worker, 1 << 20));
     let volume = "disk-next";
-    virtax_storage::socket_removed_after(volume, Duration::from_millis(600));
+    let held = virtax_storage::removal_held::before_removal(volume);
     let socket = virtax_storage::vhost_socket(&server.blocks(), &volume.into());
     let mut first = helper("helper_attach_then_exec")
         .env(ATTACH_BLOCKS, server.blocks())
@@ -481,10 +481,17 @@ async fn a_session_that_ends_after_the_next_attaches_leaves_the_next_ones_socket
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     // The first vmm dies; its session ends, and waits before it removes its
-    // socket. The next attaches meanwhile, at the same path.
+    // socket. The next attaches meanwhile, at the same path; then the first
+    // goes on past its removal.
     first.kill().expect("the first vmm is killed");
     let _ = first.wait();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let reached = tokio::task::spawn_blocking({
+        let held = std::sync::Arc::clone(&held);
+        move || held.reached(PATIENCE)
+    })
+    .await
+    .expect("the wait for the first session's end");
+    assert!(reached, "the first vmm's session ends, within {PATIENCE:?}");
     server
         .storage()
         .attach(AttachRequest {
@@ -494,7 +501,17 @@ async fn a_session_that_ends_after_the_next_attaches_leaves_the_next_ones_socket
         })
         .await
         .expect("the next vmm attaches");
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    held.go();
+    let done = tokio::task::spawn_blocking({
+        let held = std::sync::Arc::clone(&held);
+        move || held.done(PATIENCE)
+    })
+    .await
+    .expect("the wait for the first session's removal");
+    assert!(
+        done,
+        "the first vmm's session goes past its removal, within {PATIENCE:?}"
+    );
     assert!(
         socket.exists(),
         "the next vmm's socket is where it connects"

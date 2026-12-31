@@ -45,8 +45,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Remove it, and its disk with it.
-    client.machine(&machine).stop().force().wait().await?;
+    // Stop it, and once it has stopped remove it, and its disk with it.
+    match client.machine(&machine).stop().force().wait().await? {
+        Arrival::Arrived(_) => {}
+        other => return Err(format!("the machine did not stop: {other:?}").into()),
+    }
     client.machine(&machine).remove().disks(RemoveDisks::All).await?;
     Ok(())
 }

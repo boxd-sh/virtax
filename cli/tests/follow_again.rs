@@ -18,6 +18,22 @@ use virtax_machine::proto as model;
 static LEADERSHIPS: AtomicUsize = AtomicUsize::new(0);
 static LOGS: Mutex<Vec<Option<u32>>> = Mutex::new(Vec::new());
 static READIES: AtomicUsize = AtomicUsize::new(0);
+static SLOW: AtomicUsize = AtomicUsize::new(0);
+static SLOW_TAILS: Mutex<Vec<Option<u32>>> = Mutex::new(Vec::new());
+/// When each follow of a log was asked, by machine.
+static ASKED_AT: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
+
+/// The time between the first two asks for `machine`'s log.
+fn between_asks(machine: &str) -> Duration {
+    let asked: Vec<std::time::Instant> = ASKED_AT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(of, _)| of == machine)
+        .map(|(_, at)| *at)
+        .collect();
+    asked[1] - asked[0]
+}
 
 #[derive(Clone)]
 struct Fake {
@@ -53,17 +69,39 @@ impl i::inside_server::Inside for Fake {
         &self,
         request: Request<i::LogsRequest>,
     ) -> Result<Response<BoxStream<i::Line>>, Status> {
-        let tail = request.into_inner().tail;
+        let request = request.into_inner();
+        ASKED_AT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((request.machine.clone(), std::time::Instant::now()));
+        let line = |text: &str| i::Line {
+            line: text.to_owned(),
+            ..Default::default()
+        };
+        if request.machine == "m-slow" {
+            SLOW_TAILS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(request.tail);
+            // A follower too slow for the log: init tells it how many lines it missed.
+            let told: Vec<Result<i::Line, Status>> = match SLOW.fetch_add(1, Ordering::SeqCst) {
+                0 => vec![
+                    Ok(line("before it fell behind")),
+                    Err(Status::data_loss(
+                        "7 lines were written and no longer kept before this follow read them",
+                    )),
+                ],
+                _ => vec![Ok(line("after it fell behind"))],
+            };
+            return Ok(Response::new(Box::pin(tokio_stream::iter(told))));
+        }
+        let tail = request.tail;
         let n = {
             let mut asked = LOGS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             asked.push(tail);
             asked.len()
-        };
-        let line = |text: &str| i::Line {
-            line: text.to_owned(),
-            ..Default::default()
         };
         let told = if n == 1 {
             vec![line("before the restart")]
@@ -124,7 +162,19 @@ fn vx(api: Ipv4Addr, words: &[&str]) -> tokio::process::Command {
 
 /// Runs vx until it has written `count` lines, then ends it.
 async fn lines(api: Ipv4Addr, words: &[&str], count: usize) -> Vec<String> {
+    lines_and_said(api, words, count).await.0
+}
+
+/// Runs vx until it has written `count` lines, then ends it: those lines, and
+/// what it said on standard error.
+async fn lines_and_said(api: Ipv4Addr, words: &[&str], count: usize) -> (Vec<String>, String) {
     let mut child = vx(api, words).spawn().expect("vx runs");
+    let mut said = child.stderr.take().expect("stderr");
+    let saying = tokio::spawn(async move {
+        let mut text = String::new();
+        let _ = tokio::io::AsyncReadExt::read_to_string(&mut said, &mut text).await;
+        text
+    });
     let mut out = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
     let mut seen = Vec::new();
     let read = async {
@@ -137,7 +187,7 @@ async fn lines(api: Ipv4Addr, words: &[&str], count: usize) -> Vec<String> {
     };
     let _ = tokio::time::timeout(Duration::from_secs(20), read).await;
     let _ = child.kill().await;
-    seen
+    (seen, saying.await.unwrap_or_default())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -159,18 +209,60 @@ async fn the_leader_is_followed_again_when_its_stream_ends() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_followed_log_goes_on_from_now_when_its_stream_ends() {
     let api = serve(2).await;
-    let seen = lines(
+    let (seen, said) = lines_and_said(
         api,
         &["machine", "logs", "m-1", "--follow", "--tail", "5"],
         2,
     )
     .await;
     assert_eq!(seen, ["before the restart", "after the restart"]);
+    assert!(
+        between_asks("m-1") >= Duration::from_millis(190),
+        "a broken follow waits before it follows again: {:?}",
+        between_asks("m-1")
+    );
+    assert!(
+        said.contains("what is written until it goes on again is not shown"),
+        "the gap is not said: {said:?}"
+    );
     let asked = LOGS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     assert_eq!(asked[..2], [Some(5), Some(0)]);
+}
+
+/// A follower too slow for the log is told how many lines it missed, on
+/// standard error, and the log goes on (public 3176).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_followed_log_too_slow_for_the_machine_says_how_many_lines_it_missed() {
+    let api = serve(4).await;
+    let (seen, said) = lines_and_said(api, &["machine", "logs", "m-slow", "--follow"], 2).await;
+    assert_eq!(seen, ["before it fell behind", "after it fell behind"]);
+    assert!(
+        said.contains(
+            "the log was followed too slowly: at least 7 lines were written and no longer kept"
+        ),
+        "the lines missed are not said: {said:?}"
+    );
+    assert!(
+        said.contains("it goes on from the first line the machine still keeps"),
+        "where it goes on is not said: {said:?}"
+    );
+    let asked = SLOW_TAILS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        asked[..2],
+        [None, None],
+        "followed again from the first line still kept, not from now"
+    );
+    assert!(
+        between_asks("m-slow") < Duration::from_millis(150),
+        "followed again at once, not after the wait for a broken connection: {:?}",
+        between_asks("m-slow")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

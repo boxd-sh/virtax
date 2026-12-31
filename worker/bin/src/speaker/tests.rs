@@ -11,8 +11,8 @@ use virtax_fabric::service::proto;
 use virtax_fabric::service::proto::speaker_server::{Speaker, SpeakerServer};
 
 use super::{
-    Early, Evpn, HELD, Network, Said, Sessions, Step, Told, early_stays, held_already, holds,
-    in_order, steps, unanswered, wanted,
+    Carrying, Early, Evpn, HELD, Network, Said, Sessions, Step, Told, early_stays, held_already,
+    holds, in_order, reported, steps, unanswered, wanted,
 };
 
 fn network(vni: u32, nets: &[Ipv4Addr]) -> Network {
@@ -875,4 +875,65 @@ async fn a_net_the_speaker_refuses_as_outside_its_range_is_left_out_until_the_ra
     stop.cancel();
     telling.await.unwrap();
     serving.end().await;
+}
+
+/// A worker whose kernel refused the programs for nets of connected networks
+/// reports no session up on any link of its endpoint, though the speaker says
+/// both are up: so the cluster places no machine of a connected network on
+/// it. A worker that took them reports the sessions as the speaker says.
+#[test]
+fn a_worker_without_the_programs_for_connected_networks_reports_no_session_up_and_is_given_none_of_their_machines()
+ {
+    let configured = toml::from_str::<virtax_cluster::configuration::EvpnSaid>(
+        "as = 65001\nendpoint = \"192.0.2.50\"\nlinks = [\"l1\", \"l2\"]\n",
+    )
+    .unwrap()
+    .endpoint("10.0.0.2", "10.64.0.0/10")
+    .unwrap();
+    let link = |name: &str, up: bool| virtax_cluster::proto::LinkSeen {
+        link: String::from(name),
+        up,
+    };
+    let said = Said {
+        endpoint: Some(virtax_cluster::proto::EndpointSeen {
+            r#as: 65001,
+            endpoint: String::from("192.0.2.50"),
+            links: vec![link("l2", true), link("l1", true)],
+        }),
+        networks: vec![virtax_cluster::proto::NetworkSeen {
+            network: String::from("n"),
+            learned: 3,
+            announced: 1,
+        }],
+    };
+    let member = |carrying| {
+        let (endpoint, networks) = reported(Some(&said), &configured, carrying);
+        (
+            virtax_cluster::proto::Member {
+                endpoint,
+                ..Default::default()
+            },
+            networks,
+        )
+    };
+    let (alone, networks) = member(Carrying::OwnAlone);
+    assert_eq!(
+        alone
+            .endpoint
+            .as_ref()
+            .unwrap()
+            .links
+            .iter()
+            .map(|link| (link.link.as_str(), link.up))
+            .collect::<Vec<_>>(),
+        [("l1", false), ("l2", false)],
+        "no session up, the links in the configuration's order"
+    );
+    assert_eq!(
+        networks, said.networks,
+        "what the speaker learned, as it says"
+    );
+    assert!(!virtax_cluster::apply::fabric::session_up(&alone));
+    let (connected, _) = member(Carrying::Connected);
+    assert!(virtax_cluster::apply::fabric::session_up(&connected));
 }

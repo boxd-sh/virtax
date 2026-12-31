@@ -1,0 +1,312 @@
+#!/bin/bash
+# What a tap's root qdisc does to bulk between machines, the root's kernel memory and the reordering that tun's
+# queue choice can make (issue 3149): the same runs under each root, taking turns. Run it from a host outside the
+# cluster, as a caller (vx), with ssh and sudo -n to the two workers: there it reads counters, and changes the root
+# of its own machines' taps alone, setting each back as it found it.
+#
+# Machines of its own (labelled ROOTS_LABEL, image ROOTS_IMAGE with iperf3 and python3), each with ROOTS_CPUS (2)
+# vCPUs, on a network of its own: tr-s on worker A, the server; tr-a on A (same worker) and tr-x on B (across), the
+# clients. Each machine's tap is found as the tap that is new on its worker once it runs.
+#
+# For each of ROOTS_ROUNDS (3) rounds, each root of ROOTS_ROOTS ("mq pfifo noqueue") in turn, the order turned by
+# one each round, is put on the three taps (mq: `tc qdisc replace dev TAP root mq`, its children the host's
+# default; pfifo: `root pfifo limit 1000`; noqueue: `root noqueue`). Then, for each path (same, across), each
+# direction (fwd: the client sends to tr-s; rev: tr-s sends to the client), each number of connections of
+# ROOTS_FLOWS ("1 32") and each receiver (free: the receiving iperf3 may run on any vCPU; pinned: it is held on
+# vCPU 0), one iperf3 run of ROOTS_SECONDS (10), its first ROOTS_OMIT (1) left out. Around each run it reads:
+#   - in the receiving machine: TcpExt TCPOFOQueue (segments that came out of order);
+#   - in the sending machine: TcpExt TCPDSACKRecv and TCPDSACKOfoRecv, and Tcp RetransSegs against OutSegs;
+#   - on both workers: the three taps' tx_dropped (waited for the vmm and dropped) and rx_dropped, their root's
+#     drops (tc -s), and the per-processor backlogs' drops (softnet_stat).
+#   - on both workers: the packet programs' drops, from the worker's log lines "dropped packets since the last
+#     look" written from the run's start to ROOTS_SETTLE (6) s after its end (the worker says them every 5 s, the
+#     whole host's, by reason), summed, each line kept in OUT/program-drops.txt.
+# Once per root and round, on each worker: SUnreclaim (/proc/meminfo), read after the root is put.
+#
+# Then the roots' kernel memory: ROOTS_SPARES (30) machines of one vCPU on A, of its own label and doing nothing
+# (tr-m1 ...), each tap found as above. For ROOTS_TURNS (3) turns, each root in turn is put on all of their taps, and
+# A's SUnreclaim is read 3 s after: OUT/memory-spares.tsv, a line per turn and root, and per root the median and its
+# difference from mq's against the number of taps (kB a tap). A's default qdisc (net.core.default_qdisc) and the
+# kind of one spare tap's children under mq are said beside it, since mq's figure is theirs.
+#
+# One line per run in OUT/runs.tsv:
+#   round root path dir flows receiver mbit_s retrans_pct ofo dsack dsack_ofo tap_tx_drop tap_rx_drop root_drop softnet
+#   programs_drop
+# and, per root, path, direction, connections and receiver, the median of the rounds with their spread (max - min
+# against the median) in OUT/summary.tsv. Nothing is judged: it measures.
+#
+# usage: tap-roots A B OUT       (A and B: the two workers, as vx names them)
+# needs: vx (or VX=...), jq, ssh with sudo -n to both workers (JUDGE_SSH="NAME=user@host ..." where the names differ);
+# ROOTS_IMAGE (required), ROOTS_LABEL (virtax.test=tap-roots), ROOTS_CPUS (2), ROOTS_ROUNDS (3), ROOTS_ROOTS,
+# ROOTS_FLOWS, ROOTS_SECONDS (10), ROOTS_OMIT (1), ROOTS_SETTLE (6), ROOTS_SPARES (30; 0: no memory part),
+# ROOTS_TURNS (3), ROOTS_KEEP=1 keeps the machines. It refuses to start beside
+# machines it did not make (alone.sh); what is labelled virtax.beside=yes is not counted, and never touched.
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+[ $# -eq 3 ] || { echo "usage: tap-roots A B OUT" >&2; exit 2; }
+a=$1 b=$2 out=$3
+vx=${VX:-vx}
+image=${ROOTS_IMAGE:?ROOTS_IMAGE names an image with iperf3 and python3}
+label=${ROOTS_LABEL:-virtax.test=tap-roots}
+cpus=${ROOTS_CPUS:-2}
+rounds=${ROOTS_ROUNDS:-3}
+read -ra roots <<<"${ROOTS_ROOTS:-mq pfifo noqueue}"
+read -ra flows <<<"${ROOTS_FLOWS:-1 32}"
+seconds=${ROOTS_SECONDS:-10}
+omit=${ROOTS_OMIT:-1}
+settle=${ROOTS_SETTLE:-6}
+spares=${ROOTS_SPARES:-30}
+turns=${ROOTS_TURNS:-3}
+mkdir -p "$out" || exit 2
+state=$(mktemp -d /tmp/tap-roots.XXXXXX)
+
+say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$out/run.log" >&2; }
+json() { "$vx" --json "$@"; }
+ssh_to() {
+    local pair
+    for pair in ${JUDGE_SSH:-}; do
+        [ "${pair%%=*}" = "$1" ] && { echo "${pair#*=}"; return; }
+    done
+    echo "$1"
+}
+on_host() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "$2" </dev/null; }
+id_of() { cat "$state/$1.id"; }
+inside() { "$vx" machine exec --no-terminal --timeout "${T:-120s}" "$(id_of "$1")" -- "${@:2}" 2>>"$out/inside.err"; }
+made() { echo "$1 $2" >>"$state/made"; }
+taps_of() { on_host "$1" 'for f in /sys/class/net/*/tun_flags; do f=${f%/tun_flags}; echo "${f##*/}"; done' 2>/dev/null | sort; }
+worker_of() { case $1 in tr-x) echo "$b" ;; *) echo "$a" ;; esac; }
+# Where WORKER's log is, as its unit names its config: sets log on the worker.
+worker_log_of() { echo "config=\$(systemctl show -p ExecStart virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); log=\$(dirname \"\$config\")/worker.log"; }
+# How long each worker's log is now: "worker bytes" a line.
+log_marks() {
+    local w
+    for w in "$a" "$b"; do echo "$w $(on_host "$w" "$(worker_log_of "$w"); sudo -n stat -c %s \"\$log\"" 2>/dev/null || echo 0)"; done
+}
+# The packet programs' drops both workers said after MARKS: the sum of their counts; the lines into program-drops.txt.
+program_drops() { # MARKS HEAD
+    local w mark
+    for w in "$a" "$b"; do
+        mark=$(awk -v n="$w" '$1 == n { print $2 + 0 }' <<<"$1")
+        on_host "$w" "$(worker_log_of "$w"); [ -n \"\$config\" ] && sudo -n tail -c +$((${mark:-0} + 1)) \"\$log\" | head -c 16777216 | grep -a 'dropped packets since the last look'" 2>/dev/null |
+            sed -E 's/\x1b\[[0-9;]*m//g' | awk -v w="$w" -v head="$2" '{ print head, w, $0 }'
+    done | tee -a "$out/program-drops.txt" | awk '{ if (match($0, /drops=[^ ]+( [^ =]+=[0-9]+)*/)) { n = split(substr($0, RSTART + 6, RLENGTH - 6), p, " ")
+        for (i = 1; i <= n; i++) { k = p[i]; sub(/.*=/, "", k); s += k } } } END { print s + 0 }'
+}
+
+# The roots as found, put back at the end: "worker tap root-line".
+restore() {
+    local worker tap kind
+    [ -s "$state/found" ] || return 0
+    while read -r worker tap kind <&3; do
+        case $kind in
+        mq) on_host "$worker" "sudo -n tc qdisc replace dev $tap root mq" ;;
+        noqueue) on_host "$worker" "sudo -n tc qdisc replace dev $tap root noqueue" ;;
+        *) say "the root of $tap on $worker was $kind, which this try does not put back: put it back by hand" ;;
+        esac
+    done 3<"$state/found"
+}
+
+cleanup() {
+    local kind id
+    restore
+    if [ "${ROOTS_KEEP:-0}" = 1 ]; then
+        say "kept: $(tr '\n' ' ' <"$state/made" 2>/dev/null)"
+        return
+    fi
+    [ -s "$state/made" ] || return 0
+    while read -r kind id <&3; do
+        case $kind in
+        machine) "$vx" machine stop "$id" --force --wait >/dev/null 2>&1; "$vx" machine remove "$id" >/dev/null 2>&1 ;;
+        disk) sleep 2; "$vx" disk remove "$id" >/dev/null 2>&1 ;;
+        network) for _ in 1 2 3 4 5 6; do "$vx" network remove "$id" >/dev/null 2>&1 && break; sleep 5; done ;;
+        esac
+    done 3< <(tac "$state/made")
+    say "removed what it made: $(wc -l <"$state/made") things"
+}
+
+# Makes NAME on WORKER and finds its tap; its iperf3 servers: 5201 free, 5202 held on vCPU 0.
+make_machine() {
+    local name=$1 on=$2 disk answer before after tap until
+    before=$(taps_of "$on")
+    disk=$(json disk copy --name "$name-disk" --label "$label" "$base" | jq -r '.id // empty')
+    [ -n "$disk" ] || { say "$name: no copy of the image disk"; return 1; }
+    made disk "$disk"
+    "$vx" disk wait "$disk" >/dev/null || { say "$name: its disk is not ready"; return 1; }
+    answer=$(json machine create --name "$name" --label "$label" --on "$on" --cpus "$cpus" --memory 2G \
+        --net "eth0=$net" --command sh --command=-c \
+        --command 'iperf3 -s -D -p 5201; python3 -c "import os; os.sched_setaffinity(0, {0}); os.execvp(\"iperf3\", [\"iperf3\", \"-s\", \"-D\", \"-p\", \"5202\"])"; exec sleep infinity' \
+        "$disk" 2>&1)
+    jq -e .id <<<"$answer" >/dev/null 2>&1 || { say "$name: not made: $(tr '\n' ' ' <<<"$answer" | cut -c1-300)"; return 1; }
+    jq -r .id <<<"$answer" >"$state/$name.id"
+    made machine "$(id_of "$name")"
+    until=$((SECONDS + 600))
+    until T=10s inside "$name" sh -c 'nc -z -w 2 127.0.0.1 5201 && nc -z -w 2 127.0.0.1 5202' >/dev/null 2>&1; do
+        [ $SECONDS -lt $until ] || { say "$name: its servers do not answer"; return 1; }
+        sleep 3
+    done
+    after=$(taps_of "$on")
+    tap=$(comm -13 <(echo "$before") <(echo "$after"))
+    [ "$(grep -c . <<<"$tap")" = 1 ] || { say "$name: not one new tap on $on: '$(tr '\n' ' ' <<<"$tap")'"; return 1; }
+    echo "$tap" >"$state/$name.tap"
+    json machine get "$(id_of "$name")" | jq -r '[.shape.devices[]? | select(.kind == "net") | .address // empty][0]' >"$state/$name.address"
+    echo "$on $tap $(on_host "$on" "tc qdisc show dev $tap root" | awk '{ print $2; exit }')" >>"$state/found"
+    say "$name on $on: tap $tap, address $(cat "$state/$name.address"), root $(tail -1 "$state/found" | cut -d' ' -f3)"
+}
+
+put_root() { # ROOT
+    local name worker tap line
+    for name in tr-s tr-a tr-x; do
+        worker=$(worker_of "$name") tap=$(cat "$state/$name.tap")
+        case $1 in
+        mq) line="root mq" ;;
+        pfifo) line="root pfifo limit 1000" ;;
+        noqueue) line="root noqueue" ;;
+        *) say "no such root: $1"; return 1 ;;
+        esac
+        on_host "$worker" "sudo -n tc qdisc replace dev $tap $line" 2>>"$out/tc.err" ||
+            { say "$tap on $worker: the root $1 is refused: $(tail -1 "$out/tc.err")"; return 1; }
+    done
+}
+
+# MACHINE's TcpExt TCPOFOQueue, TCPDSACKRecv and TCPDSACKOfoRecv, then Tcp RetransSegs and OutSegs, on one line.
+counters_in() {
+    inside "$1" awk '
+        /^TcpExt:/ { if (!h) { for (i = 2; i <= NF; i++) n[i] = $i; h = 1 } else for (i = 2; i <= NF; i++) v[n[i]] = $i }
+        /^Tcp:/ { if (!t) t = 1; else { r = $13; o = $12 } }
+        END { printf "%s %s %s %s %s\n", v["TCPOFOQueue"] + 0, v["TCPDSACKRecv"] + 0, v["TCPDSACKOfoRecv"] + 0, r + 0, o + 0 }' \
+        /proc/net/netstat /proc/net/snmp
+}
+
+# The three taps' tx_dropped and rx_dropped, their roots' drops, and the backlogs' drops, summed over both workers.
+host_counters() {
+    local worker name taps
+    for worker in "$a" "$b"; do
+        taps=""
+        for name in tr-s tr-a tr-x; do [ "$(worker_of "$name")" = "$worker" ] && taps="$taps $(cat "$state/$name.tap")"; done
+        on_host "$worker" "for t in $taps; do q=\$(tc -s qdisc show dev \$t root | sed -n 's/.*(dropped \([0-9]*\),.*/\1/p' | head -1)
+            echo \$(cat /sys/class/net/\$t/statistics/tx_dropped) \$(cat /sys/class/net/\$t/statistics/rx_dropped) \${q:-0} 0; done
+            n=0; while read -r _ d _; do n=\$((n + 0x\$d)); done </proc/net/softnet_stat; echo 0 0 0 \$n"
+    done | awk '{ for (i = 1; i <= 4; i++) s[i] += $i } END { printf "%d %d %d %d\n", s[1], s[2], s[3], s[4] }'
+}
+
+memory() { # ROUND ROOT
+    local worker
+    for worker in "$a" "$b"; do
+        echo "$1 $2 $worker $(on_host "$worker" "awk '/^SUnreclaim:/ { print \$2 }' /proc/meminfo") kB" >>"$out/memory.tsv"
+    done
+}
+
+one_run() { # ROUND ROOT PATH DIR FLOWS RECEIVER
+    local client sender receiver port line mbps r0 r1 s0 s1 h0 h1 marks programs
+    client=$([ "$3" = same ] && echo tr-a || echo tr-x)
+    port=$([ "$6" = pinned ] && echo 5202 || echo 5201)
+    if [ "$4" = fwd ]; then sender=$client receiver=tr-s; else sender=tr-s receiver=$client; fi
+    r0=$(counters_in "$receiver") s0=$(counters_in "$sender") h0=$(host_counters) marks=$(log_marks)
+    if [ "$4" = rev ] && [ "$6" = pinned ]; then
+        # Reverse: the client receives, so the client's own iperf3 is held on vCPU 0.
+        line=$(T=$((seconds + 60))s inside "$client" python3 -c 'import os, sys; os.sched_setaffinity(0, {0}); os.execvp("iperf3", sys.argv[1:])' \
+            iperf3 -c "$(cat "$state/tr-s.address")" -p 5201 -J -t "$seconds" -O "$omit" -P "$5" -R)
+    else
+        local reverse=()
+        [ "$4" = rev ] && reverse=(-R)
+        line=$(T=$((seconds + 60))s inside "$client" iperf3 -c "$(cat "$state/tr-s.address")" -p "$port" -J -t "$seconds" -O "$omit" -P "$5" "${reverse[@]}")
+    fi
+    r1=$(counters_in "$receiver") s1=$(counters_in "$sender") h1=$(host_counters)
+    sleep "$settle"
+    programs=$(program_drops "$marks" "$*")
+    mbps=$(jq -r '.end.sum_received.bits_per_second // empty' <<<"$line" 2>/dev/null)
+    [ -n "$mbps" ] || { say "run $*: iperf3 gave no figure"; echo "$*	-" >>"$out/runs.tsv"; return; }
+    awk -v head="$*" -v mbps="$mbps" -v programs="$programs" -v r0="$r0" -v r1="$r1" -v s0="$s0" -v s1="$s1" -v h0="$h0" -v h1="$h1" 'BEGIN {
+        split(r0, a, " "); split(r1, b, " "); split(s0, c, " "); split(s1, d, " "); split(h0, e, " "); split(h1, f, " ")
+        out = d[5] - c[5]; re = d[4] - c[4]
+        gsub(" ", "\t", head)
+        printf "%s\t%.0f\t%.3f\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", head, mbps / 1e6, (out > 0 ? 100 * re / out : 0),
+            b[1] - a[1], d[2] - c[2], d[3] - c[3], f[1] - e[1], f[2] - e[2], f[3] - e[3], f[4] - e[4], programs }' >>"$out/runs.tsv"
+}
+
+trap 'cleanup; rm -rf "$state"' EXIT
+trap 'exit 143' TERM INT
+. "$here/alone.sh"
+alone_or_refuse tap-roots --mine "$label" "$vx" --json machine list
+for host in "$a" "$b"; do
+    on_host "$host" 'sudo -n true' 2>/dev/null || { say "ssh $(ssh_to "$host") with sudo -n does not work (JUDGE_SSH)"; exit 2; }
+done
+say "tap-roots: server on $a, clients on $a and $b; roots ${roots[*]}; flows ${flows[*]}; $rounds rounds of $seconds s; beside: ${alone_beside:-none}"
+
+net=$(json network create --name tr-net --label "$label" | jq -r '.id // empty')
+[ -n "$net" ] && made network "$net"
+base=$(json disk from-image "$image" --name tr-image --label "$label" | jq -r '.id // empty')
+[ -n "$base" ] && made disk "$base"
+[ -n "$net" ] && [ -n "$base" ] && "$vx" disk wait "$base" >/dev/null || { say "the network or the image disk is not made"; exit 1; }
+make_machine tr-s "$a" && make_machine tr-a "$a" && make_machine tr-x "$b" || exit 1
+
+printf 'round\troot\tpath\tdir\tflows\treceiver\tmbit_s\tretrans_pct\tofo\tdsack\tdsack_ofo\ttap_tx_drop\ttap_rx_drop\troot_drop\tsoftnet\tprograms_drop\n' >"$out/runs.tsv"
+for round in $(seq 1 "$rounds"); do
+    for k in $(seq 0 $((${#roots[@]} - 1))); do
+        root=${roots[$(((k + round - 1) % ${#roots[@]}))]}
+        put_root "$root" || exit 1
+        memory "$round" "$root"
+        say "round $round: root $root"
+        for path in same across; do
+            for dir in fwd rev; do
+                for n in "${flows[@]}"; do
+                    for receiver in free pinned; do
+                        one_run "$round" "$root" "$path" "$dir" "$n" "$receiver"
+                    done
+                done
+            done
+        done
+    done
+done
+
+# The median of the rounds, with the spread, per root, path, direction, connections and receiver.
+awk -F '\t' 'NR > 1 && $7 != "" { k = $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6; for (i = 7; i <= 16; i++) v[k, i] = v[k, i] " " $i; keys[k] = 1 }
+    function med(s,   x, n, i, j, t) { n = split(s, x, " "); for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (x[j] + 0 < x[i] + 0) { t = x[i]; x[i] = x[j]; x[j] = t }
+        lo = x[1]; hi = x[n]; return n % 2 ? x[(n + 1) / 2] : (x[n / 2] + x[n / 2 + 1]) / 2 }
+    END { for (k in keys) { m = med(v[k, 7]); line = k "\t" m "\t" (m > 0 ? sprintf("%.1f", 100 * (hi - lo) / m) : "-")
+            for (i = 8; i <= 16; i++) line = line "\t" med(v[k, i]); print line } }' "$out/runs.tsv" | sort >"$state/summary"
+{ printf 'root\tpath\tdir\tflows\treceiver\tmbit_s\tspread_pct\tretrans_pct\tofo\tdsack\tdsack_ofo\ttap_tx_drop\ttap_rx_drop\troot_drop\tsoftnet\tprograms_drop\n'; cat "$state/summary"; } >"$out/summary.tsv"
+
+# The roots' kernel memory, on spare taps of A.
+if [ "$spares" -gt 0 ]; then
+    before=$(taps_of "$a")
+    for n in $(seq 1 "$spares"); do
+        disk=$(json disk copy --name "tr-m$n-disk" --label "$label" "$base" | jq -r '.id // empty')
+        [ -n "$disk" ] || { say "tr-m$n: no copy of the image disk"; exit 1; }
+        made disk "$disk"
+        answer=$(json machine create --name "tr-m$n" --label "$label" --on "$a" --cpus 1 --memory 512M \
+            --net "eth0=$net" --command sleep --command infinity "$disk" 2>&1)
+        jq -e .id <<<"$answer" >/dev/null 2>&1 || { say "tr-m$n: not made: $(tr '\n' ' ' <<<"$answer" | cut -c1-300)"; exit 1; }
+        made machine "$(jq -r .id <<<"$answer")"
+    done
+    until=$((SECONDS + 900))
+    while :; do
+        spare_taps=$(comm -13 <(echo "$before") <(taps_of "$a"))
+        [ "$(grep -c . <<<"$spare_taps")" -ge "$spares" ] && break
+        [ $SECONDS -lt $until ] || { say "only $(grep -c . <<<"$spare_taps") of $spares spare taps on $a"; exit 1; }
+        sleep 5
+    done
+    for tap in $spare_taps; do echo "$a $tap $(on_host "$a" "tc qdisc show dev $tap root" | awk '{ print $2; exit }')" >>"$state/found"; done
+    say "memory: $spares spare taps on $a; default qdisc $(on_host "$a" 'sysctl -n net.core.default_qdisc')"
+    printf 'turn\troot\tsunreclaim_kb\n' >"$out/memory-spares.tsv"
+    for turn in $(seq 1 "$turns"); do
+        for k in $(seq 0 $((${#roots[@]} - 1))); do
+            root=${roots[$(((k + turn - 1) % ${#roots[@]}))]}
+            case $root in mq) line="root mq" ;; pfifo) line="root pfifo limit 1000" ;; noqueue) line="root noqueue" ;; esac
+            on_host "$a" "for t in $(tr '\n' ' ' <<<"$spare_taps"); do sudo -n tc qdisc replace dev \$t $line || exit 1; done" 2>>"$out/tc.err" ||
+                { say "memory: the root $root is refused on a spare tap: $(tail -1 "$out/tc.err")"; exit 1; }
+            [ "$root" = mq ] && [ ! -s "$state/children" ] &&
+                on_host "$a" "tc qdisc show dev $(head -1 <<<"$spare_taps")" | awk '$NF != "root" && $2 != "mq" { k[$2]++ } END { for (x in k) printf "%s x%d ", x, k[x] }' >"$state/children"
+            sleep 3
+            printf '%s\t%s\t%s\n' "$turn" "$root" "$(on_host "$a" "awk '/^SUnreclaim:/ { print \$2 }' /proc/meminfo")" >>"$out/memory-spares.tsv"
+        done
+    done
+    say "memory: mq's children on a spare tap: $(cat "$state/children" 2>/dev/null)"
+    awk -F '\t' -v n="$spares" 'NR > 1 { v[$2] = v[$2] " " $3 } END {
+        for (r in v) { k = split(v[r], x, " "); for (i = 1; i <= k; i++) for (j = i + 1; j <= k; j++) if (x[j] + 0 < x[i] + 0) { t = x[i]; x[i] = x[j]; x[j] = t }
+            m[r] = k % 2 ? x[(k + 1) / 2] : (x[k / 2] + x[k / 2 + 1]) / 2 }
+        for (r in m) printf "median %s %d kB; against mq %+.0f kB a tap\n", r, m[r], ("mq" in m) ? (m[r] - m["mq"]) / n : 0 }' \
+        "$out/memory-spares.tsv" | sort | tee -a "$out/memory-spares.tsv" | while read -r said; do say "memory: $said"; done
+fi
+say "done: $out/runs.tsv, $out/summary.tsv, $out/memory.tsv, $out/memory-spares.tsv"

@@ -1032,18 +1032,23 @@ fn the_fabrics_tunnel_carries_both_ways_whatever_the_hosts_check_of_the_way_back
                     tunnel.trim()
                 );
                 let out = udp_frame((CONNECTED, 4444), (BEYOND, 7777), b"out");
-                assert!(
-                    heard_at(
-                        &world.far,
-                        (FAR, maps::VXLAN_PORT),
-                        Duration::from_secs(2),
-                        || {
-                            std::io::Write::write_all(&mut &machine, &out)
-                                .expect("the machine sends");
-                        }
-                    )
-                    .is_some(),
-                    "the far endpoint hears the machine by l{link} with all at {all}"
+                let heard = heard_at(
+                    &world.far,
+                    (FAR, maps::VXLAN_PORT),
+                    Duration::from_secs(2),
+                    || {
+                        std::io::Write::write_all(&mut &machine, &out).expect("the machine sends");
+                    },
+                );
+                let Some((wrapped, _, _)) = heard else {
+                    panic!("the far endpoint hears the machine by l{link} with all at {all}");
+                };
+                // After the 8 bytes of VXLAN's header, the frame the machine
+                // sent, to the way's router from this endpoint's.
+                assert_eq!(
+                    (wrapped.get(8..14), wrapped.get(14..20)),
+                    (Some(&FAR_ROUTER[..]), Some(&ROUTER[..])),
+                    "the wrapped frame's hardware addresses by l{link} with all at {all}"
                 );
             }
             assert_eq!(

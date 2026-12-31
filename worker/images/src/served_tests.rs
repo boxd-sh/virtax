@@ -48,6 +48,46 @@ pub(crate) fn a_tar() -> Vec<u8> {
     a_tar_of(b"hi")
 }
 
+/// A layer of `entries`, each a name and what it holds: a directory when
+/// the name ends with "/", else a file.
+pub(crate) fn a_tar_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    for (name, content) in entries {
+        let mut header = tar::Header::new_gnu();
+        if name.ends_with('/') {
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_mode(0o755);
+            header.set_size(0);
+        } else {
+            header.set_mode(0o644);
+            header.set_size(content.len() as u64);
+        }
+        header.set_cksum();
+        tar.append_data(&mut header, name, *content)
+            .expect("an entry");
+    }
+    tar.into_inner().expect("a tar")
+}
+
+/// An image whose base has /app with a file in it, whose next layer removes
+/// /app, and whose last makes it again with another file, as `RUN rm -rf
+/// /app` and `COPY . /app` do.
+pub(crate) fn an_app_removed_and_made_again() -> (ImageName, ImageDigest) {
+    served(
+        serde_json::json!({ "config": { "Cmd": ["/app/run"] } }),
+        vec![
+            Layer::tar(a_tar_with(&[
+                ("app/", b""),
+                ("app/old.conf", b"old"),
+                ("etc/", b""),
+                ("etc/kept", b"kept"),
+            ])),
+            Layer::tar(a_tar_with(&[(".wh.app", b"")])),
+            Layer::tar(a_tar_with(&[("app/", b""), ("app/new.conf", b"new")])),
+        ],
+    )
+}
+
 /// One layer as the manifest names it: its bytes, their media type, and the
 /// diff id the config gives it.
 #[derive(Clone)]
@@ -1256,4 +1296,23 @@ fn a_name_of_one_image_that_answers_a_head_is_not_fetched_again() {
         }
     );
     assert_eq!(serving.heard(), ["HEAD latest"]);
+}
+
+#[test]
+fn a_guest_service_s_files_hold_nothing_of_a_directory_a_layer_removes_and_a_later_one_makes_again()
+{
+    let (image, digest) = an_app_removed_and_made_again();
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let into = directory.path().join("files");
+    unpack(&image, &digest, None, &Reach::Operator, &into).expect("the files are unpacked");
+    let mut app: Vec<_> = std::fs::read_dir(into.join("app"))
+        .expect("/app is made again")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    app.sort();
+    assert_eq!(app, ["new.conf"]);
+    assert_eq!(
+        std::fs::read(into.join("etc/kept")).expect("the file beside"),
+        b"kept"
+    );
 }

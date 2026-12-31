@@ -437,6 +437,11 @@ struct Checkpoints {
     /// written, never dropped.
     held_back: bool,
     next_slot: u8,
+    /// For a test: checkpoint writes taken and not yet ended, a copy into
+    /// the other slot among them; the slot written next is known only once
+    /// none is.
+    #[cfg(feature = "testing")]
+    writing: u32,
     at: u64,
     replayed_from: u64,
     pending: Option<Snapshot>,
@@ -3772,6 +3777,10 @@ pub(super) fn checkpoint_turn(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: 
         match &held.pending {
             Some(snapshot) if snapshot.safe <= pushed && !soon => {
                 held.begun = Some(Instant::now());
+                #[cfg(feature = "testing")]
+                {
+                    held.writing += 1;
+                }
                 held.pending.take()
             }
             Some(_) | None => None,
@@ -3780,6 +3789,8 @@ pub(super) fn checkpoint_turn(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: 
     let Some(snapshot) = due else {
         return;
     };
+    #[cfg(feature = "testing")]
+    let _writing = Writing(layer);
     // Held back while a part that failed a sync is ahead of the push: said
     // once, at warn, and asked at every turn until the push has passed it.
     if let Some(failed) = failed_ahead(shared, layer) {
@@ -3859,11 +3870,17 @@ pub(super) fn copy_newest(shared: &Arc<Shared>, layer: &Arc<Layer>) {
             return;
         }
         held.begun = Some(Instant::now());
+        #[cfg(feature = "testing")]
+        {
+            held.writing += 1;
+        }
         held.copy.take()
     };
     let Some(snapshot) = snapshot else {
         return;
     };
+    #[cfg(feature = "testing")]
+    let _writing = Writing(layer);
     match write_checkpoint(shared, layer, &snapshot) {
         Ok(slot) => {
             tracing::debug!(layer = %layer.name, at = snapshot.end, slot, "the newest checkpoint is written into the other slot too");
@@ -5237,16 +5254,41 @@ fn slot_without_place(layer: &Layer) -> Option<u8> {
     (0..2u8).find(|slot| !held.places[usize::from(*slot)].contains_key(&0))
 }
 
+/// A checkpoint write taken, for a test: ended when this goes.
+#[cfg(feature = "testing")]
+struct Writing<'a>(&'a Layer);
+
+#[cfg(feature = "testing")]
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        self.0.checkpoints().writing -= 1;
+    }
+}
+
 /// Gives back the places of the checkpoint slot `layer` writes next, for a
 /// test of a layer of the build before: how many.
 #[cfg(feature = "testing")]
 pub(super) fn give_back_next_checkpoint_slot(shared: &Shared, layer: &Layer) -> usize {
-    let places: Vec<PoolPlace> = {
+    // Which slot is written next is known only between writes: given back
+    // while a checkpoint is written, or a copy into the other slot is
+    // still to come, it would be the slot that write fills, or the copy
+    // would take a new place for it, and the next slot would hold one.
+    let since = Instant::now();
+    let places: Vec<PoolPlace> = loop {
         let mut held = layer.checkpoints();
-        let slot = usize::from(held.next_slot);
-        std::mem::take(&mut held.places[slot])
-            .into_values()
-            .collect()
+        if held.writing == 0 && held.copy.is_none() {
+            let slot = usize::from(held.next_slot);
+            break std::mem::take(&mut held.places[slot])
+                .into_values()
+                .collect();
+        }
+        drop(held);
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "layer {}: a checkpoint is written or to be copied still after a minute: no slot is given back",
+            layer.name
+        );
+        std::thread::sleep(Duration::from_millis(2));
     };
     if !places.is_empty() {
         shared.tell(Told::GivenBack {

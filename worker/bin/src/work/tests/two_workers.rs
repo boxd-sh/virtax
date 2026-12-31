@@ -2212,8 +2212,8 @@ mod slowed {
             self.0.connected()
         }
 
-        fn directory(&self) -> crate::dns::Directory {
-            self.0.directory()
+        fn directory(&self, previous: &crate::dns::Directory) -> crate::dns::Directory {
+            self.0.directory(previous)
         }
 
         fn placed_at(&self, address: &str) -> Option<virtax_cluster::proto::Placed> {

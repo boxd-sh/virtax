@@ -26,6 +26,97 @@ use crate::words::{self, Inner, Services};
 pub const EXEC_FAILED: u8 = 125;
 pub const INTERRUPTED: u8 = 130;
 const CHUNK: usize = 64 * 1024;
+/// How long a listener that could not take a connection waits before it tries again, as the ingress node's and
+/// init's do.
+const TAKE_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// What a listener does once it could not take a connection.
+#[derive(Debug, PartialEq, Eq)]
+enum Untaken {
+    /// One connection was lost before it was taken, which consumed it: the next is taken at once.
+    Again,
+    /// Files or memory are short, or the failure is none known: the listener waits a moment, and says so when this is
+    /// not the failure said last.
+    Wait { say: bool },
+    /// The listener itself is gone: the listening ends, with this failure.
+    Ended,
+}
+
+/// Which failure a listener has said since it last took a connection, so that each is said once.
+#[derive(Default)]
+struct Taking {
+    said: Option<(Option<i32>, std::io::ErrorKind)>,
+}
+
+impl Taking {
+    fn taken(&mut self) {
+        self.said = None;
+    }
+
+    fn failed(&mut self, error: &std::io::Error) -> Untaken {
+        if listener_gone(error) {
+            return Untaken::Ended;
+        }
+        if lost_before_taken(error) {
+            return Untaken::Again;
+        }
+        let this = Some((error.raw_os_error(), error.kind()));
+        let say = self.said != this;
+        self.said = this;
+        Untaken::Wait { say }
+    }
+}
+
+/// A failure that means the listener itself is gone, so that no accept on it can ever succeed: its descriptor is
+/// closed or is no socket, or the socket no longer listens.
+fn listener_gone(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let gone = [
+        nix::libc::EBADF,
+        nix::libc::EINVAL,
+        nix::libc::ENOTSOCK,
+        nix::libc::EFAULT,
+    ];
+    // WSAEBADF, WSAEINVAL and WSAENOTSOCK.
+    #[cfg(windows)]
+    let gone = [10009, 10022, 10038];
+    error
+        .raw_os_error()
+        .is_some_and(|code| gone.contains(&code))
+}
+
+/// One pending connection's own failure, which accept hands over and which consumes that connection: no failure of
+/// the listener. On Linux accept also hands over the network errors of the connection it was taking, and a
+/// firewall's refusal of it (accept(2), "Error handling").
+fn lost_before_taken(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(nix::libc::EPROTO) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if error.raw_os_error().is_some_and(|code| {
+        [
+            nix::libc::ENETDOWN,
+            nix::libc::ENOPROTOOPT,
+            nix::libc::EHOSTDOWN,
+            nix::libc::ENONET,
+            nix::libc::EHOSTUNREACH,
+            nix::libc::EOPNOTSUPP,
+            nix::libc::ENETUNREACH,
+            nix::libc::EPERM,
+        ]
+        .contains(&code)
+    }) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::NetworkUnreachable
+    )
+}
 
 pub fn lost() -> Failure {
     Failure::unavailable("the connection to the machine was lost")
@@ -372,11 +463,35 @@ impl Logs {
         loop {
             tokio::select! {
                 line = lines.message() => match line {
-                    Ok(None) | Err(_) if self.follow => {
-                        // A followed log goes on from now: what was written while it was away is not repeated.
-                        request.tail = Some(0);
+                    ended @ (Ok(None) | Err(_)) if self.follow => {
+                        // The caller is told of every gap, never handed a log with one it does not know of. A follow
+                        // too slow for the machine goes on from the first line the machine still keeps: every line
+                        // it still keeps is one this follow has not shown. Any other goes on from now: what was
+                        // written while it was away is not repeated.
+                        let behind = matches!(&ended, Err(status) if status.code() == tonic::Code::DataLoss);
+                        cx.out.status(out::Status::Warning, &match ended {
+                            // At the least: more may be let go before it follows again.
+                            Err(status) if behind => format!(
+                                "the log was followed too slowly: at least {}; it goes on from the first line the machine still keeps",
+                                status.message()
+                            ),
+                            Err(status) => format!(
+                                "the log's follow broke ({}); what is written until it goes on again is not shown",
+                                status.message()
+                            ),
+                            Ok(_) => "the log's follow was ended; what is written until it goes on again is not shown"
+                                .to_owned(),
+                        });
+                        request.tail = match behind {
+                            true => None,
+                            false => Some(0),
+                        };
+                        // A follow too slow is followed again at once, so that as few more as can be are let go
+                        // meanwhile; the wait is for a connection that broke.
                         let again = async {
-                            tokio::time::sleep(crate::cluster::FOLLOW_AGAIN_AFTER).await;
+                            if !behind {
+                                tokio::time::sleep(crate::cluster::FOLLOW_AGAIN_AFTER).await;
+                            }
                             logs(cx, &request).await
                         };
                         match interrupt.before(again).await? {
@@ -667,10 +782,17 @@ impl Tunnel {
                 self.port, self.machine
             ),
         );
+        // A connection that cannot be taken for want of files or memory stays in the listener's queue, so that taking
+        // it again at once fails again at once: the listener waits a moment first. Ctrl-C is heard while it waits.
+        let mut again_at: Option<tokio::time::Instant> = None;
+        let mut taking = Taking::default();
         loop {
+            let waiting = again_at.is_some();
             tokio::select! {
-                accepted = listener.accept() => match accepted {
+                () = tokio::time::sleep_until(again_at.unwrap_or_else(tokio::time::Instant::now)), if waiting => again_at = None,
+                accepted = listener.accept(), if !waiting => match accepted {
                     Ok((connection, _)) => {
+                        taking.taken();
                         let (client, machine, port) = (client.clone(), self.machine.clone(), self.port);
                         tokio::spawn(async move {
                             if let Err(failure) = carry(client, machine, port, connection).await {
@@ -678,7 +800,21 @@ impl Tunnel {
                             }
                         });
                     }
-                    Err(error) => out.status(Status::Warning, &format!("a connection could not be taken: {error}")),
+                    Err(error) => match taking.failed(&error) {
+                        Untaken::Again => {}
+                        Untaken::Wait { say } => {
+                            if say {
+                                out.status(Status::Warning, &format!("a connection could not be taken: {error}"));
+                            }
+                            again_at = Some(tokio::time::Instant::now() + TAKE_AGAIN_AFTER);
+                        }
+                        Untaken::Ended => {
+                            return Err(Failure::unavailable(format!(
+                                "vx cannot take connections there any more: {error}"
+                            ))
+                            .detail("listen", bound.to_string()));
+                        }
+                    },
                 },
                 _ = interrupt.recv() => return Ok(INTERRUPTED),
             }
@@ -884,6 +1020,104 @@ mod signal_tests {
             ("NOSUCH", 128),
         ] {
             assert_eq!(signalled(name), code, "{name}");
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod taking_tests {
+    use super::{Taking, Untaken};
+    use nix::libc;
+
+    fn failed(taking: &mut Taking, code: i32) -> Untaken {
+        taking.failed(&std::io::Error::from_raw_os_error(code))
+    }
+
+    #[test]
+    fn a_shortage_is_said_once_and_another_after_it_is_said_too() {
+        let mut taking = Taking::default();
+        assert_eq!(
+            failed(&mut taking, libc::EMFILE),
+            Untaken::Wait { say: true }
+        );
+        assert_eq!(
+            failed(&mut taking, libc::EMFILE),
+            Untaken::Wait { say: false }
+        );
+        assert_eq!(
+            failed(&mut taking, libc::ENFILE),
+            Untaken::Wait { say: true }
+        );
+        assert_eq!(
+            failed(&mut taking, libc::ENOBUFS),
+            Untaken::Wait { say: true }
+        );
+        assert_eq!(
+            failed(&mut taking, libc::ENOMEM),
+            Untaken::Wait { say: true }
+        );
+        assert_eq!(
+            failed(&mut taking, libc::ENOMEM),
+            Untaken::Wait { say: false }
+        );
+        taking.taken();
+        assert_eq!(
+            failed(&mut taking, libc::ENOMEM),
+            Untaken::Wait { say: true }
+        );
+    }
+
+    #[test]
+    fn a_connection_lost_before_it_is_taken_costs_no_wait_and_says_nothing() {
+        let mut taking = Taking::default();
+        assert_eq!(
+            failed(&mut taking, libc::EMFILE),
+            Untaken::Wait { say: true }
+        );
+        for code in [libc::ECONNABORTED, libc::EPROTO, libc::ECONNRESET] {
+            assert_eq!(failed(&mut taking, code), Untaken::Again);
+        }
+        // Nor does it count as a connection taken: the shortage said before is not said again.
+        assert_eq!(
+            failed(&mut taking, libc::EMFILE),
+            Untaken::Wait { say: false }
+        );
+    }
+
+    #[test]
+    fn a_connection_whose_network_fails_before_it_is_taken_costs_no_wait() {
+        let mut taking = Taking::default();
+        assert_eq!(failed(&mut taking, libc::EHOSTUNREACH), Untaken::Again);
+        assert_eq!(failed(&mut taking, libc::ENETUNREACH), Untaken::Again);
+        // Linux hands these over from the connection it was taking, and a firewall's refusal of it.
+        #[cfg(target_os = "linux")]
+        for code in [
+            libc::EPERM,
+            libc::ENETDOWN,
+            libc::EHOSTDOWN,
+            libc::ENONET,
+            libc::ENOPROTOOPT,
+            libc::EOPNOTSUPP,
+        ] {
+            assert_eq!(failed(&mut taking, code), Untaken::Again, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_failure_none_knows_is_waited_out_and_said_once() {
+        let mut taking = Taking::default();
+        assert_eq!(failed(&mut taking, libc::EIO), Untaken::Wait { say: true });
+        assert_eq!(failed(&mut taking, libc::EIO), Untaken::Wait { say: false });
+    }
+
+    #[test]
+    fn only_a_listener_that_is_gone_ends_the_listening() {
+        for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK, libc::EFAULT] {
+            assert_eq!(
+                failed(&mut Taking::default(), code),
+                Untaken::Ended,
+                "{code}"
+            );
         }
     }
 }

@@ -260,7 +260,7 @@ say "G4: merges"
 } >"$logs/g4.txt" 2>&1 || fail G4 "the merges could not be read"
 cat "$logs/g4.txt" >>"$logs/gate.log"
 nonempty=$(grep -c '| NO |' "$logs/g4.txt")
-say "G4: $nonempty merge(s) with a non-empty remerge-diff, for the lead to read: $logs/g4.txt"
+say "G4: $nonempty merge(s) with a non-empty remerge-diff, to be read by hand: $logs/g4.txt"
 fi
 
 # ---------------------------------------------------------------------- G5
@@ -301,7 +301,7 @@ else
 (cd "$g6" && timeout $T cargo test -p virtax-cluster --test takes_in --target-dir "$root/target-head" -- --include-ignored) \
     >"$logs/g6-takes-in.log" 2>&1 || fail G6 "the takes_in test fails (see g6-takes-in.log)"
 grep -E '^test result' "$logs/g6-takes-in.log" | tee -a "$logs/gate.log"
-# The tool itself, as the lead runs it on a host, on the keep of a worker
+# The tool itself, as it is run on a host, on the keep of a worker
 # the released build wrote (a learner, from the leader's snapshot): exit 0
 # and the PASSED line; and on that keep without its log: exit 1 and the
 # FAILED line. Its exit code and last line, not words on the way.
@@ -358,7 +358,7 @@ done
 # column or not. So the gate judges, by the header's column names, which
 # kinds of change have an OUTCOME decided by the order of which list: that
 # set must be the same at HEAD as at BASE0 and at MAIN. The rows where only
-# the state came out otherwise are counted for the lead, and the raw diffs
+# the state came out otherwise are counted to be read by hand, and the raw diffs
 # are kept.
 decided() { # the order example's output: "kind | list" with an outcome decided by order
     awk -F' [|] ' 'NR==1 { for (i = 1; i <= NF; i++) if ($i == "outcome otherwise") o = i; next }
@@ -412,6 +412,6 @@ status=0
         echo "every part ran here: the whole gate"
     fi
 } | tee -a "$logs/gate.log"
-echo "G6 on a host (a real keep, copied while the node runs): the lead's run, by ~/to-lead/takes-in-run.md" | tee -a "$logs/gate.log"
+echo "G6 on a host (a real keep, copied while the node runs): run apart, on a host" | tee -a "$logs/gate.log"
 for part in $parts; do [ -n "${result[$part]:-}" ] && status=1; done
 exit $status

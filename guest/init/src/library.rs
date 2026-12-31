@@ -174,6 +174,11 @@ async fn serve(root: &Root) -> (Ended, Handoff) {
     };
     let server = tonic::transport::Server::builder()
         .max_frame_size(FRAME)
+        // What a command leaves unread of its input holds only its own
+        // stream's share of the connection, never another call's.
+        .initial_stream_window_size(virtax_init_proto::windows::STREAM)
+        .initial_connection_window_size(virtax_init_proto::windows::CONNECTION)
+        .max_concurrent_streams(virtax_init_proto::windows::STREAMS)
         // A connection whose far end is gone, as the worker's is after a wake
         // or a move (its vsock reset is never read as an end), answers no
         // ping and is closed within a minute; a worker that is only slow
