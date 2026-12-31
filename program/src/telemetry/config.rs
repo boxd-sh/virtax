@@ -209,6 +209,10 @@ pub fn resolve_with(
     if let Some(config) = config {
         validate_config(config)?;
     }
+    // A variable set to nothing is read as one not set, as OpenTelemetry's
+    // specification of them says: an environment file that names one with no
+    // value starts the program as if it did not name it. Spaces are a value.
+    let env = |name: &str| env(name).filter(|value| !value.is_empty());
 
     let disabled = parse_disabled(env("OTEL_SDK_DISABLED").as_deref())?;
     let env_endpoint = env("OTEL_EXPORTER_OTLP_ENDPOINT");

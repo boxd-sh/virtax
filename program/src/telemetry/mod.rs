@@ -170,6 +170,82 @@ mod tests {
         ));
     }
 
+    /// Every variable the programs read, as OpenTelemetry names them.
+    const VARIABLES: [&str; 11] = [
+        "OTEL_SDK_DISABLED",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_PROTOCOL",
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "OTEL_TRACES_EXPORTER",
+        "OTEL_METRICS_EXPORTER",
+        "OTEL_LOGS_EXPORTER",
+        "OTEL_TRACES_SAMPLER",
+        "OTEL_TRACES_SAMPLER_ARG",
+        "OTEL_METRIC_EXPORT_INTERVAL",
+        "OTEL_RESOURCE_ATTRIBUTES",
+    ];
+
+    /// A variable set to nothing is read as one not set, as OpenTelemetry's
+    /// specification of them says (public 3162): with a configuration,
+    /// without one, and without one but with an endpoint in the environment.
+    #[test]
+    fn an_empty_variable_is_read_as_one_not_set() {
+        let config = sample_config();
+        let mut unlike = Vec::new();
+        for variable in VARIABLES {
+            for (base, config) in [
+                (None, Some(&config)),
+                (None, None),
+                (Some("http://collector:4317"), None),
+            ] {
+                if base.is_some() && variable == "OTEL_EXPORTER_OTLP_ENDPOINT" {
+                    continue;
+                }
+                let unset = |k: &str| {
+                    (k == "OTEL_EXPORTER_OTLP_ENDPOINT")
+                        .then_some(base)
+                        .flatten()
+                        .map(str::to_owned)
+                };
+                let empty = |k: &str| match k == variable {
+                    true => Some(String::new()),
+                    false => unset(k),
+                };
+                let read = resolve_with(config, empty).map_err(|error| error.to_string());
+                if read != resolve_with(config, unset).map_err(|error| error.to_string()) {
+                    unlike.push(format!(
+                        "{variable} (configuration {}, endpoint {base:?}): {read:?}",
+                        config.is_some()
+                    ));
+                }
+            }
+        }
+        assert!(
+            unlike.is_empty(),
+            "read unlike unset:\n{}",
+            unlike.join("\n")
+        );
+    }
+
+    /// A value that is wrong is still refused, an empty one alone is not
+    /// set; one of spaces is a value, and a wrong one.
+    #[test]
+    fn a_wrong_value_is_still_refused() {
+        for (variable, value) in [
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "ftp://collector"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", " "),
+            ("OTEL_SDK_DISABLED", " "),
+            ("OTEL_TRACES_EXPORTER", " "),
+        ] {
+            let resolved = resolve_with(None, |k| match k {
+                k if k == variable => Some(value.to_owned()),
+                "OTEL_EXPORTER_OTLP_ENDPOINT" => Some("http://collector:4317".to_owned()),
+                _ => None,
+            });
+            assert!(resolved.is_err(), "{variable}={value:?}: {resolved:?}");
+        }
+    }
+
     #[test]
     fn header_problems_never_show_the_value() {
         let secret = "s3cret-t0ken";
