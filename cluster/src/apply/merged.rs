@@ -46,6 +46,29 @@ fn lies_at(chain: &[proto::ChainLayer], run: &[String]) -> Option<usize> {
     lies.then_some(at)
 }
 
+/// Whether a merge of `run`, lying from `bottom` in `volume`'s chain, leaves
+/// every capture the volume waits for able to name its point's chain: the
+/// run ends at or below the top frozen layer the disk had at each ask, so
+/// that the worker's top, never below it, is the run's top or above it and
+/// never a layer the merge takes apart; and it names no layer that left the
+/// chain while a capture waited, which the capture reads through. A
+/// capture asked when the disk had no frozen layer has every frozen layer
+/// above its ask.
+fn under_its_captures(volume: &proto::Volume, bottom: usize, run: &[String]) -> bool {
+    let top = bottom + run.len() - 1;
+    volume.captures.iter().all(|capture| {
+        let asked = volume
+            .chain
+            .iter()
+            .position(|known| known.is() == Is::Frozen && known.layer == capture.asked);
+        let left = capture
+            .left
+            .iter()
+            .any(|left| run.contains(&left.layer) || run.contains(&left.under));
+        asked.is_some_and(|asked| top <= asked) && !left
+    })
+}
+
 /// Whether what `volume` names is pinned: its own disk, or a point whose
 /// disk it is.
 fn pinned(state: &State, volume: &str) -> bool {
@@ -94,10 +117,14 @@ fn sealed_places(state: &State, run: &[String]) -> usize {
 /// A worker's word that its storage server merged `run` into `into`, whole
 /// in `places`. Refused, changing nothing, unless every volume that names a
 /// layer of the run names the whole run, frozen, in order and with nothing
-/// between; each layer of it is whole and no image's; no namer waits for a
-/// capture, is pinned or is on its way to another worker; the reporter has
-/// a namer open and in use as wanted; every place named is held by the
-/// reporter for `into`; and they are fewer than the run's own sealed places.
+/// between; each layer of it is whole and no image's; no namer's waiting
+/// capture would find a layer it names taken apart, no namer is pinned and
+/// none is on its way to another worker; the reporter has a namer open or
+/// still holds one, whatever its machine's phase, so a merge made while a
+/// hibernation is wanted is taken; every place named is held by the reporter
+/// for `into`; and they are fewer than the run's own sealed places. A
+/// capture whose top at the ask was the run's top names `into` from then
+/// on.
 pub fn said(state: &mut State, merged: proto::Merged, by: &str) -> Applied {
     let proto::Merged { run, into, places } = merged;
     given(by, "the worker that merged")?;
@@ -150,8 +177,10 @@ pub fn said(state: &mut State, merged: proto::Merged, by: &str) -> Applied {
                 "a run every chain that names it holds frozen, in order and with nothing between",
             ));
         };
-        if !known.captures.is_empty() {
-            return Err(refused("a run no disk waiting for a capture names"));
+        if !under_its_captures(known, bottom, &run) {
+            return Err(refused(
+                "a run that lies no higher than the top each waiting capture's disk had at the ask, and that names no layer one left",
+            ));
         }
         if pinned(state, name) {
             return Err(refused("a run no pinned disk or point names"));
@@ -159,14 +188,13 @@ pub fn said(state: &mut State, merged: proto::Merged, by: &str) -> Applied {
         if on_its_way(state, name) {
             return Err(refused("a run no disk on its way to another worker names"));
         }
-        proposer_has_it |=
-            known.open.as_deref() == Some(by) && super::eleventh::in_use_on(state, name, by);
+        proposer_has_it |= known.open.as_deref() == Some(by) || known.held.as_deref() == Some(by);
         readers.extend(known.open.iter().chain(&known.held).cloned());
         at.push((name.clone(), bottom));
     }
     if !proposer_has_it {
         return Err(refused(
-            "a run a disk the reporter has open, in use as wanted, names",
+            "a run a disk the reporter has open or still holds names",
         ));
     }
     let name = disk_layer(&into);
@@ -195,8 +223,14 @@ pub fn said(state: &mut State, merged: proto::Merged, by: &str) -> Applied {
             "a merged layer in fewer places than the run it replaces gives back",
         ));
     }
+    let top = run.last().cloned().unwrap_or_default();
     for (volume_name, bottom) in &at {
         state.update::<Volumes, _>(volume_name, |volume| {
+            for capture in &mut volume.captures {
+                if capture.asked == top {
+                    capture.asked.clone_from(&into);
+                }
+            }
             volume.chain.splice(
                 *bottom..*bottom + run.len(),
                 [proto::ChainLayer {

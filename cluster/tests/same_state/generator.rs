@@ -2157,10 +2157,12 @@ impl Log {
     /// which w1 lets go: it waits for room. And w2 drains, its machine asked
     /// to move off it.
     /// From the seventeenth rules: a machine on w1 whose disk has two frozen
-    /// layers, each whole in two places of its own, merged into one whole in
-    /// two others, then let go; a merge over the live layer is refused, and
-    /// a second let-go finds no row. No dice are rolled, so a log goes on as
-    /// it would without it.
+    /// layers, each whole in two places of its own, captured, the capture
+    /// held over their merge into one, then taken with the old top, and the
+    /// merge let go; a merge over the live layer is refused, and a second
+    /// let-go finds no row. Then the machine is hibernated, and two more
+    /// frozen layers are merged while the hibernation is wanted. No dice are
+    /// rolled, so a log goes on as it would without it.
     fn merges_said(&mut self) {
         let i = self.disks;
         self.disks += 1;
@@ -2218,20 +2220,36 @@ impl Log {
             );
             run.push(layer);
         }
+        let point = format!("{machine}-p");
+        self.push(C::CaptureMachine(proto::CaptureMachine {
+            machine: machine.clone(),
+            point: point.clone(),
+            disks: vec![proto::CapturedDisk {
+                name: String::from("boot"),
+                disk: format!("{point}-boot"),
+                live: format!("{point}-live"),
+            }],
+            ..Default::default()
+        }));
+        let top = run.last().cloned().unwrap_or_default();
         let into = format!("{disk}-merged");
-        let places = self.own_places(i, 4, 1);
-        self.grant_these(disk_layer(&into), on, places.clone());
-        self.stamped(
-            on,
-            Reported::Merged(proto::Merged {
-                run,
-                into: into.clone(),
-                places: Some(proto::Places {
-                    places: places.iter().map(Log::at).collect(),
-                }),
+        self.merged(on, i, run, &into, 4);
+        self.report(Reported::Taken(proto::TakenHere {
+            point,
+            of: Some(proto::Taken {
+                memory: vec![proto::MemoryRegion {
+                    at: 0,
+                    size: 1 << 30,
+                    layers: vec![format!("{machine}-mem")],
+                }],
+                disks: vec![proto::TakenDisk {
+                    name: String::from("boot"),
+                    volume: disk.clone(),
+                    top,
+                }],
             }),
-            None,
-        );
+            machine: machine.clone(),
+        }));
         self.stamped(
             on,
             Reported::Merged(proto::Merged {
@@ -2244,6 +2262,49 @@ impl Log {
         for _ in 0..2 {
             self.stamped(on, Reported::LetGo(into.clone()), None);
         }
+        self.push(C::HibernateMachine(proto::HibernateMachine {
+            machine: machine.clone(),
+        }));
+        let mut asleep = Vec::new();
+        for (from, (layer, next)) in [(5, ("l3", "l4")), (7, ("l4", "l5"))] {
+            let layer = format!("{disk}-{layer}");
+            let places = self.own_places(i, from, 2);
+            self.grant_these(disk_layer(&layer), on, places.clone());
+            self.report(Reported::Frozen(proto::reported::Frozen {
+                frozen: disk.clone(),
+                live: format!("{disk}-{next}"),
+            }));
+            self.stamped(
+                on,
+                Reported::Whole(disk_layer(&layer)),
+                Some(proto::Places {
+                    places: places.iter().map(Log::at).collect(),
+                }),
+            );
+            asleep.push(layer);
+        }
+        let into = format!("{disk}-merged-asleep");
+        self.merged(on, i, asleep, &into, 9);
+        self.transition(&machine, model::Phase::Hibernated, on);
+        self.stamped(on, Reported::LetGo(into), None);
+    }
+
+    /// `on`'s word that `run` of disk number `i` was merged into `into`,
+    /// whole in the `from`th place of the disk's own.
+    fn merged(&mut self, on: &str, i: u64, run: Vec<String>, into: &str, from: u64) {
+        let places = self.own_places(i, from, 1);
+        self.grant_these(disk_layer(into), on, places.clone());
+        self.stamped(
+            on,
+            Reported::Merged(proto::Merged {
+                run,
+                into: String::from(into),
+                places: Some(proto::Places {
+                    places: places.iter().map(Log::at).collect(),
+                }),
+            }),
+            None,
+        );
     }
 
     /// From the seventeenth rules: disks resolved to the image seed 9 starts

@@ -429,7 +429,7 @@ fn a_merge_is_refused_changing_nothing_as_the_rule_says() {
     edit_volume(&mut capture, "D", |volume| {
         volume.captures.push(proto::HeldCapture {
             disk: String::from("p-disk"),
-            asked: String::from("d"),
+            asked: String::from("a"),
             left: Vec::new(),
         });
     });
@@ -450,14 +450,6 @@ fn a_merge_is_refused_changing_nothing_as_the_rule_says() {
         panic!("m1");
     };
     refused_changing_nothing(&moving, "w1", &["a", "b"], "m", 10);
-
-    let mut stopping = state.clone();
-    let Some(Ok(())) = stopping.update::<Machines, _>(&String::from("m1"), |machine| {
-        machine.wanted = Phase::Stopped as i32;
-    }) else {
-        panic!("m1");
-    };
-    refused_changing_nothing(&stopping, "w1", &["a", "b"], "m", 10);
 
     let mut elsewhere = state.clone();
     grant(&mut elsewhere, "w2", 10, "m");
@@ -543,4 +535,198 @@ fn an_images_old_block_merges_once_the_image_is_made_anew() {
     });
     taken(merge(&mut state, "w1", &["a", "b"], "ab", 10));
     assert_eq!(chain_of(&state, "D"), ["ab", "c", "d", "D-live"]);
+}
+
+/// A capture of the disk waiting, its top at the ask `asked`.
+fn waiting_capture(state: &mut State, asked: &str, left: Vec<proto::LeftLayer>) {
+    edit_volume(state, "D", |volume| {
+        volume.captures.push(proto::HeldCapture {
+            disk: String::from("p-disk"),
+            asked: String::from(asked),
+            left,
+        });
+    });
+}
+
+fn asked_of(state: &State) -> Vec<String> {
+    crate::apply::volume(state, "D")
+        .map(|volume| {
+            volume
+                .captures
+                .iter()
+                .map(|capture| capture.asked.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_merge_under_a_waiting_capture_is_taken_at_or_below_its_ask_and_refused_above_it() {
+    let state = cluster();
+
+    let mut below = state.clone();
+    waiting_capture(&mut below, "c", Vec::new());
+    taken(merge(&mut below, "w1", &["a", "b"], "ab", 10));
+    assert_eq!(chain_of(&below, "D"), ["ab", "c", "d", "D-live"]);
+    assert_eq!(
+        asked_of(&below),
+        ["c"],
+        "a top above the run is left as it is"
+    );
+
+    let mut at = state.clone();
+    waiting_capture(&mut at, "b", Vec::new());
+    taken(merge(&mut at, "w1", &["a", "b"], "ab", 10));
+    assert_eq!(
+        asked_of(&at),
+        ["ab"],
+        "a top at the ask that was the run's top names the merged layer, for good"
+    );
+    noted_by(&mut at, "w1", Reported::LetGo(String::from("ab")));
+    assert_eq!(asked_of(&at), ["ab"], "after the row is gone too");
+
+    let mut above = state.clone();
+    waiting_capture(&mut above, "b", Vec::new());
+    refused_changing_nothing(&above, "w1", &["b", "c"], "bc", 10);
+    refused_changing_nothing(&above, "w1", &["c", "d"], "cd", 10);
+
+    let mut none_at_the_ask = state.clone();
+    waiting_capture(&mut none_at_the_ask, "", Vec::new());
+    refused_changing_nothing(&none_at_the_ask, "w1", &["a", "b"], "ab", 10);
+
+    let mut left = state.clone();
+    waiting_capture(
+        &mut left,
+        "d",
+        vec![proto::LeftLayer {
+            layer: String::from("gone"),
+            under: String::from("b"),
+        }],
+    );
+    refused_changing_nothing(&left, "w1", &["a", "b"], "ab", 10);
+    taken(merge(&mut left, "w1", &["c", "d"], "cd", 10));
+}
+
+/// The capture of m1 as point p1, held: its disk waits for the word.
+fn captured(state: &mut State) {
+    match apply_to(
+        state,
+        change(Change::CaptureMachine(proto::CaptureMachine {
+            machine: String::from("m1"),
+            point: String::from("p1"),
+            disks: vec![proto::CapturedDisk {
+                name: String::from("root"),
+                disk: String::from("p1-disk"),
+                live: String::from("p1-live"),
+            }],
+            ..Default::default()
+        })),
+    ) {
+        Outcome::Done(_) => {}
+        Outcome::Refused(refusal) => panic!("captured: {refusal:?}"),
+    }
+}
+
+fn taken_word(top: &str) -> Reported {
+    Reported::Taken(proto::TakenHere {
+        point: String::from("p1"),
+        of: Some(proto::Taken {
+            memory: vec![proto::MemoryRegion {
+                at: 0,
+                size: 1 << 20,
+                layers: vec![String::from("m1.a")],
+            }],
+            disks: vec![proto::TakenDisk {
+                name: String::from("root"),
+                volume: String::from("D"),
+                top: String::from(top),
+            }],
+        }),
+        machine: String::from("m1"),
+    })
+}
+
+#[test]
+fn a_capture_held_over_a_merge_of_its_top_names_the_merged_chain_whichever_name_its_word_gives() {
+    for top in ["d", "cd"] {
+        let mut state = cluster();
+        captured(&mut state);
+        assert_eq!(asked_of(&state), ["d"], "held at the ask");
+        taken(merge(&mut state, "w1", &["c", "d"], "cd", 10));
+        noted_by(&mut state, "w1", taken_word(top));
+        assert_eq!(
+            chain_of(&state, "p1-disk"),
+            ["a", "b", "cd"],
+            "a word naming {top} gives the point the merged chain"
+        );
+        assert!(asked_of(&state).is_empty(), "the capture waits no more");
+    }
+}
+
+#[test]
+fn a_merge_is_taken_while_a_hibernation_is_wanted_and_while_its_worker_still_holds_the_disk() {
+    let mut wanted = cluster();
+    let Some(Ok(())) = wanted.update::<Machines, _>(&String::from("m1"), |machine| {
+        machine.wanted = Phase::Hibernated as i32;
+    }) else {
+        panic!("m1");
+    };
+    taken(merge(&mut wanted, "w1", &["a", "b"], "ab", 10));
+    assert_eq!(readers(&wanted, "ab"), Some(vec![String::from("w1")]));
+
+    let mut held = cluster();
+    let Some(Ok(())) = held.update::<Machines, _>(&String::from("m1"), |machine| {
+        machine.phase = Phase::Hibernated as i32;
+        machine.wanted = Phase::Hibernated as i32;
+    }) else {
+        panic!("m1");
+    };
+    edit_volume(&mut held, "D", |volume| volume.open = None);
+    taken(merge(&mut held, "w1", &["a", "b"], "ab", 10));
+
+    let mut let_go = held.clone();
+    edit_volume(&mut let_go, "D", |volume| volume.held = None);
+    refused_changing_nothing(&let_go, "w1", &["c", "d"], "cd", 11);
+}
+
+#[test]
+fn a_merge_landing_after_a_wake_elsewhere_waits_for_the_waking_worker_too() {
+    let mut state = cluster();
+    edit_volume(&mut state, "D", |volume| {
+        volume.open = Some(String::from("w2"))
+    });
+    let Some(Ok(())) = state.update::<Machines, _>(&String::from("m1"), |machine| {
+        machine.on = Some(String::from("w2"));
+    }) else {
+        panic!("m1");
+    };
+    taken(merge(&mut state, "w1", &["a", "b"], "ab", 10));
+    assert_eq!(
+        readers(&state, "ab"),
+        Some(vec![String::from("w1"), String::from("w2")])
+    );
+    noted_by(&mut state, "w1", Reported::LetGo(String::from("ab")));
+    assert!(in_the_pool(&state, "a"), "w2 opened the old chain");
+    noted_by(&mut state, "w2", Reported::LetGo(String::from("ab")));
+    assert!(!in_the_pool(&state, "a"));
+}
+
+#[test]
+fn a_merge_is_refused_while_the_machine_moves_or_arrives() {
+    for (moving, arriving) in [(true, false), (false, true)] {
+        let mut state = cluster();
+        let Some(Ok(())) = state.update::<Machines, _>(&String::from("m1"), |machine| {
+            if moving {
+                machine.moving = Some(String::from("w2"));
+            }
+            if arriving {
+                machine.arriving = Some(proto::Arriving {
+                    from: String::from("w2"),
+                });
+            }
+        }) else {
+            panic!("m1");
+        };
+        refused_changing_nothing(&state, "w1", &["a", "b"], "ab", 10);
+    }
 }

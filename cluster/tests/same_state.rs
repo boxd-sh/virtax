@@ -1138,13 +1138,31 @@ fn a_log_at_the_newest_rules_takes_its_merges_and_makes_an_older_image_anew() {
         }
         assert_eq!(
             seen.get("Reported::Merged"),
-            Some(&(1, 1)),
-            "seed {seed}: one merge taken, one over the live layer refused"
+            Some(&(2, 1)),
+            "seed {seed}: the merge under a held capture and the one while a hibernation is wanted taken, the one over the live layer refused"
         );
         assert_eq!(
             seen.get("Reported::LetGo"),
-            Some(&(2, 0)),
-            "seed {seed}: the let-go and the one that finds no row"
+            Some(&(3, 0)),
+            "seed {seed}: both let-goes, and the one that finds no row"
+        );
+        let point_chains: Vec<Vec<String>> = state
+            .table::<virtax_cluster::state::Volumes>()
+            .in_order()
+            .filter(|volume| volume.name.ends_with("-p-boot"))
+            .map(|volume| {
+                volume
+                    .chain
+                    .iter()
+                    .map(|layer| layer.layer.clone())
+                    .collect()
+            })
+            .collect();
+        assert!(
+            point_chains
+                .iter()
+                .any(|chain| chain.last().is_some_and(|top| top.ends_with("-merged"))),
+            "seed {seed}: the capture held over the merge names the merged layer as its top: {point_chains:?}"
         );
         assert_eq!(
             state
