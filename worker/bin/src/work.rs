@@ -5991,10 +5991,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             &self.shared.node(),
         );
         if ticked && let Some(network) = &self.shared.parts.network {
-            let counted = network
-                .lock()
-                .expect("the network is not poisoned")
-                .drops_since();
+            let (counted, translates) = {
+                let mut network = network.lock().expect("the network is not poisoned");
+                (network.drops_since(), network.translates())
+            };
             if !counted.dropped.is_empty() {
                 tracing::info!(drops = %said_drops(&counted.dropped), "the packet programs dropped packets since the last look");
             }
@@ -6004,9 +6004,23 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     "answers carried back through the ingress node instead of leaving from this worker since the last look, none dropped"
                 );
             }
-            if counted.untranslated > 0 {
+            // nft runs on a blocking thread, the network's lock not held.
+            let now = match translates {
+                true => tokio::task::spawn_blocking(virtax_network::untranslated_now)
+                    .await
+                    .ok()
+                    .flatten(),
+                false => None,
+            };
+            let untranslated = now.map_or(0, |now| {
+                network
+                    .lock()
+                    .expect("the network is not poisoned")
+                    .untranslated_since(now)
+            });
+            if untranslated > 0 {
                 tracing::info!(
-                    segments = counted.untranslated,
+                    segments = untranslated,
                     "segments of machines' connections that the host's tracking would not translate were dropped before the outside card since the last look: they would have left under the machine's own address"
                 );
             }

@@ -2446,7 +2446,12 @@ fn a_segment_the_hosts_tracking_will_not_translate_never_leaves_under_the_machin
             assert!(done.success(), "ip {args:?}");
         }
         let machine = system::queue(&name).expect("a queue of the tap, as a vmm opens it");
-        let _ = network.drops_since();
+        let read = || crate::untranslated_now().expect("the counter is read");
+        assert_eq!(
+            network.untranslated_since(read()),
+            0,
+            "none before the first reading"
+        );
         let send = |flags: u8, port: u16| {
             let frame = tcp_frame((address, port), (far, 443), flags);
             std::io::Write::write_all(&mut &machine, &frame).expect("the machine sends");
@@ -2472,7 +2477,7 @@ fn a_segment_the_hosts_tracking_will_not_translate_never_leaves_under_the_machin
             "nothing leaves under the machine's own address: {heard:?}"
         );
         assert_eq!(
-            network.drops_since().untranslated,
+            network.untranslated_since(read()),
             1,
             "the one untranslated, counted"
         );

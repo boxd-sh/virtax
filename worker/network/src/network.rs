@@ -309,10 +309,14 @@ pub struct Counted {
     /// The answers carried back through the ingress node instead of leaving
     /// from this worker, by the reason's name: delivered, not dropped.
     pub carried_back: Vec<(&'static str, u64)>,
-    /// The segments of machines' connections that the host's tracking would
-    /// not translate, dropped before the outside card: they would have left
-    /// under the machine's own address.
-    pub untranslated: u64,
+}
+
+/// How many segments of machines' connections the host's tracking would not
+/// translate the outside card's table has dropped since it was made; none
+/// when it cannot be read. It runs nft, so it is read with no lock held and
+/// off the async threads, and given to [`Network::untranslated_since`].
+pub fn untranslated_now() -> Option<u64> {
+    crate::outside::untranslated()
 }
 
 /// The addresses whose connections are to be forgotten outside the lock:
@@ -2323,13 +2327,21 @@ impl Network {
                 _ => counted.dropped.push(named),
             }
         }
-        if self.settings.outside.is_some()
-            && let Some(now) = crate::outside::untranslated()
-        {
-            let before = self.untranslated.replace(now);
-            counted.untranslated = before.map_or(0, |before| now.saturating_sub(before));
-        }
         counted
+    }
+
+    /// Whether this worker translates its machines' connections at an
+    /// outside card, so that its table counts what it would not translate.
+    pub fn translates(&self) -> bool {
+        self.settings.outside.is_some()
+    }
+
+    /// The segments the outside card's table dropped untranslated since the
+    /// last reading, from `now` ([`untranslated_now`]); none at the first.
+    pub fn untranslated_since(&mut self, now: u64) -> u64 {
+        self.untranslated
+            .replace(now)
+            .map_or(0, |before| now.saturating_sub(before))
     }
 
     pub fn connections(&mut self, address: Ipv4Addr) -> Result<Connections, Error> {
