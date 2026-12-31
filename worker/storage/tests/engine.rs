@@ -5460,6 +5460,9 @@ mod seen_bench;
 #[path = "engine/merges.rs"]
 mod merges;
 
+#[path = "engine/readers.rs"]
+mod readers;
+
 #[path = "engine/pool_reads.rs"]
 mod pool_reads;
 

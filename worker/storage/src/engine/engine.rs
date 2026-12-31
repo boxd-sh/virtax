@@ -28,6 +28,7 @@ mod follow;
 #[path = "let_go.rs"]
 mod let_go;
 
+pub(in crate::engine) use follow::Unfollowed;
 pub use follow::{Followed, Released, Tail};
 
 type Slot = Arc<Mutex<Option<Arc<Disk>>>>;
@@ -185,6 +186,10 @@ pub struct Engine {
     /// volume: given back once it is resumed, as the worker it came from may
     /// still write them until then.
     held_strays: Mutex<HashMap<VolumeName, HeldStrays>>,
+    /// Each volume's swaps to a merged layer that wait for a read of the
+    /// layers they replaced to end (rules 17): told replaced once, by the
+    /// swap, however often the order is given meanwhile.
+    pub(super) swapping: Mutex<BTreeSet<(VolumeName, LayerName)>>,
     pub(super) forgetting: RwLock<()>,
     /// How many times `forgetting` was held for writing: an open that asked
     /// the worker for its volume before it took the lock for reading asks
@@ -315,6 +320,7 @@ impl Engine {
             last_room: Mutex::new(None),
             last_look: Mutex::new(None),
             held_strays: Mutex::default(),
+            swapping: Mutex::default(),
             forgetting: RwLock::new(()),
             forgot: std::sync::atomic::AtomicU64::new(0),
             memory_work: Mutex::new(HashMap::new()),
@@ -3776,7 +3782,7 @@ impl Engine {
                 tracing::info!(%volume, layers = ?out, "empty frozen layers are taken out of a volume's chain, as the record has");
             }
         }
-        if self.unfollow_chain(volume, layers) {
+        if self.unfollow_chain(volume, layers).is_some() {
             tracing::info!(%volume, ?layers, "a follow naming layers the record took out of the volume's chain is let go of, to be made again from the record");
         }
         if !pinned.is_empty() {
@@ -4423,7 +4429,7 @@ impl Engine {
     /// engine's opening lock held for writing: no warm or follow opens a
     /// layer meanwhile, so none finds a layer of its own half removed from
     /// this worker's disk, or keeps one given up from under it.
-    fn give_up_unused(&self, layers: &[Arc<Layer>]) -> Result<(), EngineError> {
+    pub(super) fn give_up_unused(&self, layers: &[Arc<Layer>]) -> Result<(), EngineError> {
         for layer in layers {
             self.settle_to_give_up(layer)?;
         }
