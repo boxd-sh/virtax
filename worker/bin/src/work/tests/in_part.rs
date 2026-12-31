@@ -227,3 +227,159 @@ async fn a_start_from_a_lower_point_fills_the_layers_held_in_part_it_needs_whole
         .expect("a region is made over the lower point's chain");
     stop.cancel();
 }
+
+/// A machine of the record started from a point whose layers the pool has
+/// and this worker lacks, by the worker's own start, as a first copy is.
+fn copy_of_a_point(state: &mut State, layers: &[&str]) {
+    for layer in layers {
+        state.memory.insert(
+            MemoryLayerName::from(*layer),
+            crate::state::MemoryLayer {
+                size: 64 * MIB,
+                segments: Vec::new(),
+                whole: true,
+                here: BTreeSet::new(),
+            },
+        );
+    }
+    let shape = Shape {
+        cpus: 1,
+        memory: 64 * MIB,
+        boot: "root".into(),
+        nets: Vec::new(),
+    };
+    let boot = Boot::Firmware {
+        firmware: "/firmware.fd".into(),
+    };
+    state.points.insert(
+        PointId::from("p-deep"),
+        Point {
+            of: MachineId::from("m"),
+            kept: Kept::ForTheMachineAlone,
+            shape: shape.clone(),
+            boot: boot.clone(),
+            taken: Some(crate::state::Taken {
+                of: None,
+                on: "worker-0".into(),
+                state: Saved(Vec::new()),
+                memory: vec![Region {
+                    at: 0,
+                    size: 64 * MIB,
+                    layers: layers
+                        .iter()
+                        .map(|layer| MemoryLayerName::from(*layer))
+                        .collect(),
+                }],
+                disks: Vec::new(),
+                tops: std::collections::BTreeMap::new(),
+            }),
+            kept_in_pool: true,
+            blocks: Vec::new(),
+            segments: Vec::new(),
+            disks: Vec::new(),
+            ready: true,
+            failed: false,
+        },
+    );
+    state.machines.insert(
+        MachineId::from("c"),
+        Machine {
+            interrupt_controller: crate::state::InterruptController::GicV3,
+            most: None,
+            shape,
+            boot,
+            disks: Vec::new(),
+            on: Some("worker-0".into()),
+            phase: Phase::Stopped,
+            wanted: Phase::Running,
+            from: Some(PointId::from("p-deep")),
+            regions: Vec::new(),
+            begin: None,
+            moving: None,
+            gently: None,
+            held_still_at_most: None,
+            ended: None,
+            arriving: None,
+        },
+    );
+}
+
+/// The first path: the worker starts a machine from a point two layers deep
+/// whose layers it lacks. Its newest layer comes whole, each under it covered
+/// by those above, and the machine runs on a region over the point's chain.
+#[tokio::test]
+async fn a_machine_started_here_from_a_deep_point_it_lacks_brings_each_layer_covered_by_those_above()
+ {
+    let bench = Bench::prepared(Silences::default(), |_, _, here| {
+        here.lock().unwrap().brings_runs = true;
+    })
+    .await;
+    bench
+        .local
+        .change(|state| copy_of_a_point(state, &["m.01", "m.02", "m.03"]))
+        .unwrap();
+    want(&bench.local, phase_of("c", Phase::Running)).await;
+    assert_eq!(
+        brought_whole(&bench.here),
+        strings(&["m.03"]),
+        "the newest layer whole"
+    );
+    assert_eq!(
+        brought_of(&bench.here),
+        vec![
+            ("m.01".to_owned(), strings(&["m.02", "m.03"])),
+            ("m.02".to_owned(), strings(&["m.03"])),
+        ],
+        "each layer under it covered by the layers above it"
+    );
+    let chains: Vec<Vec<MemoryLayerName>> = bench
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .regions
+        .values()
+        .map(|(under, _)| under.clone())
+        .collect();
+    assert_eq!(
+        chains,
+        vec![names(&["m.01", "m.02", "m.03"])],
+        "the machine runs on a region over the point's chain"
+    );
+    bench.end().await;
+}
+
+/// Nothing is saved from a copy not whole: a layer the host module holds in
+/// part is never ordered saved, even where the record says the pool lacks
+/// it.
+#[tokio::test]
+async fn a_layer_held_here_in_part_is_never_ordered_saved() {
+    let (mut hand, _memory, here, stop, _directory) = worker_with(&CHAIN, true).await;
+    let chain = names(&CHAIN);
+    hand.bring(
+        None,
+        &chain,
+        &above_in(std::slice::from_ref(&chain), &chain),
+    )
+    .await
+    .expect("the chain is brought");
+    let base = MemoryLayerName::from("base.01");
+    hand.shared
+        .parts
+        .cluster
+        .change(|state| {
+            if let Some(found) = state.memory.get_mut(&base) {
+                found.whole = false;
+            }
+        })
+        .unwrap();
+    let saves = here.lock().unwrap().saves;
+    hand.shared.order_save(&base);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(here.lock().unwrap().saves, saves, "no save is ordered");
+    assert!(
+        !lock(&hand.shared.saving).contains(&base),
+        "nor is it among those being saved"
+    );
+    stop.cancel();
+}

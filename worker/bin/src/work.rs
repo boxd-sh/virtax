@@ -9718,7 +9718,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// so is one this worker saved before whose places the cluster has
     /// freed since. The layer stays among those being saved meanwhile, kept
     /// here until the pool has it.
+    ///
+    /// A layer the host module holds in part is never saved: it lacks the
+    /// pages the layers above it hold, and the pool has it whole, kept there
+    /// by the regions that name it.
     fn order_save(&self, layer: &MemoryLayerName) {
+        if let Ok(Some(LayerState::InPart { covered_by })) = self.parts.memory.state(layer) {
+            tracing::error!(%layer, ?covered_by, "a layer of memory held here in part is not saved: the pool has it whole, and this worker lacks the pages the layers above it hold");
+            return;
+        }
         let first = lock(&self.saving).insert(layer.clone());
         let heard = &self.parts.link.heard;
         let under_way = save_under_way(
