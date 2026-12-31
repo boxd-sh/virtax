@@ -572,3 +572,136 @@ async fn an_efi_machine_running_a_guest_of_its_own_carries_it_on() {
     );
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
 }
+
+/// The hash of each 4 KiB page of `memory` (the machine paused), and whether
+/// it is all zeros.
+fn pages_of(memory: &std::fs::File, size: u64) -> Vec<(u64, bool)> {
+    use std::hash::Hasher;
+    use std::os::unix::fs::FileExt;
+    let mut chunk = vec![0u8; 1 << 20];
+    let mut out = Vec::with_capacity(usize::try_from(size / 4096).unwrap());
+    let mut at = 0;
+    while at < size {
+        memory.read_exact_at(&mut chunk, at).unwrap();
+        for page in chunk.chunks(4096) {
+            // The same keys for every snapshot: a page's hash is the same
+            // wherever its bytes are.
+            #[allow(deprecated)]
+            let mut hasher = std::hash::SipHasher::new_with_keys(0x7669_7274, 0x6178);
+            hasher.write(page);
+            out.push((hasher.finish(), page.iter().all(|byte| *byte == 0)));
+        }
+        at += chunk.len() as u64;
+    }
+    out
+}
+
+/// What a first copy of a point `depth` captures deep brings: today, every
+/// layer's pages; with only what no newer layer holds, each page once. A
+/// layer is read as the pages that changed since the capture before (the
+/// first: every page not all zeros), which a page written again with the same
+/// bytes is not: a floor of what the module's layers would cover.
+fn first_copy(layers: &[Vec<bool>]) -> (usize, usize) {
+    let held = layers
+        .iter()
+        .map(|layer| layer.iter().filter(|x| **x).count())
+        .sum();
+    let newest = (0..layers[0].len())
+        .filter(|page| layers.iter().any(|layer| layer[*page]))
+        .count();
+    (held, newest)
+}
+
+/// The reporter's shape of issue 2929, in a box with no host module: a Debian
+/// machine captured, run on and written, captured again, four deep, and at
+/// each depth what a first copy brings today against what it would bring of
+/// each page once. VIRTAX_TRY_DISK and VIRTAX_TRY_FIRMWARE as for the tests
+/// above; read only of the machine's memory, which it owns.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a cloud image by firmware: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn a_point_captured_again_and_again_holds_how_much_of_its_layers_twice() {
+    virtax_program::logs();
+    let size: u64 = 2048 << 20;
+    let file = Arc::new(memory::plain(size).unwrap());
+    let backing = Backing::File(Arc::clone(&file));
+    let fittings = Fittings {
+        interrupt_controller: fitting::InterruptController::GicV3,
+        seen: None,
+        boot: fitting::Boot::Firmware {
+            firmware: HostFile::from(wanted("VIRTAX_TRY_FIRMWARE")),
+        },
+        taps: BTreeMap::new(),
+        memory: None,
+        files: BTreeMap::from([(
+            BlockName::from("root"),
+            HostFile::from(wanted("VIRTAX_TRY_DISK")),
+        )]),
+        state: None,
+        assets: None,
+    };
+    let (mut console, out) = Console::open();
+    let (vm, _ended) = {
+        let (machine, fittings, backing) = (
+            machine(2, size, false, None),
+            fittings.clone(),
+            backing.clone(),
+        );
+        tokio::task::spawn_blocking(move || start(&machine, &fittings, &backing, out, None))
+            .await
+            .unwrap()
+    };
+    console.prompt(LOGIN, BOOT).await;
+    type_line(&vm, "root").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // The steps between captures, in the reporter's manner: packages read and
+    // written, services restarted, a program that grows, memory rewritten.
+    let steps = [
+        "sleep 20",
+        "cat /usr/lib/x86_64-linux-gnu/*.so* >/dev/null 2>&1; cp -a /usr/share/doc /var/tmp/doc; head -c 300M /dev/urandom >/dev/shm/a; sync",
+        "systemctl restart systemd-journald systemd-logind systemd-udevd; cp -a /usr/share/locale /var/tmp/locale 2>/dev/null; dd if=/dev/urandom of=/dev/shm/a bs=1M count=150 conv=notrunc 2>/dev/null; sync",
+        "rm -f /dev/shm/a; head -c 200M /dev/urandom >/dev/shm/b; find / -xdev >/var/tmp/files 2>/dev/null; systemctl restart cron 2>/dev/null; sync",
+        "rm -rf /var/tmp/doc; head -c 100M /dev/urandom >/dev/shm/c; cat /usr/bin/* >/dev/null 2>&1; sync",
+    ];
+    let mut snapshots: Vec<Vec<(u64, bool)>> = Vec::new();
+    for (at, step) in steps.iter().enumerate() {
+        type_line(
+            &vm,
+            &format!("{step}; echo virtax-try: step{at}-$((40 + 2))"),
+        )
+        .await;
+        console
+            .wait(
+                &format!("virtax-try: step{at}-42"),
+                Duration::from_secs(600),
+            )
+            .await;
+        let _ = vm.pause();
+        snapshots.push(pages_of(&file, size));
+        vm.resume().expect("resumed");
+    }
+    let mut layers: Vec<Vec<bool>> = vec![snapshots[0].iter().map(|(_, zero)| !zero).collect()];
+    for pair in snapshots.windows(2) {
+        layers.push(
+            pair[0]
+                .iter()
+                .zip(&pair[1])
+                .map(|(before, after)| before.0 != after.0)
+                .collect(),
+        );
+    }
+    for depth in 2..=layers.len() {
+        let (held, newest) = first_copy(&layers[..depth]);
+        let mib = |pages: usize| pages as f64 * 4096.0 / f64::from(1 << 20);
+        println!(
+            "\nvirtax-try: {depth} layers: layers {:?} MiB; a first copy brings {:.0} MiB today, {:.0} MiB of each page once: {:.0}% fewer",
+            layers[..depth]
+                .iter()
+                .map(|layer| mib(layer.iter().filter(|x| **x).count()).round())
+                .collect::<Vec<_>>(),
+            mib(held),
+            mib(newest),
+            100.0 * (1.0 - newest as f64 / held as f64)
+        );
+    }
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+}
