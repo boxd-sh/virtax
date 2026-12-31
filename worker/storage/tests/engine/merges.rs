@@ -417,3 +417,163 @@ fn a_merge_the_record_took_opens_in_its_place_after_a_restart_swapped_or_not() {
         let _ = engine.stop();
     }
 }
+
+/// Whether `layer` has a dir on worker-0's disk.
+fn on_disk(place: &Place, layer: &str) -> bool {
+    place
+        .dir
+        .path()
+        .join("worker-0")
+        .join("layers")
+        .join(layer)
+        .exists()
+}
+
+/// The merges the engine holds unfinished, as a Sizes says them.
+fn unfinished(engine: &Engine) -> Vec<(String, Vec<String>, String)> {
+    engine
+        .unfinished_merges()
+        .into_iter()
+        .map(|merge| (merge.volume, merge.run, merge.into))
+        .collect()
+}
+
+/// Seals nothing of `layer` in the record: its merge was told and the
+/// record did not take it.
+fn not_taken(place: &Place, layer: &str) {
+    let into = AnyLayer::Disk(name(layer));
+    let mut state = place.record.state.lock().expect("record");
+    for segment in &mut state.segments {
+        if segment.layer() == Some(&into) {
+            segment.usage = Use::Held {
+                by: NodeName::from("worker-0"),
+                layer: into.clone(),
+            };
+        }
+    }
+}
+
+/// A merge cut by a restart is named unfinished by the engine started
+/// again, with its volume and run, and given up by an OrderForget of its
+/// layer: every place it held given back, its dir gone, named no more.
+#[test]
+fn a_merge_cut_by_a_restart_is_named_unfinished_and_given_up_by_a_forget_of_its_layer() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let (engine, _, _, _model) = three_frozen(&place, size);
+    let run = vec![name("v-1"), name("v-2")];
+    virtax_storage::engine::hold_whole_under(place.dir.path(), true);
+    assert!(engine.merge(&volume(), &run, &name("m-1")).is_err());
+    virtax_storage::engine::hold_whole_under(place.dir.path(), false);
+    let cut: BTreeSet<(PoolName, u64)> = uses_of(&place, "m-1")
+        .into_iter()
+        .map(|(at, _)| at)
+        .collect();
+    assert!(!cut.is_empty());
+    let _ = engine.stop();
+    drop(engine);
+    chain_again(&place, size, false);
+    let engine = place.worker("worker-0");
+    let _disk = engine.warm(&volume()).expect("warm after the restart");
+    let said = vec![(
+        "v".to_owned(),
+        vec!["v-1".to_owned(), "v-2".to_owned()],
+        "m-1".to_owned(),
+    )];
+    assert_eq!(
+        unfinished(&engine),
+        said,
+        "named unfinished after the restart"
+    );
+    let refused = engine
+        .forget(&[LocalLayer::Disk(name("m-1"))])
+        .expect("the give-up");
+    assert!(refused.is_empty(), "nothing refused: {refused:?}");
+    assert_eq!(
+        given_back(&place, "m-1"),
+        cut,
+        "every place it held is given back"
+    );
+    assert!(!on_disk(&place, "m-1"), "its dir is gone");
+    assert!(unfinished(&engine).is_empty(), "named no more");
+    let _ = engine.stop();
+    drop(engine);
+    let engine = place.worker("worker-0");
+    assert!(unfinished(&engine).is_empty(), "nor after a restart");
+    let _ = engine.stop();
+}
+
+/// A merge told and not taken by the record is named unfinished while it
+/// runs on, and after a restart; its give-up gives back the places it is
+/// made of; a merge the record took is not given up, its give-up refused
+/// with nothing touched, and once swapped in it is named no more, after a
+/// restart too.
+#[test]
+fn a_merge_not_taken_is_given_up_and_one_taken_is_refused_then_settled_by_its_swap() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let (engine, _, _, model) = three_frozen(&place, size);
+    let run = vec![name("v-1"), name("v-2")];
+    engine
+        .merge(&volume(), &run, &name("m-1"))
+        .expect("the merge");
+    assert_eq!(unfinished(&engine).len(), 1, "told merged, not swapped in");
+    let refused = engine
+        .forget(&[LocalLayer::Disk(name("m-1"))])
+        .expect("the give-up of a merge taken");
+    assert!(
+        matches!(
+            refused.as_slice(),
+            [Refused {
+                by: InUse::Taken,
+                ..
+            }]
+        ),
+        "refused as taken: {refused:?}"
+    );
+    assert!(on_disk(&place, "m-1"), "nothing of it touched");
+    assert!(given_back(&place, "m-1").is_empty());
+    assert!(uses_of(&place, "m-1").iter().all(|(_, sealed)| *sealed));
+    engine
+        .replace(&volume(), &run, &name("m-1"))
+        .expect("the swap");
+    until_replaced(&place, "m-1", 1);
+    assert!(unfinished(&engine).is_empty(), "swapped in: named no more");
+    model.check(&engine.disk(&volume()).expect("the disk"));
+    let _ = engine.stop();
+    drop(engine);
+    chain_again(&place, size, true);
+    let engine = place.worker("worker-0");
+    assert!(unfinished(&engine).is_empty(), "nor after a restart");
+    let _ = engine.stop();
+    drop(engine);
+
+    let place = Place::small();
+    let (engine, _, _, _model) = three_frozen(&place, size);
+    engine
+        .merge(&volume(), &run, &name("m-1"))
+        .expect("the merge");
+    let _ = engine.stop();
+    drop(engine);
+    not_taken(&place, "m-1");
+    chain_again(&place, size, false);
+    let engine = place.worker("worker-0");
+    let _disk = engine.warm(&volume()).expect("warm after the restart");
+    assert_eq!(unfinished(&engine).len(), 1, "named after the restart");
+    let made: BTreeSet<(PoolName, u64)> = uses_of(&place, "m-1")
+        .into_iter()
+        .map(|(at, _)| at)
+        .collect();
+    let refused = engine
+        .forget(&[LocalLayer::Disk(name("m-1"))])
+        .expect("the give-up");
+    assert!(refused.is_empty(), "nothing refused: {refused:?}");
+    assert_eq!(
+        given_back(&place, "m-1"),
+        made,
+        "the places it is made of are given back"
+    );
+    assert!(!on_disk(&place, "m-1"));
+    assert!(unfinished(&engine).is_empty());
+    let _ = engine.stop();
+}

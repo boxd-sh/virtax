@@ -152,6 +152,7 @@ fn sizes(fresh: bool) -> wire::talk_answer::Said {
         keeps_pins: false,
         lets_go: false,
         merges: false,
+        unfinished_merges: Vec::new(),
     }))
 }
 

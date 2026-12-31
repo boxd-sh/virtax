@@ -3222,6 +3222,7 @@ impl StorageLink for FakeStorage {
                     keeps_pins: false,
                     lets_go,
                     merges: false,
+                    unfinished_merges: Vec::new(),
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;

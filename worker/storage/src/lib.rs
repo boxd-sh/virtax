@@ -415,6 +415,13 @@ pub async fn serve(
         pieces: engine::PIECES,
     })?;
     engine.keep_identity(identity);
+    let merging = Arc::downgrade(&engine);
+    link.unfinished_merges_from(Box::new(move || {
+        merging
+            .upgrade()
+            .map(|engine| engine.unfinished_merges())
+            .unwrap_or_default()
+    }));
     tracing::info!(
         most_mib = engine.packed_assets().1 >> 20,
         "the assets a point's state is kept with are packed once a seen file and kept for the next, at most this much, each let go after ten minutes unused"
