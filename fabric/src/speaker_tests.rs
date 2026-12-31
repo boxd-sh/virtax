@@ -1397,6 +1397,7 @@ fn a_link_whose_check_failed_carries_the_route_a_switch_without_bfd_tells_after_
     let (to_first, first_in) = mpsc::unbounded_channel();
     let (to_second, second_in) = mpsc::unbounded_channel();
     let (stall, stalled) = tokio::sync::oneshot::channel::<()>();
+    let (resume, resumed) = std::sync::mpsc::channel::<()>();
     let (tid, go) = elsewhere(move || {
         runtime().block_on(async move {
             let first = tokio::spawn(crate::link::run(
@@ -1407,11 +1408,10 @@ fn a_link_whose_check_failed_carries_the_route_a_switch_without_bfd_tells_after_
                 right_events.clone(),
             ));
             let _ = stalled.await;
-            // The switch answers nothing, its sockets left open: the left
-            // end's check expires (within a second at BFD's fast rate, three
-            // at its slow one) and the left end ends the session, before the
-            // session's hold time of nine would.
-            std::thread::sleep(Duration::from_secs(4));
+            // The switch answers nothing, its sockets left open, until the
+            // test has seen the left end's check expire and its session end:
+            // this thread's runtime is held, so nothing of the switch's runs.
+            let _ = resumed.recv();
             first.abort();
             let _ = first.await;
             crate::link::run(
@@ -1476,111 +1476,81 @@ fn a_link_whose_check_failed_carries_the_route_a_switch_without_bfd_tells_after_
             left_in,
             left_events,
         ));
-        let mut own = None;
-        assert!(
-            drive(
-                &mut core,
-                &mut left,
-                &mut right,
-                Duration::from_secs(30),
-                |ours, event| match event {
-                    LinkEvent::Up { own: theirs, .. } if !ours => {
-                        own = Some(*theirs);
-                        true
-                    }
-                    _ => false,
-                }
-            )
-            .await,
-            "the switch's end of the first session comes up"
-        );
-        let own = own.expect("the switch's address");
-        let _ = to_first.send(Carried::Send(vec![announce_endpoint(switch, own)], None));
+        // Each step waits for what it is about, however long a loaded host
+        // takes, within a bound no healthy run comes near. The switch tells
+        // its route on every session it has, as a switch does: a session
+        // that loses the collision of both ends opening at once takes what
+        // was told on it along.
+        const STEP: Duration = Duration::from_secs(60);
+        let tell = |to: &mpsc::UnboundedSender<Carried>, own: Ipv6Addr| {
+            let _ = to.send(Carried::Send(vec![announce_endpoint(switch, own)], None));
+        };
         let mut checked = false;
         assert!(
-            drive(
-                &mut core,
-                &mut left,
-                &mut right,
-                Duration::from_secs(20),
-                |ours, event| {
-                    checked |= ours && matches!(event, LinkEvent::Checked(crate::bfd::Change::Up));
-                    held()
+            drive(&mut core, &mut left, &mut right, STEP, |ours, event| {
+                match (ours, event) {
+                    (false, LinkEvent::Up { own, .. }) => tell(&to_first, *own),
+                    (true, LinkEvent::Checked(crate::bfd::Change::Up)) => checked = true,
+                    _ => {}
                 }
-            )
+                checked && held()
+            })
             .await,
             "the route is carried once BFD is up"
         );
-        assert!(checked, "BFD came up on the first session");
 
-        // BFD settles to its fast rate before the switch falls silent.
-        tokio::time::sleep(Duration::from_secs(2)).await;
         let _ = stall.send(());
         let mut expired = false;
+        let mut ended = None;
         assert!(
-            drive(
-                &mut core,
-                &mut left,
-                &mut right,
-                Duration::from_secs(20),
-                |ours, event| {
-                    expired |= ours
-                        && matches!(
-                            event,
-                            LinkEvent::Checked(crate::bfd::Change::Down(
-                                crate::bfd::Why::DetectionTimeExpired
-                            ))
-                        );
-                    ours && matches!(event, LinkEvent::Down(_))
+            drive(&mut core, &mut left, &mut right, STEP, |ours, event| {
+                match (ours, event) {
+                    (
+                        true,
+                        LinkEvent::Checked(crate::bfd::Change::Down(
+                            crate::bfd::Why::DetectionTimeExpired,
+                        )),
+                    ) => expired = true,
+                    (true, LinkEvent::Down(why)) => ended = Some((expired, why.clone())),
+                    _ => {}
                 }
-            )
+                ended.is_some()
+            })
             .await,
             "the session ends"
         );
-        assert!(expired, "BFD expired before the session ended");
+        assert_eq!(
+            ended,
+            Some((true, crate::session::Ended::CheckFailed)),
+            "BFD expired, and the session ended for it"
+        );
         assert!(!held(), "a path BFD found dead carries nothing");
+        let _ = resume.send(());
 
-        let mut own = None;
+        // The switch comes back without BFD and tells the same route on each
+        // of its sessions: it is carried only once the left end's latest
+        // session has waited for BFD in vain.
         let mut left_up = None;
+        let mut carried_after = None;
         assert!(
-            drive(
-                &mut core,
-                &mut left,
-                &mut right,
-                Duration::from_secs(40),
-                |ours, event| {
-                    if ours && matches!(event, LinkEvent::Up { .. }) {
-                        left_up = Some(Instant::now());
-                    }
-                    if let (false, LinkEvent::Up { own: theirs, .. }) = (ours, event) {
-                        own = Some(*theirs);
-                    }
-                    own.is_some() && left_up.is_some()
+            drive(&mut core, &mut left, &mut right, STEP, |ours, event| {
+                match (ours, event) {
+                    (false, LinkEvent::Up { own, .. }) => tell(&to_second, *own),
+                    (true, LinkEvent::Up { .. }) => left_up = Some(Instant::now()),
+                    _ => {}
                 }
-            )
-            .await,
-            "a new session comes up with the switch that runs no BFD"
-        );
-        let (own, left_up) = (
-            own.expect("its address"),
-            left_up.expect("the left end's up"),
-        );
-        let _ = to_second.send(Carried::Send(vec![announce_endpoint(switch, own)], None));
-        assert!(
-            drive(
-                &mut core,
-                &mut left,
-                &mut right,
-                Duration::from_secs(20),
-                |_, _| held()
-            )
+                if held() {
+                    carried_after = left_up.map(|up| up.elapsed());
+                }
+                held()
+            })
             .await,
             "the same route is carried again"
         );
+        let carried_after = carried_after.expect("carried on a session the left end said up");
         assert!(
-            left_up.elapsed() >= WAIT.mul_f32(0.9),
-            "only once the session has waited for BFD: {:?}",
-            left_up.elapsed()
+            carried_after >= WAIT.mul_f32(0.9),
+            "only once the session has waited for BFD: {carried_after:?}"
         );
         task.abort();
         let _ = task.await;
