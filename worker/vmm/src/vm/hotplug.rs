@@ -68,17 +68,72 @@ pub struct Hotplug {
     /// Where the devices the machine lets go of are ended, off the thread of
     /// the processor that let them go ([`Ending`]).
     ending: Mutex<Option<std::sync::mpsc::Sender<Ending>>>,
+    /// The thread that ends them, joined as the hotplug goes, so that what
+    /// the machine let go of has ended before its vmm says it stopped.
+    ender: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// The processors held back until the machine's guest says, by writing
     /// the generation's bit to EVENTS, that it has taken the new randomness
     /// of a carry: let go at that word.
     taking: Mutex<Option<Arc<super::vcpu::Gate>>>,
 }
 
-/// The slots whose device has ended, for the unplugs that wait on them.
+/// How many devices have ended at each slot that an unplug waited on: an
+/// unplug notes the count as it begins and is answered once it has risen,
+/// so that two unplugs of one slot never take each other's end.
 #[derive(Default)]
 struct Ended {
-    slots: Mutex<u32>,
+    counts: Mutex<[u64; 32]>,
     told: Condvar,
+}
+
+impl Ended {
+    /// The devices at `awaited`'s slots have ended.
+    fn said(&self, awaited: u32) {
+        let mut counts = lock(&self.counts);
+        for (slot, count) in counts.iter_mut().enumerate() {
+            if awaited & bit(slot) != 0 {
+                *count += 1;
+            }
+        }
+        drop(counts);
+        self.told.notify_all();
+    }
+}
+
+/// Says `awaited` ended once dropped, on unwind too: a device whose end
+/// panics never leaves its unplug waiting.
+struct Saying<'a>(&'a Ended, u32);
+
+impl Drop for Saying<'_> {
+    fn drop(&mut self) {
+        self.0.said(self.1);
+    }
+}
+
+/// Ends what the machine let go of at one write of EJECTED, says the slots
+/// unplugs wait on ended, then tells what was let go late on a thread of its
+/// own: what is told takes the vmm's orders, one of which may wait on an
+/// unplug that waits on the next end here.
+fn ended(ended: &Ended, ending: Ending) {
+    let Ending {
+        taken,
+        awaited,
+        late,
+        told,
+    } = ending;
+    let saying = Saying(ended, awaited);
+    drop(taken);
+    drop(saying);
+    if let Some(told) = told
+        && !late.is_empty()
+    {
+        std::thread::spawn(move || {
+            for (kind, name) in late {
+                tracing::info!(device = %name, "the machine let go of a device: it no longer has it");
+                told(kind, name);
+            }
+        });
+    }
 }
 
 /// What the machine let go of at one write of EJECTED: ended on the
@@ -92,6 +147,21 @@ struct Ending {
     awaited: u32,
     late: Vec<(crate::proto::saved::Kind, String)>,
     told: Option<LetGoLate>,
+}
+
+/// Joins the ending thread once its channel is closed: it ends what is left
+/// in it first. Bounded by those devices' own ends (a net's vhost file and
+/// threads, a block's link to its storage server, each ended within the
+/// vmm's own bound), and never more of them than the vmm plugged in.
+impl Drop for Hotplug {
+    fn drop(&mut self) {
+        drop(lock(&self.ending).take());
+        if let Some(thread) = lock(&self.ender).take()
+            && thread.join().is_err()
+        {
+            tracing::error!("the thread that ended the devices the machine let go of panicked");
+        }
+    }
 }
 
 /// The slot a device goes in at, and the device, once the one it replaces
@@ -124,6 +194,7 @@ impl Hotplug {
             stopping: AtomicBool::new(false),
             ended: Arc::default(),
             ending: Mutex::new(None),
+            ender: Mutex::new(None),
             taking: Mutex::new(None),
             #[cfg(test)]
             refusing: std::sync::atomic::AtomicBool::new(false),
@@ -147,6 +218,7 @@ impl Hotplug {
             stopping: AtomicBool::new(false),
             ended: Arc::default(),
             ending: Mutex::new(None),
+            ender: Mutex::new(None),
             taking: Mutex::new(None),
             #[cfg(test)]
             refusing: std::sync::atomic::AtomicBool::new(false),
@@ -165,68 +237,48 @@ impl Hotplug {
             None => ending,
         };
         let (sending, endings) = std::sync::mpsc::channel::<Ending>();
-        let ended = Arc::clone(&self.ended);
+        let ending_here = Arc::clone(&self.ended);
         let begun = std::thread::Builder::new()
             .name(String::from("vmm-unplugged"))
             .spawn(move || {
-                for Ending {
-                    taken,
-                    awaited,
-                    late,
-                    told,
-                } in endings
-                {
-                    drop(taken);
-                    *lock(&ended.slots) |= awaited;
-                    ended.told.notify_all();
-                    if let Some(told) = told {
-                        for (kind, name) in late {
-                            tracing::info!(device = %name, "the machine let go of a device: it no longer has it");
-                            told(kind, name);
-                        }
-                    }
+                for ending in endings {
+                    ended(&ending_here, ending);
                 }
             });
         match begun {
-            Ok(_) => {
+            Ok(thread) => {
                 let _ = sending.send(ending);
                 *sender = Some(sending);
+                *lock(&self.ender) = Some(thread);
             }
             Err(error) => {
                 // No thread to end it on: ended here, as before, rather than
                 // never.
                 tracing::warn!(%error, "no thread ends the devices the machine let go of: this one is ended on its processor's");
                 drop(sender);
-                let Ending {
-                    taken,
-                    awaited,
-                    late,
-                    told,
-                } = ending;
-                drop(taken);
-                *lock(&self.ended.slots) |= awaited;
-                self.ended.told.notify_all();
-                if let Some(told) = told {
-                    for (kind, name) in late {
-                        told(kind, name);
-                    }
-                }
+                ended(&self.ended, ending);
             }
         }
     }
 
-    /// Waits until the device at `slot`, which the machine let go of, has
-    /// ended: an unplug is answered only then.
-    fn until_ended(&self, slot: usize) {
-        let mut ended = lock(&self.ended.slots);
-        while *ended & bit(slot) == 0 {
-            ended = self
+    /// How many devices have ended at `slot` for the unplugs that waited on
+    /// it: an unplug notes it before it asks.
+    fn ends_at(&self, slot: usize) -> u64 {
+        lock(&self.ended.counts)[slot]
+    }
+
+    /// Waits until a device at `slot`, which the machine let go of, has
+    /// ended since the unplug that noted `since` began: it is answered only
+    /// then.
+    fn until_ended(&self, slot: usize, since: u64) {
+        let mut counts = lock(&self.ended.counts);
+        while counts[slot] <= since {
+            counts = self
                 .ended
                 .told
-                .wait(ended)
+                .wait(counts)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        *ended &= !bit(slot);
     }
 
     /// Lets every processor of `gate` run once the guest says it has taken
@@ -364,7 +416,7 @@ impl Hotplug {
             pending.down |= bit(slot);
             pending.awaited |= bit(slot);
         }
-        *lock(&self.ended.slots) &= !bit(slot);
+        let since = self.ends_at(slot);
         if let Err(error) = self.raise(Event::Slots) {
             lock(&self.pending).awaited &= !bit(slot);
             return Err(error);
@@ -390,7 +442,7 @@ impl Hotplug {
                     pending.ejected &= !bit(slot);
                     drop(pending);
                     drop(root);
-                    self.until_ended(slot);
+                    self.until_ended(slot, since);
                     return Ok(Ejected::ByTheMachine);
                 }
                 pending.down &= !bit(slot);
@@ -419,7 +471,7 @@ impl Hotplug {
         pending.ejected &= !bit(slot);
         pending.awaited &= !bit(slot);
         drop(pending);
-        self.until_ended(slot);
+        self.until_ended(slot, since);
         Ok(Ejected::ByTheMachine)
     }
 
@@ -467,8 +519,7 @@ impl Hotplug {
         // (`until_ended`); what is told as let go late is told after its end,
         // and may wait on the vmm's orders.
         if taken.is_empty() {
-            *lock(&self.ended.slots) |= waited_on;
-            self.ended.told.notify_all();
+            self.ended.said(waited_on);
         } else {
             self.end(Ending {
                 taken,
@@ -1266,6 +1317,151 @@ mod tests {
         assert!(
             ended_then,
             "the unplug is answered before its device has ended"
+        );
+    }
+
+    /// A device whose end panics.
+    struct Breaking(Label);
+
+    impl super::super::pci::Function for Breaking {
+        fn label(&self) -> &Label {
+            &self.0
+        }
+        fn config_read(&mut self, _offset: usize, data: &mut [u8]) {
+            data.fill(0);
+        }
+        fn config_write(&mut self, _offset: usize, _data: &[u8]) {}
+        fn bar(&self) -> Option<(u64, u64)> {
+            None
+        }
+        fn bar_read(&mut self, _offset: u64, data: &mut [u8]) {
+            data.fill(0);
+        }
+        fn bar_write(&mut self, _offset: u64, _data: &[u8]) {}
+        fn quiesce(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn thaw(&mut self) {}
+        fn save(&mut self) -> anyhow::Result<saved::Device> {
+            Ok(saved::Device::default())
+        }
+        fn restore(&mut self, _device: &saved::Device) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for Breaking {
+        fn drop(&mut self) {
+            panic!("the device's end fails, for a test");
+        }
+    }
+
+    /// What is told of a device let go late takes the vmm's orders, which an
+    /// unplug holds while it waits: a device let go late, then one an unplug
+    /// waits on, in two writes, and the unplug is answered all the same.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_device_let_go_late_never_holds_the_end_of_one_an_unplug_waits_on() {
+        let vm = crate::vm::arch::machine_for_tests();
+        let root = Arc::new(Mutex::new(Root::new()));
+        let hotplug = Arc::new(Hotplug::new(
+            root.clone(),
+            Arc::new(vm),
+            crate::vm::arch::EVENT_INTERRUPT,
+        ));
+        // The vmm's orders: an unplug holds them while it waits, and what
+        // is told as let go late takes them.
+        let orders = Arc::new(Mutex::new(()));
+        hotplug.on_let_go_late(Arc::new({
+            let orders = orders.clone();
+            move |_, _| drop(orders.lock().unwrap())
+        }));
+        let late = lock(&root).free().expect("a free slot");
+        assert!(lock(&root).place(late, disk("late")));
+        let awaited = lock(&root).free().expect("another free slot");
+        assert!(lock(&root).place(awaited, disk("awaited")));
+        let held = orders.lock().unwrap();
+        let waiting = std::thread::spawn({
+            let hotplug = hotplug.clone();
+            move || hotplug.eject(awaited, Duration::from_secs(30))
+        });
+        let asked = Instant::now();
+        while lock(&hotplug.pending).down & bit(awaited) == 0 {
+            assert!(asked.elapsed() < Duration::from_secs(5), "the unplug asks");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Registers(hotplug.clone()).write(EJECTED, &bit(late).to_le_bytes());
+        Registers(hotplug.clone()).write(EJECTED, &bit(awaited).to_le_bytes());
+        while !waiting.is_finished() {
+            assert!(
+                asked.elapsed() < Duration::from_secs(5),
+                "the unplug waits behind what is told of a device let go late"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            waiting.join().unwrap().expect("ejected"),
+            Ejected::ByTheMachine
+        );
+        drop(held);
+    }
+
+    /// The hotplug goes only once what the machine let go of has ended: its
+    /// vmm says the machine stopped after that end, never before.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_hotplug_goes_only_once_what_was_let_go_has_ended() {
+        let Bench { root, hotplug, .. } = with_late();
+        let ended = Arc::new(AtomicBool::new(false));
+        let slot = lock(&root).free().expect("a free slot");
+        let label = Label {
+            kind: saved::Kind::Net,
+            name: String::from("eth0"),
+        };
+        assert!(lock(&root).place(slot, Box::new(Closing(label, ended.clone()))));
+        Registers(hotplug.clone()).write(EJECTED, &bit(slot).to_le_bytes());
+        assert!(
+            !ended.load(Ordering::SeqCst),
+            "the device ends off the processor"
+        );
+        drop(hotplug);
+        assert!(
+            ended.load(Ordering::SeqCst),
+            "the hotplug went before the device it let go of ended"
+        );
+    }
+
+    /// A device whose end panics leaves no unplug waiting on it.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_device_whose_end_panics_leaves_no_unplug_waiting() {
+        let Bench { root, hotplug, .. } = with_late();
+        let slot = lock(&root).free().expect("a free slot");
+        let label = Label {
+            kind: saved::Kind::Block,
+            name: String::from("broken"),
+        };
+        assert!(lock(&root).place(slot, Box::new(Breaking(label))));
+        let waiting = std::thread::spawn({
+            let hotplug = hotplug.clone();
+            move || hotplug.eject(slot, Duration::from_secs(30))
+        });
+        let asked = Instant::now();
+        while lock(&hotplug.pending).down & bit(slot) == 0 {
+            assert!(asked.elapsed() < Duration::from_secs(5), "the unplug asks");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Registers(hotplug.clone()).write(EJECTED, &bit(slot).to_le_bytes());
+        while !waiting.is_finished() {
+            assert!(
+                asked.elapsed() < Duration::from_secs(5),
+                "the unplug waits for ever"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            waiting.join().unwrap().expect("ejected"),
+            Ejected::ByTheMachine
         );
     }
 }
