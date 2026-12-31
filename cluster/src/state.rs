@@ -132,6 +132,7 @@ pub mod networks;
 pub mod pins;
 pub mod places;
 pub mod points;
+pub mod replaced;
 #[cfg(feature = "keeper-rig")]
 pub mod rig;
 pub mod runs;
@@ -189,6 +190,7 @@ pub use networks::{
 pub use pins::PinsHeld;
 pub use places::{Places, PoolPlaces, first_places_missed};
 pub use points::{ByDisk, ByMachine, ByOf, PointEnvFrom, PointSecret, Points, Taken, Unready};
+pub use replaced::{ReplacedTop, Replacements};
 #[cfg(test)]
 pub(crate) use streamed::each_row_as_before;
 pub(crate) use streamed::{PIECE_BYTES, Summed, each_row};

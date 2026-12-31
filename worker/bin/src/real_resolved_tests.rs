@@ -44,6 +44,7 @@ fn resolved(disk: &str, digest: &str) -> cluster::Change {
     change(cluster::change::Change::Reported(cluster::Reported {
         reported: Some(cluster::reported::Reported::Resolved(
             cluster::reported::Resolved {
+                conversion: 0,
                 disk: disk.to_owned(),
                 digest: digest.to_owned(),
             },

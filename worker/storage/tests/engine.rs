@@ -5460,6 +5460,9 @@ mod seen_bench;
 #[path = "engine/merges.rs"]
 mod merges;
 
+#[path = "engine/whole_names.rs"]
+mod whole_names;
+
 #[path = "engine/pool_reads.rs"]
 mod pool_reads;
 
@@ -6580,7 +6583,7 @@ fn a_layer_whole_in_the_pool_whose_whole_was_never_agreed_is_told_whole_again_wh
 /// A layer is told whole with its places only when this storage server began
 /// it at a freeze: a live layer opened while the view had no place of it
 /// names none when it is whole, and the live layer the freeze began names
-/// every place of it, its log, its checkpoints and its map.
+/// every place of it but its checkpoint slots: its log and its map.
 #[test]
 fn only_a_layer_begun_at_a_freeze_names_its_places_when_it_is_whole() {
     let place = Place::small();
@@ -6607,10 +6610,22 @@ fn only_a_layer_begun_at_a_freeze_names_its_places_when_it_is_whole() {
         [None],
         "opened with no place in the view: no place named"
     );
+    let slots = |at: u64| {
+        let mut kind = [0u8; 1];
+        place.pool_read(at + 6, &mut kind);
+        kind[0] == 5
+    };
     assert_eq!(
         place.record.wholes_of(&begun),
-        [Some(place.record.places_of(&begun))],
-        "begun at the freeze: every place named"
+        [Some(
+            place
+                .record
+                .places_of(&begun)
+                .into_iter()
+                .filter(|(_, at)| !slots(*at))
+                .collect()
+        )],
+        "begun at the freeze: every place named but its checkpoint slots"
     );
     let _ = engine.stop();
 }

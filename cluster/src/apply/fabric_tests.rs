@@ -141,6 +141,7 @@ fn disk(state: &mut State, id: &str) {
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(proto::reported::Reported::Ready(proto::ReadyDisk {
+                conversion: 0,
                 layer: String::new(),
                 disk: String::from(id),
                 size: 0,

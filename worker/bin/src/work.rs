@@ -7135,6 +7135,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     <virtax_machine::proto::ImageSays as prost::Message>::decode(says).ok()
                 }),
                 layer: Some(layer.clone()),
+                conversion: 0,
             }),
             Before::Unsized => Some(Change::DiskFailed {
                 disk: disk.clone(),
@@ -7286,6 +7287,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                             size: made.size,
                             says: made.says,
                             layer: Some(layer.clone()),
+                            conversion: virtax_images::CONVERSION,
                         },
                         Err(error) => Change::DiskFailed {
                             disk: disk.clone(),

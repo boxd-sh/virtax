@@ -233,6 +233,7 @@ impl Ninth {
         self.grant(&format!("{id}-base"), by, &places);
         self.stamped(by, Reported::Whole(disk_layer(&format!("{id}-base"))));
         self.report(Reported::Ready(proto::ReadyDisk {
+            conversion: 0,
             layer: String::new(),
             disk: String::from(id),
             size: 0,

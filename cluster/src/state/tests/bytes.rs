@@ -291,6 +291,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
             "waiting_said",
             vec![proto::WaitingSaid::default().encode_to_vec()],
         ),
+        ("replaced", vec![proto::Replaced::default().encode_to_vec()]),
         (
             "regions",
             vec![proto::MachineRegion::default().encode_to_vec()],

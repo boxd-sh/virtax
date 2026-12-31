@@ -157,6 +157,34 @@ fn what_the_carried_points_feed_is_what_their_rows_make_after_every_write() {
 }
 
 #[test]
+fn what_the_replaced_runs_feed_is_what_their_rows_make_after_every_write() {
+    use crate::state::Replacements;
+    fed_is_built_again::<Replacements>(
+        2_000,
+        |dice| {
+            let into = format!("m{}", dice.roll(20));
+            let run = (0..2 + dice.roll(3))
+                .map(|_| format!("l{}", dice.roll(10)))
+                .collect();
+            proto::Replaced {
+                into,
+                run,
+                readers: vec![String::from("w1")],
+            }
+        },
+        |state| {
+            let mut wanted = Derived::default();
+            for row in state.table::<Replacements>().in_order() {
+                for layer in &row.run {
+                    wanted.layers.add(LayerRef::Disk(layer.clone()));
+                }
+            }
+            wanted
+        },
+    );
+}
+
+#[test]
 fn asking_a_count_reads_one_value_and_listing_it_walks_it() {
     let mut state = State::from(proto::State::default());
     for n in 0..20u8 {

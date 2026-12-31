@@ -26,6 +26,7 @@ mod fits;
 mod named;
 mod no_room;
 mod order;
+mod piles;
 mod run;
 mod seen;
 mod store;
@@ -2773,6 +2774,7 @@ async fn the_worker_s_view_holds_the_disks_being_made_and_the_images_layers_of_t
             .propose(cluster::change::Change::Reported(cluster::Reported {
                 reported: Some(cluster::reported::Reported::Resolved(
                     cluster::reported::Resolved {
+                        conversion: 0,
                         disk: disk.to_owned(),
                         digest: digest.clone(),
                     },

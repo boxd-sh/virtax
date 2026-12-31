@@ -8689,6 +8689,14 @@ async fn below_the_ninth_rules_a_disk_removed_while_it_is_made_is_made_to_its_en
     assert!(!maker.unwanted.load(std::sync::atomic::Ordering::SeqCst));
     let registered = cluster.registered.lock().unwrap().clone();
     assert!(
+        matches!(
+            registered.as_slice(),
+            [Change::DiskReady { disk: ready, conversion, .. }]
+                if *ready == disk && *conversion == virtax_images::CONVERSION
+        ),
+        "made by this build's conversion: {registered:?}"
+    );
+    assert!(
         matches!(registered.as_slice(), [Change::DiskReady { disk: ready, .. }] if *ready == disk),
         "{registered:?}"
     );

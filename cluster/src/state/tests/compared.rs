@@ -80,6 +80,7 @@ const ORDERS: &[(&str, Order)] = &[
     ("disks_taken", Order::Beside),
     ("pins_held", Order::Free),
     ("waiting_said", Order::Free),
+    ("replaced", Order::Free),
 ];
 
 #[test]

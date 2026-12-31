@@ -5783,16 +5783,18 @@ pub(super) fn lose(shared: &Shared, layer: &Layer, why: String) -> EngineError {
 }
 
 /// Every place a frozen layer this storage server wrote from its first is
-/// made of: each segment its log still holds, each place of both checkpoint
-/// slots, and the map's places just written. The same as a switch names
-/// for a live layer, with the map.
+/// made of once whole: each segment its log still holds and the map's
+/// places just written. Its checkpoint slots are not among them: a whole
+/// layer is read by its map, never from a checkpoint, and the cluster frees
+/// every place this worker holds for it that its whole does not name, so a
+/// frozen layer keeps no place beyond those its bytes and its map are in.
+/// Nothing writes a slot of it again: a checkpoint is begun only while the
+/// layer is live, on its push, which made it whole.
 fn made_of(layer: &Layer, map: &BTreeMap<u32, PoolPlace>) -> Vec<(PoolName, u64)> {
-    let checkpoints = layer.checkpoints();
     let mut places: Vec<(PoolName, u64)> = layer
         .store
         .places()
         .iter()
-        .chain(checkpoints.places.iter().flat_map(|slot| slot.values()))
         .chain(map.values())
         .map(|place| (place.name.clone(), place.at))
         .collect();
