@@ -157,7 +157,7 @@ func (r *checkedReader) Close() (err error) {
 func extracted(img v1.Image, most int64, scratch string, whole *ends) (io.ReadCloser, *checks, error) {
 	file, err := img.ConfigFile()
 	if err != nil {
-		return nil, nil, bodyCut(err)
+		return nil, nil, err
 	}
 	layers, err := img.Layers()
 	if err != nil {

@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -13,6 +15,9 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
@@ -143,22 +148,13 @@ func TestAManifestOrConfigCutInItsBodyIsAskedAgain(t *testing.T) {
 		t.Run(strings.Trim(cut, "/"), func(t *testing.T) {
 			var whole atomic.Bool
 			_, r, reference := pushed(t, func(held http.Handler) http.Handler {
+				cutting := cutHalfWay(held, func(path string) bool { return strings.Contains(path, cut) })
 				return http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
-					if whole.Load() || q.Method != http.MethodGet || !strings.Contains(q.URL.Path, cut) {
+					if whole.Load() {
 						held.ServeHTTP(w, q)
 						return
 					}
-					answer := httptest.NewRecorder()
-					held.ServeHTTP(answer, q)
-					for key, values := range answer.Header() {
-						w.Header()[key] = values
-					}
-					body := answer.Body.Bytes()
-					w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-					w.WriteHeader(answer.Code)
-					_, _ = w.Write(body[:len(body)/2])
-					w.(http.Flusher).Flush()
-					panic(http.ErrAbortHandler)
+					cutting.ServeHTTP(w, q)
 				})
 			})
 			if _, _, err := fetchNamed(context.Background(), reference, "", "", r, "amd64", true); err == nil || !passing(err) {
@@ -220,5 +216,108 @@ func TestANameServerThatCannotFindOutNowIsAskedAgainAndANameThatDoesNotExistIsNo
 		if err == nil || passing(unnamed(err)) != again {
 			t.Errorf("rcode %d: %v passing is %v, want %v", rcode, err, err != nil && passing(err), again)
 		}
+	}
+}
+
+// cutHalfWay answers as held does, but stops the body of a GET whose path
+// `cuts` says half way, its full Content-Length said: a connection cut.
+func cutHalfWay(held http.Handler, cuts func(path string) bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if q.Method != http.MethodGet || !cuts(q.URL.Path) {
+			held.ServeHTTP(w, q)
+			return
+		}
+		answer := httptest.NewRecorder()
+		held.ServeHTTP(answer, q)
+		for key, values := range answer.Header() {
+			w.Header()[key] = values
+		}
+		body := answer.Body.Bytes()
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(answer.Code)
+		_, _ = w.Write(body[:len(body)/2])
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	})
+}
+
+// An image of many variants whose index comes whole and whose variant's
+// manifest is cut in its body is asked again, as a manifest cut at the
+// name is: the variant's is fetched after the name's.
+func TestAVariantsManifestCutInItsBodyIsAskedAgain(t *testing.T) {
+	held := registry.New()
+	var writing, whole atomic.Bool
+	writing.Store(true)
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if writing.Load() || whole.Load() {
+			held.ServeHTTP(w, q)
+			return
+		}
+		cutHalfWay(held, func(path string) bool { return strings.Contains(path, "/manifests/sha256:") }).ServeHTTP(w, q)
+	}))
+	defer s.Close()
+	r, reference := trusting(t, s), named(t, s)
+	img, err := random.Image(64, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := mutate.AppendManifests(empty.Index, mutate.IndexAddendum{
+		Add:        img,
+		Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: "amd64"}},
+	})
+	if err := remote.WriteIndex(reference, index, remote.WithTransport(r.transport())); err != nil {
+		t.Fatal(err)
+	}
+	writing.Store(false)
+	if _, _, err := fetchNamed(context.Background(), reference, "", "", r, "amd64", true); err == nil || !passing(err) {
+		t.Fatalf("the variant's manifest cut: %v is not passing", err)
+	}
+	whole.Store(true)
+	if _, _, err := fetchNamed(context.Background(), reference, "", "", r, "amd64", true); err != nil {
+		t.Fatalf("served whole: %v", err)
+	}
+}
+
+// truncatedJSON is JSON that ends early, as a push broken half way leaves
+// it, with the digest of those very bytes.
+const truncatedJSON = `{"architecture":"amd64","os":"lin`
+
+func digestOf(b []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(b)) }
+
+// A manifest, and a config, that came whole and whose JSON ends early are
+// the image's own fault: unusable at once, never asked again. Only an
+// answer's body that stops before its length is a cut.
+func TestAManifestOrConfigWholeButOfTruncatedJSONIsUnusable(t *testing.T) {
+	config := []byte(truncatedJSON)
+	whole := []byte(fmt.Sprintf(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":%q,"size":%d},"layers":[]}`, digestOf(config), len(config)))
+	for which, manifest := range map[string][]byte{
+		"manifest": []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"appl`),
+		"config":   whole,
+	} {
+		t.Run(which, func(t *testing.T) {
+			s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+				switch {
+				case q.URL.Path == "/v2/":
+					w.WriteHeader(http.StatusOK)
+				case strings.HasSuffix(q.URL.Path, "/manifests/c"):
+					w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+					w.Header().Set("Docker-Content-Digest", digestOf(manifest))
+					w.Header().Set("Content-Length", strconv.Itoa(len(manifest)))
+					if q.Method == http.MethodGet {
+						_, _ = w.Write(manifest)
+					}
+				case strings.HasSuffix(q.URL.Path, "/blobs/"+digestOf(config)):
+					w.Header().Set("Content-Length", strconv.Itoa(len(config)))
+					_, _ = w.Write(config)
+				default:
+					http.NotFound(w, q)
+				}
+			}))
+			defer s.Close()
+			_, _, err := fetchNamed(context.Background(), named(t, s), "", "", trusting(t, s), "amd64", true)
+			if err == nil || passing(err) {
+				t.Fatalf("whole, of truncated JSON: %v is passing", err)
+			}
+		})
 	}
 }

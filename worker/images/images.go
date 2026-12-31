@@ -286,7 +286,7 @@ func fetch(ctx context.Context, reference name.Reference, username, password str
 func asking(ctx context.Context, reference name.Reference, username, password string, r *reach) []remote.Option {
 	return []remote.Option{
 		remote.WithContext(ctx),
-		remote.WithTransport(keptFor(notingEnds{notingRetryAfter{r.transport()}}, reference, username != "" || password != "", r.anyTokenHost)),
+		remote.WithTransport(keptFor(notingEnds{notingRetryAfter{sayingCuts{r.transport()}}}, reference, username != "" || password != "", r.anyTokenHost)),
 		remote.WithAuth(authenticator(username, password)),
 	}
 }
@@ -301,7 +301,6 @@ func fetchNamed(ctx context.Context, reference name.Reference, username, passwor
 		img, err = desc.Image()
 	}
 	if err != nil {
-		err = bodyCut(err)
 		// A registry that is busy is not asked again only to word its
 		// answer: what it said is the failure.
 		if passing(err) {
@@ -323,7 +322,7 @@ func fetchNamed(ctx context.Context, reference name.Reference, username, passwor
 	}
 	file, err := img.ConfigFile()
 	if err != nil {
-		return nil, v1.Hash{}, bodyCut(err)
+		return nil, v1.Hash{}, err
 	}
 	if file.Architecture != "" && file.Architecture != architecture {
 		return nil, v1.Hash{}, oursf("%s is for %s/%s, and the disk was asked for linux/%s", reference, platformSaid(file.OS), platformSaid(file.Architecture), architecture)
@@ -373,7 +372,7 @@ func pinned(image, digest string) (name.Reference, error) {
 func said(img v1.Image) ([]byte, error) {
 	file, err := img.ConfigFile()
 	if err != nil {
-		return nil, bodyCut(err)
+		return nil, err
 	}
 	config := file.Config
 	env := make(map[string]string, len(config.Env))
@@ -623,18 +622,6 @@ func virtax_images_from_url(url, reachText *C.char, stallMillis C.uint64_t, writ
 	}
 	*size = C.uint64_t(into.end)
 	return done
-}
-
-// bodyCut is err, a failure to get a manifest or a config from a registry,
-// as [cutShort] when it is the answer's body that ended before its length:
-// the registry client says so with io.ErrUnexpectedEOF alone, outside the
-// client's own error. A layer's body is [cutLayer]'s.
-func bodyCut(err error) error {
-	var asked *neturl.Error
-	if errors.Is(err, io.ErrUnexpectedEOF) && !errors.As(err, &asked) {
-		return &cutShort{err}
-	}
-	return err
 }
 
 // cutShort is a body that ended before its Content-Length: the connection
