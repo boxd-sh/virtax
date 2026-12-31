@@ -16066,6 +16066,7 @@ mod alter;
 mod asking;
 mod built;
 mod deleting;
+mod disk_merges;
 mod disks;
 pub(crate) mod durable;
 mod forgotten;
