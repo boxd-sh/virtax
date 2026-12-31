@@ -18,7 +18,7 @@ use super::hibernation::{
 use super::*;
 use crate::real::{Fitted, Real};
 
-mod guest;
+pub(super) mod guest;
 mod record;
 use guest::Guest;
 use record::Journal;
