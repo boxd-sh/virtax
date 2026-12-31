@@ -120,9 +120,12 @@ func (s *stalled) Error() string { return s.what }
 
 // passing says whether err may go another way when asked again: a
 // registry's or a server's too many requests, request timeout or error of
-// its own (a 5xx), a timeout, a stall, a connection cut or refused, or a
-// layer's download cut short (see [wire]). No such repository or tag, not
-// allowed, and an image for another architecture cannot get better.
+// its own (a 5xx), a timeout, a stall, a connection cut or refused, one the
+// server ended before it answered (reset or closed in order), a name server
+// that could not find out now, a manifest's body or a layer's download cut
+// short (see [wire]). No such repository or tag, not allowed, a name that
+// does not exist, a certificate not trusted and an image for another
+// architecture cannot get better.
 func passing(err error) bool {
 	var registry *transport.Error
 	if errors.As(err, &registry) {
@@ -145,6 +148,20 @@ func passing(err error) bool {
 		return true
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	// The client's own error around the end of its connection, before or
+	// while it read the answer's head: the server closed it in order. An
+	// end of a body read after the answer is no such error, and is passing
+	// only as [cutShort] or [cutLayer] say.
+	var asked *neturl.Error
+	if errors.As(err, &asked) && (errors.Is(asked.Err, io.EOF) || errors.Is(asked.Err, io.ErrUnexpectedEOF)) {
+		return true
+	}
+	// A name server that could not find out now (SERVFAIL, or one that does
+	// not answer), as against one that says the name does not exist.
+	var lookup *net.DNSError
+	if errors.As(err, &lookup) && lookup.IsTemporary && !lookup.IsNotFound {
 		return true
 	}
 	for _, errno := range []syscall.Errno{syscall.ECONNRESET, syscall.ECONNREFUSED, syscall.ECONNABORTED, syscall.EPIPE, syscall.ETIMEDOUT, syscall.EHOSTUNREACH, syscall.ENETUNREACH} {
@@ -284,6 +301,7 @@ func fetchNamed(ctx context.Context, reference name.Reference, username, passwor
 		img, err = desc.Image()
 	}
 	if err != nil {
+		err = bodyCut(err)
 		// A registry that is busy is not asked again only to word its
 		// answer: what it said is the failure.
 		if passing(err) {
@@ -305,7 +323,7 @@ func fetchNamed(ctx context.Context, reference name.Reference, username, passwor
 	}
 	file, err := img.ConfigFile()
 	if err != nil {
-		return nil, v1.Hash{}, err
+		return nil, v1.Hash{}, bodyCut(err)
 	}
 	if file.Architecture != "" && file.Architecture != architecture {
 		return nil, v1.Hash{}, oursf("%s is for %s/%s, and the disk was asked for linux/%s", reference, platformSaid(file.OS), platformSaid(file.Architecture), architecture)
@@ -355,7 +373,7 @@ func pinned(image, digest string) (name.Reference, error) {
 func said(img v1.Image) ([]byte, error) {
 	file, err := img.ConfigFile()
 	if err != nil {
-		return nil, err
+		return nil, bodyCut(err)
 	}
 	config := file.Config
 	env := make(map[string]string, len(config.Env))
@@ -605,6 +623,18 @@ func virtax_images_from_url(url, reachText *C.char, stallMillis C.uint64_t, writ
 	}
 	*size = C.uint64_t(into.end)
 	return done
+}
+
+// bodyCut is err, a failure to get a manifest or a config from a registry,
+// as [cutShort] when it is the answer's body that ended before its length:
+// the registry client says so with io.ErrUnexpectedEOF alone, outside the
+// client's own error. A layer's body is [cutLayer]'s.
+func bodyCut(err error) error {
+	var asked *neturl.Error
+	if errors.Is(err, io.ErrUnexpectedEOF) && !errors.As(err, &asked) {
+		return &cutShort{err}
+	}
+	return err
 }
 
 // cutShort is a body that ended before its Content-Length: the connection
