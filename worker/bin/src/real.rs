@@ -4082,8 +4082,24 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         .map(|image| image.layer.as_str().into())
         .collect();
     state.replaced = replaced_of(agreed);
+    state.asked_on = asked_on_of(agreed);
     state.making = makings_of(agreed, &state, &secrets);
     state
+}
+
+/// The worker a start or wake of each machine named, as the record keeps
+/// it while the machine waits for its disk to be let go elsewhere.
+fn asked_on_of(agreed: &Agreed) -> BTreeMap<MachineId, NodeName> {
+    agreed
+        .table::<virtax_cluster::state::AskedOn>()
+        .in_order()
+        .map(|asked| {
+            (
+                MachineId::from(asked.machine.as_str()),
+                NodeName::from(asked.worker.as_str()),
+            )
+        })
+        .collect()
 }
 
 /// From rules 17: the layers each merge replaced, by the merged layer, with
