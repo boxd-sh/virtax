@@ -140,16 +140,21 @@ fn translating(outside: &crate::Outside) -> Result<(), Error> {
     // is never translated: nat sees only what is new. Left to go, it would
     // leave by the card under the machine's own address, so it is dropped
     // there, and counted.
+    // Every forwarded packet passes the one expression `ct state invalid`;
+    // only those it holds go on to the card and the nets.
     nft(&format!(
         "table {TABLE} {{\n\
          \tset nets {{ type ipv4_addr; }}\n\
          \tcounter {UNTRANSLATED} {{ }}\n\
          \tchain out {{ type nat hook postrouting priority srcnat; policy accept; }}\n\
          \tchain leaving {{ type filter hook forward priority filter; policy accept; }}\n\
+         \tchain untranslating {{ }}\n\
          }}\n\
          flush chain {TABLE} out\n\
          flush chain {TABLE} leaving\n\
-         add rule {TABLE} leaving oifname \"{card}\" ip saddr @nets ct state invalid counter name {UNTRANSLATED} drop\n\
+         flush chain {TABLE} untranslating\n\
+         add rule {TABLE} leaving ct state invalid jump untranslating\n\
+         add rule {TABLE} untranslating oifname \"{card}\" ip saddr @nets counter name {UNTRANSLATED} drop\n\
          {within}\
          add rule {TABLE} out oifname \"{card}\" ip saddr @nets masquerade\n"
     ))
@@ -302,7 +307,8 @@ pub(crate) fn holds(
     let text = String::from_utf8_lossy(&listed.stdout);
     let rule = text.contains(&format!("oifname \"{card}\""))
         && text.contains("@nets masquerade")
-        && text.contains("ct state invalid");
+        && text.contains("jump untranslating")
+        && text.contains("@nets counter name");
     if !unanswered {
         return Ok(rule && elements(&text) == *nets);
     }
