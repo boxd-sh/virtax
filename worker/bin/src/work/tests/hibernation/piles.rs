@@ -1,11 +1,16 @@
 //! Issue #3053's two loops, on the real parts and a file pool: a machine
 //! whose disk is written a little between rounds, hibernated and woken again
 //! and again, or captured again and again with only its newest point kept.
-//! What the pool holds must level off: a disk's chain that grows by a frozen
-//! layer each round, each keeping its places for good, fills any pool. Both
-//! are red until a disk's frozen layers are merged, and so not run by
-//! default: `--ignored` runs them, and they print what the pool holds as
-//! they go.
+//! What the pool holds for the disk must level off: a disk's chain that
+//! grows by a frozen layer each round, each keeping its places for good,
+//! fills any pool. From rules 17 a disk's frozen layers are merged; but the
+//! record takes no merge while a point of the disk waits or its machine is
+//! wanted hibernated, and these rounds come faster than a merge is made, so
+//! they are not run by default: `--ignored` runs them. They print what the pool holds as they go; the machine's
+//! memory is printed too but not held to a level here, since these
+//! machines' processes are fakes that have no regions of memory, so their
+//! layers of memory are never merged: that is the host module's, tested
+//! with it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex as Locked;
@@ -21,6 +26,9 @@ const ROW: usize = 10;
 /// How many places more than at the first row the pool may hold for the
 /// machine at any later row: a few beyond what its bytes need.
 const BEYOND: u64 = 8;
+/// How long the disk's chain may be at any row, whatever it was at the
+/// first: its base, a few frozen layers not merged yet, and its live layer.
+const LEVEL: usize = 8;
 
 /// The places of the pool held or sealed, by what they are for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -72,8 +80,8 @@ fn frozen(staged: &Staged, disk: &str) -> usize {
 }
 
 /// Reads what the pool holds after `round`, says it with every row so far,
-/// and fails once it holds more than [`BEYOND`] places over the first row,
-/// for the disk or in all.
+/// and fails once it holds more than [`BEYOND`] places for the disk over
+/// the first row, or its chain is longer than at the first row.
 fn row(
     staged: &Staged,
     what: &str,
@@ -96,11 +104,11 @@ fn row(
         })
         .collect();
     eprintln!("{what}, places of the pool held:\n{}", table.join("\n"));
-    let (_, first, _) = rows[0];
-    let (_, now, _) = rows[rows.len() - 1];
+    let (_, first, first_chain) = rows[0];
+    let (_, now, chain) = rows[rows.len() - 1];
     assert!(
-        now.disk <= first.disk + BEYOND && now.all() <= first.all() + BEYOND,
-        "{what}: the pool's places held do not level off:\n{}",
+        now.disk <= first.disk + BEYOND && chain <= first_chain.max(LEVEL),
+        "{what}: the disk's places or chain do not level off:\n{}",
         table.join("\n")
     );
 }
@@ -204,7 +212,7 @@ fn detach(runtime: &tokio::runtime::Handle, blocks: &Path, volume: &str, attachm
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "#3053: red until a disk's frozen layers are merged"]
+#[ignore = "#3053: waits for the record to take a merge while a hibernation is wanted, or to merge a disk with no writer; until then every merge here is refused"]
 async fn a_machine_hibernated_and_woken_four_hundred_times_writing_a_little_between_holds_a_level_number_of_places()
  {
     virtax_storage::reserve_for_tests(1 << 30);
@@ -238,7 +246,7 @@ async fn a_machine_hibernated_and_woken_four_hundred_times_writing_a_little_betw
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "#3053: red until a disk's frozen layers are merged"]
+#[ignore = "#3053: waits for the record to take a merge while a point of the disk waits; until then a merge is refused whenever the next capture comes first, and the chain levels off only on some runs"]
 async fn a_machine_captured_a_hundred_times_keeping_its_newest_point_writing_a_little_between_holds_a_level_number_of_places()
  {
     virtax_storage::reserve_for_tests(1 << 30);
@@ -261,6 +269,42 @@ async fn a_machine_captured_a_hundred_times_keeping_its_newest_point_writing_a_l
             row(
                 &staged,
                 "captured, the newest point kept",
+                &format!("dsk-{machine}"),
+                round,
+                &mut rows,
+            );
+        }
+    }
+    assert_eq!(
+        written.read_back().await,
+        Vec::new(),
+        "every block of the disk reads back as last written"
+    );
+    staged.down().await;
+}
+
+/// The fault of #3053 plainly, and the test of its mend: a machine written a
+/// little, hibernated and woken again at once, forty times. Its disk's
+/// places and chain must hold level.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "#3053: fails until a merge is taken for a machine hibernated and woken with no pause between; the test of whichever way is chosen"]
+async fn a_machine_hibernated_and_woken_with_no_pause_between_holds_its_disk_level() {
+    virtax_storage::reserve_for_tests(1 << 30);
+    let staged = Staged::up(15).await;
+    let machine = "mch-piles-no-pause";
+    staged.machine(machine, SMALL).await;
+    let written = Written::of(&staged, machine);
+    let mut rows = Vec::new();
+    for round in 1..=40 {
+        written.one_more().await;
+        staged.hibernate(machine).await;
+        staged.until_phase(machine, model::Phase::Hibernated).await;
+        staged.wake(machine).await;
+        staged.until_phase(machine, model::Phase::Running).await;
+        if round % ROW == 0 {
+            row(
+                &staged,
+                "hibernated and woken with no pause",
                 &format!("dsk-{machine}"),
                 round,
                 &mut rows,

@@ -394,6 +394,7 @@ impl Index {
         let carried = touched::<Carried>(since);
         let places = touched::<PoolPlaces>(since);
         let images = touched::<Images>(since);
+        let replaced = touched::<virtax_cluster::state::Replacements>(since);
         let makings = touched::<Makings>(since);
         let disks = touched::<Disks>(since);
         let mut dirty = Dirty::default();
@@ -511,6 +512,10 @@ impl Index {
             if let Some(layer) = self.images.get(key) {
                 state.images.insert(layer.clone());
             }
+        }
+        // Few, and read whole again when any of them changed.
+        if !replaced.is_empty() {
+            state.replaced = super::replaced_of(agreed);
         }
         for layer in &dirty.disk_layers {
             self.disk_layer(agreed, layer, state);

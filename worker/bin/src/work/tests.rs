@@ -496,6 +496,7 @@ mod bounded;
 mod brought;
 mod calledoff;
 mod coming;
+mod disk_merges;
 mod disks;
 mod environment_gone;
 mod fetched;
@@ -2452,6 +2453,21 @@ struct Here {
     unchained: Vec<(String, Vec<String>)>,
     /// Says it takes LetGo.
     lets_go: bool,
+    /// Says it takes Merge and Replace (rules 17).
+    merges: bool,
+    /// The merges ordered: volume, run and the merged layer.
+    merged: Vec<(String, Vec<String>, String)>,
+    /// Answers no merge: each is held unfinished.
+    holds_merges: bool,
+    /// Fails every merge.
+    fails_merges: bool,
+    /// Tells every merge done of the run's first layer alone, which the
+    /// record refuses.
+    merges_refused: bool,
+    /// The replaces ordered: volume and the merged layer.
+    replaced: Vec<(String, String)>,
+    /// The merges it says it holds unfinished, with its sizes.
+    unfinished: Vec<wire::UnfinishedMerge>,
     /// The LetGo orders come: volume, and the layers named with it.
     let_go: Vec<(String, Vec<String>)>,
     /// A LetGo is not answered: a write of the volume is still on its way
@@ -2771,7 +2787,47 @@ impl FakeStorage {
                     layers: unchain.layers,
                 }))]
             }
-            O::Merge(_) | O::Replace(_) => Vec::new(),
+            O::Merge(merge) => {
+                let mut here = self.here.lock().unwrap();
+                here.merged
+                    .push((merge.volume.clone(), merge.run.clone(), merge.into.clone()));
+                if here.holds_merges {
+                    return Vec::new();
+                }
+                if here.fails_merges {
+                    return vec![told(wire::told::Told::Failed(wire::TellFailed {
+                        order: Some(wire::Ordered {
+                            order: Some(O::Merge(merge)),
+                            trace: None,
+                        }),
+                        why: String::from("the pool lends the merged layer no place"),
+                        ..Default::default()
+                    }))];
+                }
+                let refused = here.merges_refused;
+                drop(here);
+                let run = match refused {
+                    true => merge.run[..1].to_vec(),
+                    false => merge.run,
+                };
+                vec![told(wire::told::Told::Merged(wire::TellMerged {
+                    volume: merge.volume,
+                    run,
+                    into: merge.into,
+                    places: Some(wire::Places { places: Vec::new() }),
+                }))]
+            }
+            O::Replace(replace) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .replaced
+                    .push((replace.volume.clone(), replace.into.clone()));
+                vec![told(wire::told::Told::Replaced(wire::TellReplaced {
+                    volume: replace.volume,
+                    into: replace.into,
+                }))]
+            }
             O::LetGo(let_go) => {
                 let mut here = self.here.lock().unwrap();
                 here.disks.push(("let go", let_go.volume.clone()));
@@ -3211,6 +3267,8 @@ impl StorageLink for FakeStorage {
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
         }
         let lets_go = storage.here.lock().unwrap().lets_go;
+        let merges = storage.here.lock().unwrap().merges;
+        let unfinished_merges = storage.here.lock().unwrap().unfinished.clone();
         if !storage.here.lock().unwrap().never_sized {
             saying
                 .send(told(wire::told::Told::Sizes(wire::TellSizes {
@@ -3221,8 +3279,8 @@ impl StorageLink for FakeStorage {
                     answers_known_store: false,
                     keeps_pins: false,
                     lets_go,
-                    merges: false,
-                    unfinished_merges: Vec::new(),
+                    merges,
+                    unfinished_merges,
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;

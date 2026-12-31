@@ -151,6 +151,22 @@ pub enum Order {
         volume: VolumeName,
         layers: Vec<LayerName>,
     },
+    /// From rules 17: merge `run`, frozen layers of the volume open here,
+    /// bottom to top, into the new frozen layer `into`, from the pool,
+    /// behind the machine. Answered with `into` merged, every place it is
+    /// made of named; told again for an `into` merged already.
+    Merge {
+        volume: VolumeName,
+        run: Vec<LayerName>,
+        into: LayerName,
+    },
+    /// From rules 17: put `into` in the place of `run` in the volume's chain
+    /// here, as the record has it, once no read here holds the run.
+    Replace {
+        volume: VolumeName,
+        run: Vec<LayerName>,
+        into: LayerName,
+    },
 }
 
 impl From<Order> for wire::Ordered {
@@ -260,6 +276,16 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 volume: volume.0,
                 layers: layers.into_iter().map(|layer| layer.0).collect(),
             }),
+            Order::Merge { volume, run, into } => O::Merge(wire::OrderMerge {
+                volume: volume.0,
+                run: run.into_iter().map(|layer| layer.0).collect(),
+                into: into.0,
+            }),
+            Order::Replace { volume, run, into } => O::Replace(wire::OrderReplace {
+                volume: volume.0,
+                run: run.into_iter().map(|layer| layer.0).collect(),
+                into: into.0,
+            }),
             Order::Delete(segments) => O::Delete(wire::OrderDelete {
                 segments: segments
                     .into_iter()
@@ -342,8 +368,16 @@ impl TryFrom<wire::Ordered> for Order {
                 volume: unchain.volume.into(),
                 layers: unchain.layers.into_iter().map(LayerName::from).collect(),
             },
-            // Not ordered by this worker yet: the rules 17 decider orders them.
-            O::Merge(_) | O::Replace(_) => return Err(()),
+            O::Merge(merge) => Order::Merge {
+                volume: merge.volume.into(),
+                run: merge.run.into_iter().map(LayerName::from).collect(),
+                into: merge.into.into(),
+            },
+            O::Replace(replace) => Order::Replace {
+                volume: replace.volume.into(),
+                run: replace.run.into_iter().map(LayerName::from).collect(),
+                into: replace.into.into(),
+            },
             O::Follow(follow) => Order::Follow {
                 volume: follow.volume.into(),
                 through: None,
@@ -465,6 +499,13 @@ pub struct Heard {
     /// Whether the storage server said it takes LetGo: one of a build before
     /// would refuse it as an order of no kind.
     pub lets_go: bool,
+    /// Whether the storage server said it takes Merge and Replace (rules
+    /// 17): one of a build before is sent neither.
+    pub merges: bool,
+    /// The merges the storage server said, with its sizes, that it holds
+    /// unfinished: volume, run and merged layer, each taken once to be
+    /// asked again or given up.
+    pub unfinished_merges: Vec<(VolumeName, Vec<LayerName>, LayerName)>,
     /// How far each layer or point's state ordered pinned is on this worker's
     /// own disk, as the storage server last told it on this link.
     pub pinned: BTreeMap<crate::state::AnyLayer, PinnedHere>,
@@ -607,6 +648,8 @@ impl Heard {
         self.keeps_logs = false;
         self.keeps_pins = false;
         self.lets_go = false;
+        self.merges = false;
+        self.unfinished_merges.clear();
         self.pinned.clear();
         self.deletes_given_back.clear();
     }
@@ -735,7 +778,9 @@ impl Order {
             | Order::LetGo { .. }
             | Order::Follow { .. }
             | Order::TakeOver { .. }
-            | Order::Unchain { .. } => true,
+            | Order::Unchain { .. }
+            | Order::Merge { .. }
+            | Order::Replace { .. } => true,
             Order::Grow { .. }
             | Order::KnownStore { .. }
             | Order::Forget(_)
@@ -770,6 +815,8 @@ impl Order {
             | Order::Unpin { .. }
             | Order::KeepLog { .. }
             | Order::Unchain { .. }
+            | Order::Merge { .. }
+            | Order::Replace { .. }
             | Order::Delete(_) => true,
             Order::Freeze { .. }
             | Order::Save(_)
@@ -1090,6 +1137,20 @@ impl Hearing {
 
     pub fn read<T>(&self, look: impl FnOnce(&Heard) -> T) -> T {
         look(&self.heard.lock().expect("what was heard is not poisoned"))
+    }
+
+    /// Takes the merges the storage server said it holds unfinished on
+    /// `volumes`: each is taken once a conversation.
+    pub fn take_unfinished(
+        &self,
+        volumes: &[VolumeName],
+    ) -> Vec<(VolumeName, Vec<LayerName>, LayerName)> {
+        let mut heard = self.heard.lock().expect("what was heard is not poisoned");
+        let (taken, left) = std::mem::take(&mut heard.unfinished_merges)
+            .into_iter()
+            .partition(|(volume, ..)| volumes.contains(volume));
+        heard.unfinished_merges = left;
+        taken
     }
 
     pub fn failure(&self, of: &dyn Fn(&Order) -> bool) -> Option<(Order, String)> {
@@ -1445,6 +1506,8 @@ impl Link {
             | Order::Local
             | Order::KeepLog { .. }
             | Order::Unchain { .. }
+            | Order::Merge { .. }
+            | Order::Replace { .. }
             | Order::Delete(_) => {}
         }
         match &order {
@@ -2067,6 +2130,22 @@ async fn hear<C: Cluster>(
                         heard.keeps_logs = sizes.keeps_logs;
                         heard.keeps_pins = sizes.keeps_pins;
                         heard.lets_go = sizes.lets_go;
+                        heard.merges = sizes.merges;
+                        heard.unfinished_merges = sizes
+                            .unfinished_merges
+                            .iter()
+                            .map(|unfinished| {
+                                (
+                                    VolumeName::from(unfinished.volume.as_str()),
+                                    unfinished
+                                        .run
+                                        .iter()
+                                        .map(|layer| LayerName::from(layer.as_str()))
+                                        .collect(),
+                                    LayerName::from(unfinished.into.as_str()),
+                                )
+                            })
+                            .collect();
                         heard.deletes_given_back = sizes
                             .pools
                             .iter()
@@ -2335,6 +2414,18 @@ async fn hear<C: Cluster>(
                                     heard.saving.remove(whole);
                                 });
                             }
+                            Change::Merged { into, run, .. } => {
+                                tracing::info!(%into, ?run, "told merged: the record is told the run's place is the merged layer's");
+                                heard.answered(|order| {
+                                    matches!(order, Order::Merge { into: ordered, .. } if ordered == into)
+                                });
+                            }
+                            Change::LetGo { into, .. } => {
+                                tracing::info!(%into, "told replaced: no read here holds the merged run any more");
+                                heard.answered(|order| {
+                                    matches!(order, Order::Replace { into: ordered, .. } if ordered == into)
+                                });
+                            }
                             Change::Here { layer: here, .. } => {
                                 heard.answered(|order| match order {
                                     Order::Bring(layers) => {
@@ -2487,6 +2578,20 @@ fn known(state: &crate::state::State, change: &Change) -> bool {
             .volumes
             .get(volume)
             .is_some_and(|known| known.live.as_ref() == Some(live)),
+        // A merge the record took: `into` is in its namers' chains, or was
+        // let go of since.
+        Change::Merged { into, .. } => {
+            state.replaced.contains_key(into)
+                || state
+                    .volumes
+                    .values()
+                    .any(|volume| volume.frozen.contains(into))
+        }
+        // Said once: the record keeps no reader that said it.
+        Change::LetGo { into, by } => state
+            .replaced
+            .get(into)
+            .is_none_or(|replaced| !replaced.readers.contains(by)),
         // Re-told on every conversation until it is forgotten here: said
         // again only while a chain the view has still names it.
         Change::HoldsNothing { layer } => !state
@@ -2519,6 +2624,16 @@ fn layer(layer: Option<wire::AnyLayer>) -> Option<AnyLayer> {
 fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
     use wire::told::Told as T;
     Some(match told {
+        T::Merged(merged) => Change::Merged {
+            run: merged.run.into_iter().map(LayerName::from).collect(),
+            into: merged.into.into(),
+            places: places_in(merged.places).unwrap_or_default(),
+            by: node.clone(),
+        },
+        T::Replaced(replaced) => Change::LetGo {
+            into: replaced.into.into(),
+            by: node.clone(),
+        },
         T::Frozen(frozen) => Change::Frozen {
             volume: frozen.volume.into(),
             live: frozen.live.into(),
@@ -2560,8 +2675,6 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Deleting(_)
         | T::Unwritten(_)
         | T::Unchained(_)
-        | T::Merged(_)
-        | T::Replaced(_)
         | T::Empty(_)
         | T::Waiting(_)
         | T::Saving(_)

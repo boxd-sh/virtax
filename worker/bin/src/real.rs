@@ -144,6 +144,12 @@ pub struct Real {
     granting: tokio::sync::Mutex<()>,
     /// Held across a loan's grants: one loan at a time.
     lending: tokio::sync::Mutex<()>,
+    /// From rules 17: the merged layers whose Merged report the cluster
+    /// refused, not asked of yet.
+    merges_refused: Arc<Mutex<BTreeSet<LayerName>>>,
+    /// From rules 17: each layer being merged here, with the most places it
+    /// may be granted, one fewer than its run gives back.
+    merging: Mutex<BTreeMap<LayerName, u32>>,
     granted: Mutex<Granted>,
     usage: Mutex<BTreeMap<String, Nodes>>,
     overcommit: std::sync::OnceLock<virtax_cluster::Overcommit>,
@@ -331,6 +337,26 @@ struct Free {
     /// The places held for deletes it was made with: made again when they
     /// change, as when the agreed state does.
     deleting: Places,
+}
+
+/// How many places `view` or this worker's grants hold for disk layer
+/// `name`: each once.
+fn held_for(view: &State, granted: &Granted, layer: &AnyLayer, name: &LayerName) -> usize {
+    let agreed = view.layers.get(name).into_iter().flat_map(|found| {
+        found
+            .segments
+            .iter()
+            .map(|placed| (placed.on.clone(), placed.at))
+    });
+    let ours = granted
+        .to
+        .get(layer)
+        .into_iter()
+        .chain(granted.unsure.get(layer))
+        .flatten()
+        .cloned()
+        .chain(granted.making.get(layer).into_iter().flatten().cloned());
+    agreed.chain(ours).collect::<BTreeSet<_>>().len()
 }
 
 /// The places this worker granted that the agreed state does not hold yet,
@@ -619,6 +645,7 @@ impl Real {
         }
         let outrun_said = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let in_order = InOrder::default();
+        let merges_refused = Arc::new(Mutex::new(BTreeSet::new()));
         #[cfg(test)]
         let reports_seen = ReportsSeen {
             at: Arc::default(),
@@ -635,6 +662,7 @@ impl Real {
             Arc::clone(&switching),
             Arc::clone(&proposing),
             Arc::clone(&in_order),
+            Arc::clone(&merges_refused),
             #[cfg(test)]
             reports_seen.clone(),
         ));
@@ -652,6 +680,8 @@ impl Real {
             proposing,
             granting: tokio::sync::Mutex::new(()),
             lending: tokio::sync::Mutex::new(()),
+            merging: Mutex::new(BTreeMap::new()),
+            merges_refused,
             granted: Mutex::new(Granted::default()),
             usage: Mutex::new(BTreeMap::new()),
             overcommit: std::sync::OnceLock::new(),
@@ -1426,6 +1456,7 @@ async fn report_in_order(
     switching: Arc<std::sync::atomic::AtomicBool>,
     proposing: Arc<std::sync::atomic::AtomicBool>,
     in_order: InOrder,
+    merges_refused: Arc<Mutex<BTreeSet<LayerName>>>,
     #[cfg(test)] seen: ReportsSeen,
 ) {
     let mut sequence: u64 = 0;
@@ -1540,6 +1571,15 @@ async fn report_in_order(
                     &report.reported.reported
             {
                 refused_grant(&repository.agreed().1, granted, &refusal.reason);
+            }
+            if let Some(virtax_cluster::apply::Outcome::Refused(refusal)) = outcome.as_ref()
+                && let Some(cluster::reported::Reported::Merged(merged)) = &report.reported.reported
+            {
+                tracing::info!(into = %merged.into, reason = %refusal.reason, "the cluster refused a merge");
+                merges_refused
+                    .lock()
+                    .expect("the refused merges are not poisoned")
+                    .insert(LayerName::from(merged.into.as_str()));
             }
             tracing::debug!(?outcome, "the cluster took a report");
             for registered in &report.registered {
@@ -2275,6 +2315,22 @@ impl Real {
                     "the place granted is the lowest free place"
                 );
             }
+            if let AnyLayer::Disk(name) = layer
+                && let Some(most) = self
+                    .merging
+                    .lock()
+                    .expect("the merges are not poisoned")
+                    .get(name)
+                    .copied()
+            {
+                let held = held_for(&free.view, granted, layer, name);
+                if held >= usize::try_from(most).unwrap_or(usize::MAX) {
+                    return Err(Refused::MergeLent {
+                        layer: name.clone(),
+                        most,
+                    });
+                }
+            }
             let ((on, at), position) = found?;
             granted.places.insert(on.clone(), at);
             granted.unagreed += 1;
@@ -2874,6 +2930,13 @@ impl Cluster for Real {
         reports_whole_or_kept(&own, thing)
     }
 
+    fn merge_refused(&self, into: &LayerName) -> bool {
+        self.merges_refused
+            .lock()
+            .expect("the refused merges are not poisoned")
+            .remove(into)
+    }
+
     fn agreed_reports(&self) -> (u64, u64) {
         let (_, agreed) = self.cluster.repository().agreed();
         agreed
@@ -2976,6 +3039,38 @@ impl Cluster for Real {
 
     async fn grant(&self, layer: &AnyLayer) -> Result<Placed, Refused> {
         self.grant_as(layer, false).await
+    }
+
+    fn merging(&self, into: &LayerName, run: &[LayerName]) -> Result<u32, Refused> {
+        let mut merging = self.merging.lock().expect("the merges are not poisoned");
+        if let Some(most) = merging.get(into) {
+            return Ok(*most);
+        }
+        let agreed = self.agreed();
+        let mut gives_back = 0usize;
+        for layer in run {
+            let found = agreed
+                .layers
+                .get(layer)
+                .ok_or_else(|| Refused::NoSuchLayer(layer.clone()))?;
+            gives_back += found.segments.len();
+        }
+        let most = u32::try_from(gives_back.saturating_sub(1)).unwrap_or(u32::MAX);
+        if most == 0 {
+            return Err(Refused::MergeLent {
+                layer: into.clone(),
+                most,
+            });
+        }
+        merging.insert(into.clone(), most);
+        Ok(most)
+    }
+
+    fn merge_over(&self, into: &LayerName) {
+        self.merging
+            .lock()
+            .expect("the merges are not poisoned")
+            .remove(into);
     }
 
     async fn pool_room(&self) -> Option<(u64, u64)> {
@@ -3986,8 +4081,35 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         .in_order()
         .map(|image| image.layer.as_str().into())
         .collect();
+    state.replaced = replaced_of(agreed);
     state.making = makings_of(agreed, &state, &secrets);
     state
+}
+
+/// From rules 17: the layers each merge replaced, by the merged layer, with
+/// the workers that may still read them, as the record keeps them.
+fn replaced_of(agreed: &Agreed) -> BTreeMap<LayerName, state::Replaced> {
+    agreed
+        .table::<virtax_cluster::state::Replacements>()
+        .in_order()
+        .map(|row| {
+            (
+                LayerName::from(row.into.as_str()),
+                state::Replaced {
+                    run: row
+                        .run
+                        .iter()
+                        .map(|layer| LayerName::from(layer.as_str()))
+                        .collect(),
+                    readers: row
+                        .readers
+                        .iter()
+                        .map(|node| NodeName::from(node.as_str()))
+                        .collect(),
+                },
+            )
+        })
+        .collect()
 }
 
 #[path = "real_view.rs"]

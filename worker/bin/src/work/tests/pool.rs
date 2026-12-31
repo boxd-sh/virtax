@@ -832,3 +832,62 @@ async fn grants_from_many_tasks_while_their_reports_are_agreed_never_give_one_pl
     assert_eq!(seen.len(), 8 * 96);
     pool.down().await;
 }
+
+/// From rules 17 a layer being merged is granted, through the real control,
+/// one place fewer than its run holds, and as many as asked once its merge
+/// is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_layer_being_merged_is_granted_one_place_fewer_than_its_run_holds() {
+    let pool = Pool::up(1).await;
+    pool.until(
+        "worker-1, started with nothing, is handed a piece",
+        |pool| pool.held("worker-1") == PIECE && pool.sees_its_room(1),
+    )
+    .await;
+    pool.propose(cluster::change::Change::CreateDisk(cluster::CreateDisk {
+        id: "dsk-m".into(),
+        made: None,
+        size: 8 << 30,
+        described: None,
+        live: "dsk-m-live".into(),
+        base: "dsk-m-base".into(),
+    }))
+    .await;
+    pool.until("the disk is made", |pool| {
+        pool.agreed()
+            .table::<virtax_cluster::state::Volumes>()
+            .get(&String::from("dsk-m"))
+            .is_some()
+    })
+    .await;
+    let worker = Arc::clone(&pool.workers[1]);
+    let run = [LayerName::from("dsk-m-live")];
+    for _ in 0..4 {
+        worker
+            .grant(&AnyLayer::Disk(run[0].clone()))
+            .await
+            .expect("a place of the run");
+    }
+    let into = LayerName::from("dsk-m-merged");
+    pool.until("the run's places are agreed", |_| {
+        worker.merging(&into, &run) == Ok(3)
+    })
+    .await;
+    let merged = AnyLayer::Disk(into.clone());
+    for _ in 0..3 {
+        worker.grant(&merged).await.expect("lent");
+    }
+    assert!(
+        matches!(
+            worker.grant(&merged).await,
+            Err(crate::state::Refused::MergeLent { most: 3, .. })
+        ),
+        "never as many as the run holds"
+    );
+    worker.merge_over(&into);
+    worker
+        .grant(&merged)
+        .await
+        .expect("no more lent once its merge is over");
+    pool.down().await;
+}

@@ -125,6 +125,22 @@ pub fn reporting(change: &Change) -> Reporting {
             }),
         }),
         Change::HoldsNothing { layer } => R::HoldsNothing(layer.0.clone()),
+        Change::Merged {
+            run, into, places, ..
+        } => R::Merged(cluster::Merged {
+            run: run.iter().map(|layer| layer.0.clone()).collect(),
+            into: into.0.clone(),
+            places: Some(cluster::Places {
+                places: places
+                    .iter()
+                    .map(|(on, at)| cluster::SegmentAt {
+                        on: on.0.clone(),
+                        at: *at,
+                    })
+                    .collect(),
+            }),
+        }),
+        Change::LetGo { into, .. } => R::LetGo(into.0.clone()),
         Change::DiskFailed { disk, why } => R::Failed(cluster::reported::Failed {
             failed: disk.0.clone(),
             why: why.clone(),

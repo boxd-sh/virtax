@@ -1,0 +1,469 @@
+//! From rules 17: a disk's frozen layers that nothing needs apart are
+//! merged, the record takes the merged layer in their place, and once this
+//! worker reads them no more their places are let go.
+
+use super::*;
+use crate::names::LayerName;
+
+/// Two small frozen layers under the live one of machine `m`'s disk, open
+/// here, whole in the pool.
+fn two_small_frozen(state: &mut State) {
+    // A pool with room for the merged layer.
+    state.pools = vec![crate::state::Stretch {
+        on: "pool".into(),
+        from: 0,
+        to: 1 << 40,
+    }];
+    for (layer, at) in [("m.root.a", 100), ("m.root.b", 102)] {
+        state.layers.insert(
+            LayerName::from(layer),
+            crate::state::Layer {
+                is: crate::state::LayerIs::Frozen { whole: true },
+                segments: (at..at + 2)
+                    .map(|at| crate::state::Placed {
+                        on: "pool".into(),
+                        at,
+                        by: "worker-0".into(),
+                    })
+                    .collect(),
+            },
+        );
+    }
+    let volume = state
+        .volumes
+        .get_mut(&VolumeName::from("m.root"))
+        .expect("the machine's disk");
+    volume
+        .frozen
+        .extend([LayerName::from("m.root.a"), LayerName::from("m.root.b")]);
+}
+
+async fn eventually(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+#[tokio::test]
+async fn two_small_frozen_layers_of_a_running_disk_are_merged_taken_by_the_record_and_let_go() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        here.lock().unwrap().merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.local.change(two_small_frozen).unwrap();
+    eventually("a merge is ordered", || {
+        !bench.here.lock().unwrap().merged.is_empty()
+    })
+    .await;
+    let (volume, run, into) = bench.here.lock().unwrap().merged[0].clone();
+    assert_eq!(volume, "m.root");
+    assert_eq!(run, ["m.root.a", "m.root.b"], "the run, bottom to top");
+    assert_eq!(
+        into,
+        crate::work::disk_merges::into_of(
+            &VolumeName::from("m.root"),
+            &[LayerName::from("m.root.a"), LayerName::from("m.root.b")]
+        )
+        .0,
+        "named from the run"
+    );
+    let local = &bench.local;
+    eventually(
+        "the record takes the merged layer in the run's place",
+        || {
+            local.state().volumes[&VolumeName::from("m.root")].frozen
+                == [LayerName::from(into.as_str())]
+        },
+    )
+    .await;
+    eventually("the merged layer is put in the run's place here", || {
+        bench
+            .here
+            .lock()
+            .unwrap()
+            .replaced
+            .contains(&(volume.clone(), into.clone()))
+    })
+    .await;
+    eventually(
+        "the run is let go of once this worker reads it no more",
+        || {
+            let state = local.state();
+            state.replaced.is_empty()
+                && !state.layers.contains_key(&LayerName::from("m.root.a"))
+                && !state.layers.contains_key(&LayerName::from("m.root.b"))
+        },
+    )
+    .await;
+    eventually(
+        "the merged layer is lent no more once the record took it",
+        || local.state().merging.is_empty(),
+    )
+    .await;
+    assert_eq!(
+        bench.here.lock().unwrap().merged.len(),
+        1,
+        "one merge, ordered once"
+    );
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn a_merge_ordered_is_lent_one_place_fewer_than_its_run_gives_back_until_it_is_over() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        let mut here = here.lock().unwrap();
+        here.merges = true;
+        here.holds_merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.local.change(two_small_frozen).unwrap();
+    eventually("a merge is ordered", || {
+        !bench.here.lock().unwrap().merged.is_empty()
+    })
+    .await;
+    let into = LayerName::from(bench.here.lock().unwrap().merged[0].2.as_str());
+    let state = bench.local.state();
+    assert_eq!(
+        state.merging.get(&into),
+        Some(&3),
+        "the run's four places, less one"
+    );
+    assert!(
+        state.layers.contains_key(&into),
+        "the merged layer is made, to be granted its places"
+    );
+    let merged = crate::state::AnyLayer::Disk(into.clone());
+    bench
+        .local
+        .change(|state| {
+            for _ in 0..3 {
+                state.grant(&merged, &"worker-0".into()).expect("lent");
+            }
+            assert!(
+                matches!(
+                    state.grant(&merged, &"worker-0".into()),
+                    Err(crate::state::Refused::MergeLent { most: 3, .. })
+                ),
+                "never as many as the run gives back"
+            );
+        })
+        .unwrap();
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn before_rules_17_or_from_a_storage_server_that_does_not_merge_nothing_is_merged() {
+    for (rules, merges) in [(16, true), (virtax_cluster::rules::SEVENTEENTH, false)] {
+        let bench = Bench::prepared(Silences::default(), |_, local, here| {
+            local.at_rules(rules);
+            here.lock().unwrap().merges = merges;
+        })
+        .await;
+        bench.create("m", "10.64.0.3").await;
+        want(&bench.local, phase_of("m", Phase::Running)).await;
+        bench.local.change(two_small_frozen).unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            bench.here.lock().unwrap().merged.is_empty(),
+            "rules {rules}, merges {merges}: nothing is merged"
+        );
+        bench.end().await;
+    }
+}
+
+fn forgets(bench: &Bench, into: &str) -> bool {
+    bench
+        .here
+        .lock()
+        .unwrap()
+        .forgotten
+        .contains(&wire::AnyLayer {
+            kind: Some(wire::any_layer::Kind::Disk(into.to_owned())),
+        })
+}
+
+fn the_merge() -> (String, Vec<String>, String) {
+    let run = [LayerName::from("m.root.a"), LayerName::from("m.root.b")];
+    (
+        String::from("m.root"),
+        run.iter().map(|layer| layer.0.clone()).collect(),
+        crate::work::disk_merges::into_of(&VolumeName::from("m.root"), &run).0,
+    )
+}
+
+fn unfinished(volume: &str, run: &[String], into: &str) -> wire::UnfinishedMerge {
+    wire::UnfinishedMerge {
+        volume: volume.to_owned(),
+        run: run.to_vec(),
+        into: into.to_owned(),
+    }
+}
+
+/// A merge the storage server failed is given up by an OrderForget of its
+/// layer, its loan ends, and the disk is not merged again a while.
+#[tokio::test]
+async fn a_merge_the_storage_server_failed_is_forgotten_and_not_ordered_again_at_once() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        let mut here = here.lock().unwrap();
+        here.merges = true;
+        here.fails_merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.local.change(two_small_frozen).unwrap();
+    let (_, _, into) = the_merge();
+    eventually("the merged layer is forgotten", || forgets(&bench, &into)).await;
+    eventually("its loan ends", || bench.local.state().merging.is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        bench.here.lock().unwrap().merged.len(),
+        1,
+        "a failed merge is not ordered again at once"
+    );
+    bench.end().await;
+}
+
+/// A merge the storage server holds unfinished, of the very run the decider
+/// wants, is asked again under its own name as a conversation opens: never
+/// forgotten.
+#[tokio::test]
+async fn an_unfinished_merge_of_the_run_wanted_is_asked_again_under_its_name() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        here.lock().unwrap().merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    let (volume, run, into) = the_merge();
+    let conversations = bench.shared.parts.link.heard.conversations();
+    bench.here.lock().unwrap().unfinished = vec![unfinished(&volume, &run, &into)];
+    bench.local.change(two_small_frozen).unwrap();
+    restart_storage(&bench.here);
+    eventually("a new conversation", || {
+        bench.shared.parts.link.heard.conversations() > conversations
+    })
+    .await;
+    eventually("the record takes the merged layer", || {
+        bench.local.state().volumes[&VolumeName::from("m.root")].frozen
+            == [LayerName::from(into.as_str())]
+    })
+    .await;
+    assert!(
+        bench
+            .here
+            .lock()
+            .unwrap()
+            .merged
+            .iter()
+            .all(|(_, _, ordered)| *ordered == into),
+        "only the merge it holds, under its name"
+    );
+    assert!(
+        !forgets(&bench, &into),
+        "a merge asked again is not forgotten"
+    );
+    bench.end().await;
+}
+
+/// A merge the storage server holds unfinished of a run the decider does
+/// not want is given up by an OrderForget of its layer.
+#[tokio::test]
+async fn an_unfinished_merge_of_a_run_not_wanted_is_forgotten() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        let mut here = here.lock().unwrap();
+        here.merges = true;
+        here.unfinished = vec![unfinished(
+            "m.root",
+            &[String::from("m.root.x"), String::from("m.root.y")],
+            "m.root.unwanted",
+        )];
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    eventually("the unwanted merge is forgotten", || {
+        forgets(&bench, "m.root.unwanted")
+    })
+    .await;
+    assert!(
+        bench.here.lock().unwrap().merged.is_empty(),
+        "nothing is asked again"
+    );
+    bench.end().await;
+}
+
+/// This worker's own merge, cut by the storage server starting again, is
+/// given again by the link and never forgotten, though the server names it
+/// unfinished.
+#[tokio::test]
+async fn its_own_merge_cut_by_a_restart_is_given_again_and_never_forgotten() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        let mut here = here.lock().unwrap();
+        here.merges = true;
+        here.holds_merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.local.change(two_small_frozen).unwrap();
+    eventually("a merge is ordered", || {
+        !bench.here.lock().unwrap().merged.is_empty()
+    })
+    .await;
+    let (volume, run, into) = the_merge();
+    let conversations = bench.shared.parts.link.heard.conversations();
+    bench.here.lock().unwrap().unfinished = vec![unfinished(&volume, &run, &into)];
+    restart_storage(&bench.here);
+    eventually("the merge is given again on the new conversation", || {
+        bench.shared.parts.link.heard.conversations() > conversations
+            && bench.here.lock().unwrap().merged.len() >= 2
+    })
+    .await;
+    // A tick of the machine's passes, which takes what the new conversation
+    // said.
+    tokio::time::sleep(crate::work::TICK + Duration::from_secs(1)).await;
+    assert!(
+        !forgets(&bench, &into),
+        "its own merge held is not forgotten"
+    );
+    bench.here.lock().unwrap().holds_merges = false;
+    restart_storage(&bench.here);
+    assert!(!forgets(&bench, &into), "its own merge is not forgotten");
+    bench.end().await;
+}
+
+/// The record took a merge made on worker-1 whose run `copy`, a volume no
+/// machine here runs, names; `copy` is open on `open` and held by `held`.
+fn read_here_only(state: &mut State, open: Option<&str>, held: Option<&str>) {
+    let into = LayerName::from("far.root.merged");
+    state.volumes.insert(
+        VolumeName::from("copy"),
+        crate::state::Volume {
+            size: 64 << 20,
+            frozen: vec![into.clone()],
+            live: Some(LayerName::from("copy.live")),
+            open: open.map(crate::names::NodeName::from),
+            held: held.map(crate::names::NodeName::from),
+            lost: None,
+            left: None,
+        },
+    );
+    state.replaced.insert(
+        into,
+        crate::state::Replaced {
+            run: vec![LayerName::from("far.root.a"), LayerName::from("far.root.b")],
+            readers: BTreeSet::from(["worker-0".into(), "worker-1".into()]),
+        },
+    );
+}
+
+async fn let_go_by_worker_0(bench: &Bench) {
+    eventually("the merged layer is ordered in the run's place", || {
+        bench
+            .here
+            .lock()
+            .unwrap()
+            .replaced
+            .contains(&(String::from("copy"), String::from("far.root.merged")))
+    })
+    .await;
+    eventually(
+        "this worker lets the run go, and the row waits for worker-1 only",
+        || {
+            bench.local.state().replaced[&LayerName::from("far.root.merged")].readers
+                == BTreeSet::from(["worker-1".into()])
+        },
+    )
+    .await;
+    tokio::time::sleep(crate::work::TICK + Duration::from_secs(1)).await;
+    assert_eq!(
+        bench
+            .here
+            .lock()
+            .unwrap()
+            .replaced
+            .iter()
+            .filter(|(volume, _)| volume == "copy")
+            .count(),
+        1,
+        "ordered once"
+    );
+}
+
+/// A worker that only holds a disk it runs no machine of, whose chain names
+/// a run merged on another worker, swaps it and lets the run go.
+#[tokio::test]
+async fn a_disk_held_here_that_no_machine_here_runs_swaps_a_run_merged_elsewhere() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        here.lock().unwrap().merges = true;
+    })
+    .await;
+    bench
+        .local
+        .change(|state| read_here_only(state, Some("worker-1"), Some("worker-0")))
+        .unwrap();
+    let_go_by_worker_0(&bench).await;
+    bench.end().await;
+}
+
+/// A reader the record waits for that has no volume naming the merged
+/// layer here orders the swap on one that does, which its storage server
+/// answers at once: the record waits for it no more.
+#[tokio::test]
+async fn a_reader_with_no_volume_here_that_names_the_merge_lets_the_run_go() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        here.lock().unwrap().merges = true;
+    })
+    .await;
+    bench
+        .local
+        .change(|state| read_here_only(state, Some("worker-1"), None))
+        .unwrap();
+    let_go_by_worker_0(&bench).await;
+    bench.end().await;
+}
+
+/// A merge the record refuses is given up by an OrderForget of its layer,
+/// its loan ended, and its disk merged again at a later pass.
+#[tokio::test]
+async fn a_merge_the_record_refuses_is_forgotten_and_the_disk_merged_again() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        let mut here = here.lock().unwrap();
+        here.merges = true;
+        here.merges_refused = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.local.change(two_small_frozen).unwrap();
+    let (_, _, into) = the_merge();
+    eventually("the refused merge is forgotten", || forgets(&bench, &into)).await;
+    eventually("and the disk merged again", || {
+        bench.here.lock().unwrap().merged.len() >= 2
+    })
+    .await;
+    assert!(
+        bench.local.state().volumes[&VolumeName::from("m.root")].frozen
+            == [LayerName::from("m.root.a"), LayerName::from("m.root.b")],
+        "the record keeps the run"
+    );
+    bench.end().await;
+}
