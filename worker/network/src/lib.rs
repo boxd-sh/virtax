@@ -33,7 +33,7 @@ pub use naming::{
 pub use network::{
     Carried, Counted, DEVICE, FABRIC_TUNNEL, FoundTap, HardwareLooked, HardwareWanted, Marks,
     Network, OwnBounds, TUNNEL, connections_of, keep_the_hardware, seed_own_openings,
-    sweep_own_openings,
+    sweep_own_openings, untranslated_now,
 };
 pub use programs::programs;
 pub use single_node::{

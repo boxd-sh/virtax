@@ -30,6 +30,12 @@ use crate::{CardName, Error};
 
 const TABLE: &str = "ip virtax-net";
 const UNANSWERED: &str = "ip virtax-unanswered";
+/// The counter of what the outside card's table drops untranslated.
+const UNTRANSLATED: &str = "untranslated";
+/// The chain that drops it, after srcnat.
+const OUTWARD: &str = "outward";
+/// The chains of earlier builds of the table, taken away when there.
+const EARLIER: [&str; 2] = ["leaving", "untranslating"];
 const UNANSWERED_AT_THE_EDGE: &str = "ip virtax-unanswered-edge";
 
 /// Writes the outside card's table, then the table that keeps the host from
@@ -133,15 +139,60 @@ fn translating(outside: &crate::Outside) -> Result<(), Error> {
         ),
         None => String::new(),
     };
+    let earlier: String = ["add chain", "flush chain", "delete chain"]
+        .iter()
+        .flat_map(|verb| {
+            EARLIER
+                .iter()
+                .map(move |chain| format!("{verb} {TABLE} {chain}\n"))
+        })
+        .collect();
+    // Whatever of a machine's connection would leave by the card under the
+    // machine's own address is dropped there, and counted: after srcnat,
+    // every packet the host's tracking translates has the card's address,
+    // so one still under a machine's was left untranslated, whatever its
+    // state (one the tracking takes as invalid, as a late retransmit can
+    // be, or one of a connection whose translation was not made at its
+    // first packet). The card is tested first: a packet that does not
+    // leave by it meets one interface compare, never the tracking's state.
+    // Its chain has a name no earlier build gave a chain: nft moves no base
+    // chain to another hook, so a chain of an earlier build of another
+    // hook would refuse the whole table. The chains of earlier builds
+    // (`leaving` on the forward hook, and `untranslating`) are taken away
+    // in the same transaction, whether they are there or not: declared
+    // with no hook (nothing when there), emptied, then deleted.
     nft(&format!(
         "table {TABLE} {{\n\
          \tset nets {{ type ipv4_addr; }}\n\
+         \tcounter {UNTRANSLATED} {{ }}\n\
          \tchain out {{ type nat hook postrouting priority srcnat; policy accept; }}\n\
+         \tchain {OUTWARD} {{ type filter hook postrouting priority srcnat + 1; policy accept; }}\n\
          }}\n\
+         {earlier}\
          flush chain {TABLE} out\n\
+         flush chain {TABLE} {OUTWARD}\n\
+         add rule {TABLE} {OUTWARD} oifname \"{card}\" ip saddr @nets counter name {UNTRANSLATED} drop\n\
          {within}\
          add rule {TABLE} out oifname \"{card}\" ip saddr @nets masquerade\n"
     ))
+}
+
+/// How many segments of machines' connections the host's tracking would not
+/// translate were dropped before the outside card, since the table was made;
+/// none when it cannot be read (no table, or no nft).
+pub(crate) fn untranslated() -> Option<u64> {
+    let listed = program()
+        .args(["list", "counter", "ip", "virtax-net", UNTRANSLATED])
+        .output()
+        .ok()?;
+    if !listed.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&listed.stdout);
+    text.split_whitespace()
+        .skip_while(|word| *word != "packets")
+        .nth(1)
+        .and_then(|count| count.parse().ok())
 }
 
 pub(crate) fn translate(addresses: impl IntoIterator<Item = Ipv4Addr>) -> Result<(), Error> {
@@ -271,7 +322,10 @@ pub(crate) fn holds(
         return Ok(false);
     }
     let text = String::from_utf8_lossy(&listed.stdout);
-    let rule = text.contains(&format!("oifname \"{card}\"")) && text.contains("@nets masquerade");
+    let rule = text.contains(&format!("oifname \"{card}\""))
+        && text.contains("@nets masquerade")
+        && text.contains("hook postrouting priority 101")
+        && text.contains("@nets counter name");
     if !unanswered {
         return Ok(rule && elements(&text) == *nets);
     }
