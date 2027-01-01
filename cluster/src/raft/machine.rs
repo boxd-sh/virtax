@@ -93,6 +93,11 @@ impl Shared {
         let _ = self.log.set(figured);
     }
 
+    /// Follows the bytes of the entries the log holds, once it is followed.
+    pub(crate) fn log_held(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.log.get().map(super::log::Figured::held)
+    }
+
     /// What the log's store holds now.
     pub(crate) fn log_store(&self) -> Option<crate::figures::Store> {
         self.log.get().and_then(super::log::Figured::store)

@@ -39,6 +39,9 @@ mod build_id_tests;
 mod learners_tests;
 #[cfg(test)]
 mod restore_cut_tests;
+
+#[cfg(test)]
+mod log_bound_tests;
 #[cfg(test)]
 mod start_proof_tests;
 
@@ -139,6 +142,7 @@ pub struct Cluster {
     /// no copy.
     network: Option<raft::Network>,
     _raft_metrics: Option<raft::metrics::MetricsGuard>,
+    _log_bounded: Option<raft::Bounded>,
     _learners: Option<LearnersGuard>,
 }
 
@@ -462,6 +466,7 @@ impl Cluster {
             reports_answer: ReportsAnswer::default(),
             network: None,
             _raft_metrics: None,
+            _log_bounded: None,
             _learners: None,
         })
     }
@@ -519,6 +524,9 @@ impl Cluster {
             Arc::clone(&heard),
             applies,
         )?;
+        let log_bounded = shared
+            .log_held()
+            .map(|held| raft::bounded(&raft, held, raft::log_held_at_most()));
         let repository = Arc::new(Repository::new(Some(shared), node.name().as_str()));
         let raft_metrics = raft::metrics::observe(&raft, &common.controls, Arc::clone(&repository));
         forget_who_left(&raft, network.clone());
@@ -545,6 +553,7 @@ impl Cluster {
             reports_answer: ReportsAnswer::default(),
             network: Some(network),
             _raft_metrics: Some(raft_metrics),
+            _log_bounded: log_bounded,
             _learners: Some(learners),
         })
     }

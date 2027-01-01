@@ -107,9 +107,18 @@ impl Opened {
 /// The log's store as it stands, opened anew or not, for its figures: held
 /// weakly, so that it never keeps a log open that its node has let go of.
 #[derive(Clone)]
-pub(crate) struct Figured(std::sync::Weak<RwLock<Option<Opened>>>);
+pub(crate) struct Figured(
+    std::sync::Weak<RwLock<Option<Opened>>>,
+    watch::Receiver<u64>,
+);
 
 impl Figured {
+    /// Follows the bytes of the entries the log holds; the log itself is
+    /// not held by it.
+    pub(crate) fn held(&self) -> watch::Receiver<u64> {
+        self.1.clone()
+    }
+
     /// What the log's store holds now; none while it is not open, or once
     /// its node has let it go.
     pub(crate) fn store(&self) -> Option<crate::figures::Store> {
@@ -131,6 +140,9 @@ pub struct Log {
     /// One past the index of the last entry the kept state has applied, 0
     /// when nothing is kept: the log is never purged past it.
     kept: Arc<AtomicU64>,
+    /// The bytes of the entries the log holds, as they are written: counted
+    /// at its open, then followed by every append, truncation and purge.
+    held: Arc<watch::Sender<u64>>,
     /// The rules of the state this node has applied, as the state machine
     /// tells them: from rules 3 on, entries are written compact.
     rules: Arc<AtomicU32>,
@@ -166,7 +178,7 @@ fn after(index: u64) -> u64 {
 impl Log {
     /// A handle on the log's store, for its figures.
     pub(crate) fn figured(&self) -> Figured {
-        Figured(Arc::downgrade(&self.opened))
+        Figured(Arc::downgrade(&self.opened), self.held())
     }
 
     pub fn open(at: &Path) -> io::Result<Self> {
@@ -176,12 +188,14 @@ impl Log {
     fn open_with(at: &Path, journal: u64) -> io::Result<Self> {
         let opened = Opened::open_with(at, journal)?;
         let last = last_in(&opened)?;
+        let held = held_in(&opened)?;
         Ok(Self {
             at: at.to_owned(),
             opened: Arc::new(RwLock::new(Some(opened))),
             waiting: Arc::new(AtomicBool::new(false)),
             flushed: Arc::new(watch::Sender::new(last.map_or(0, |id| after(id.index)))),
             kept: Arc::new(AtomicU64::new(0)),
+            held: Arc::new(watch::Sender::new(held)),
             rules: Arc::new(AtomicU32::new(0)),
             compact_said: Arc::new(AtomicBool::new(false)),
             journal,
@@ -202,6 +216,21 @@ impl Log {
     /// Where the state machine tells the last position it kept.
     pub(crate) fn kept(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.kept)
+    }
+
+    /// Follows the bytes of the entries the log holds.
+    pub(crate) fn held(&self) -> watch::Receiver<u64> {
+        self.held.subscribe()
+    }
+
+    fn holds_more(&self, bytes: u64) {
+        self.held
+            .send_modify(|held| *held = held.saturating_add(bytes));
+    }
+
+    fn holds_less(&self, bytes: u64) {
+        self.held
+            .send_modify(|held| *held = held.saturating_sub(bytes));
     }
 
     pub fn waiting_for_room(&self) -> bool {
@@ -440,6 +469,26 @@ impl Log {
     }
 }
 
+/// The bytes of the entries `opened` holds.
+fn held_in(opened: &Opened) -> io::Result<u64> {
+    opened.entries.iter().try_fold(0u64, |bytes, guard| {
+        Ok(bytes.saturating_add(u64::from(guard.size().map_err(io)?)))
+    })
+}
+
+/// The removals of the entries `range` yields, and the bytes they hold.
+fn removed(range: impl Iterator<Item = fjall::Guard>) -> io::Result<(Vec<Change>, u64)> {
+    let mut bytes = 0u64;
+    let changes = range
+        .map(|guard| {
+            let (key, value) = guard.into_inner().map_err(io)?;
+            bytes = bytes.saturating_add(value.len() as u64);
+            Ok(Change::Remove(Space::Entries, key.to_vec()))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok((changes, bytes))
+}
+
 fn last_in(opened: &Opened) -> io::Result<Option<LogIdOf<Types>>> {
     opened
         .entries
@@ -539,7 +588,15 @@ impl RaftLogStorage<Types> for Log {
                 ))
             })
             .collect::<io::Result<Vec<_>>>()?;
+        let added = changes
+            .iter()
+            .map(|change| match change {
+                Change::Insert(_, _, value) => value.len() as u64,
+                Change::Remove(..) => 0,
+            })
+            .sum();
         self.written("entries", &changes).await?;
+        self.holds_more(added);
         if compact
             && let Some(first) = first
             && !self.compact_said.swap(true, Ordering::Relaxed)
@@ -568,17 +625,10 @@ impl RaftLogStorage<Types> for Log {
     ) -> Result<(), io::Error> {
         let from = last_log_id.map_or(0, |id| id.index.saturating_add(1));
         let entries = self.current().await.entries;
-        let changes = entries
-            .range(from.to_be_bytes()..)
-            .map(|guard| {
-                Ok(Change::Remove(
-                    Space::Entries,
-                    guard.key().map_err(io)?.to_vec(),
-                ))
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+        let (changes, bytes) = removed(entries.range(from.to_be_bytes()..))?;
         drop(entries);
         self.written("a truncation", &changes).await?;
+        self.holds_less(bytes);
         self.flushed.send_if_modified(|flushed| {
             let lowered = *flushed > from;
             if lowered {
@@ -599,14 +649,12 @@ impl RaftLogStorage<Types> for Log {
             PURGED.as_bytes().to_vec(),
             serde_json::to_vec(&log_id).map_err(io)?,
         )];
-        for guard in opened.entries.range(..=log_id.index.to_be_bytes()) {
-            changes.push(Change::Remove(
-                Space::Entries,
-                guard.key().map_err(io)?.to_vec(),
-            ));
-        }
+        let (removals, bytes) = removed(opened.entries.range(..=log_id.index.to_be_bytes()))?;
+        changes.extend(removals);
         drop(opened);
-        self.written("a purge", &changes).await
+        self.written("a purge", &changes).await?;
+        self.holds_less(bytes);
+        Ok(())
     }
 }
 
