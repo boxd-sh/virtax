@@ -2332,7 +2332,7 @@ impl Layer {
     /// Whether the pool can lend this layer a place, as the worker's room
     /// was last looked at: something is kept for what is new, and something
     /// is free. Kept as it was while the room is not answered.
-    pub(super) fn pool_lends(&self) -> bool {
+    pub fn pool_lends(&self) -> bool {
         self.pool_lends.load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -2450,7 +2450,7 @@ impl Layer {
                         tracing::warn!(layer = %self.name, waited_ms = began.elapsed().as_millis(), "a write waits for room in the pool: the worker's share of the pool is short, and the live layer holds no place for where the write would go")
                     }
                     false => {
-                        tracing::warn!(layer = %self.name, waited_ms = began.elapsed().as_millis(), "a write waits for the place of the segment it begins: the pool lends nothing (it keeps no reserve, or its reserve is used), so no segment is begun before its place is granted, and it is not granted yet")
+                        tracing::warn!(layer = %self.name, waited_ms = began.elapsed().as_millis(), "a write waits for the place of the segment it begins: the pool lends nothing")
                     }
                 }
             }

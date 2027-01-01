@@ -254,8 +254,11 @@ pub enum Told {
     /// it changes: the volumes whose logs wait to come within their bound in
     /// the pool, and those that wait for room on the worker's own disk, with
     /// what that disk had free and the reserve it keeps.
+    /// Of `pool`, `placeless` are those whose write waits for the place of
+    /// the segment it begins, at a pool that lends nothing.
     Waiting {
         pool: Vec<VolumeName>,
+        placeless: Vec<VolumeName>,
         disk: Vec<VolumeName>,
         free: u64,
         reserve: u64,

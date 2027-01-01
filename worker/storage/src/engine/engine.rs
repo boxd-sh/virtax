@@ -606,6 +606,20 @@ impl Engine {
         waiting
     }
 
+    /// Of `waiting`, the volumes whose live layer is at a pool that lends
+    /// nothing: their writes wait for the place of the segment they begin.
+    pub fn placeless_volumes(&self, waiting: &[VolumeName]) -> Vec<VolumeName> {
+        waiting
+            .iter()
+            .filter(|volume| {
+                self.disk(volume)
+                    .and_then(|disk| disk.chain().live.clone())
+                    .is_some_and(|live| !live.pool_lends())
+            })
+            .cloned()
+            .collect()
+    }
+
     /// The volumes warm here, in order; none answered from a poisoned lock.
     pub fn warm_volumes(&self) -> Result<Vec<VolumeName>, crate::engine::Poisoned> {
         // A slot made for a warm or a take-over that did not open holds no

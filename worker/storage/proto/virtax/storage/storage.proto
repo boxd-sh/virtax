@@ -436,6 +436,9 @@ message TellWaiting {
   repeated string disk = 2;
   uint64 free = 3;
   uint64 reserve = 4;
+  // Of `volumes`, those whose write waits for the place of the segment it
+  // begins, at a pool that lends nothing. An older storage server tells none.
+  repeated string placeless = 5;
 }
 
 // How far a save of a layer of memory has come: `saved` of its `of` bytes are
