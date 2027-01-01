@@ -623,10 +623,10 @@ fn every_write_is_answered_across_freezes_merges_and_swaps_round_after_round() {
                 let now = epoch.elapsed().as_millis() as u64 + 1;
                 for (writer, at) in began.iter().enumerate() {
                     let at = at.load(Ordering::Acquire);
-                    if at != 0 && now - at > 60_000 {
+                    if at != 0 && now.saturating_sub(at) > 60_000 {
                         eprintln!(
                             "writer {writer}'s write is not answered after {} ms",
-                            now - at
+                            now.saturating_sub(at)
                         );
                         std::process::abort();
                     }
@@ -677,13 +677,15 @@ fn every_write_is_answered_across_freezes_merges_and_swaps_round_after_round() {
                     .map(|(_, frozen)| frozen.len())
             );
         }
+        // A write begun after `now` was read stamps a later time than it:
+        // waited for no time yet, never a negative one.
         let now = epoch.elapsed().as_millis() as u64 + 1;
         for (writer, at) in began.iter().enumerate() {
             let at = at.load(Ordering::Acquire);
             assert!(
-                at == 0 || now - at < 10_000,
+                at == 0 || now.saturating_sub(at) < 10_000,
                 "round {round}: writer {writer}'s write is not answered after {} ms; chain {:?}",
-                now - at,
+                now.saturating_sub(at),
                 engine.chain_names(&volume())
             );
         }
