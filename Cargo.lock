@@ -6173,6 +6173,7 @@ dependencies = [
  "tonic-prost-build",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "vhost",
  "virtax-bucket",
  "virtax-bucket-harness",

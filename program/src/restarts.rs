@@ -56,15 +56,20 @@ impl Restarts {
         std::mem::take(&mut self.untold)
     }
 
+    /// Whether none was seen for a [`SINCE`] before `now`: the next is said
+    /// as the first, so what is kept of these may go once `untold` is said.
+    pub fn quiet(&self, now: Instant) -> bool {
+        self.last
+            .is_none_or(|last| now.saturating_duration_since(last) >= SINCE)
+    }
+
     /// `count` restarts seen at `now` (more than one where several came
     /// between two looks): what is said of them.
     pub fn seen(&mut self, now: Instant, count: u64) -> Said {
         if count == 0 {
             return Said::Nothing;
         }
-        let quiet = self
-            .last
-            .is_none_or(|last| now.saturating_duration_since(last) >= SINCE);
+        let quiet = self.quiet(now);
         self.last = Some(now);
         if quiet {
             self.each = 0;

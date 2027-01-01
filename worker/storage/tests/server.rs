@@ -45,6 +45,63 @@ impl Default for Record {
     }
 }
 
+/// What the servers of these tests wrote at info and above, kept for a
+/// test to count what it made them write.
+static WRITTEN: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+struct KeptLines;
+
+impl io::Write for KeptLines {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        WRITTEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The logs of these tests as a program's, and a copy of what is written
+/// at info and above in `WRITTEN`.
+fn logs() {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::{EnvFilter, Layer};
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(io::stderr)
+                .with_filter(
+                    EnvFilter::try_from_env("VIRTAX_LOG")
+                        .unwrap_or_else(|_| EnvFilter::new("info")),
+                ),
+        )
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(|| KeptLines)
+                .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
+        )
+        .init();
+}
+
+/// The lines written at info and above so far that name `volume`.
+fn written_of(volume: &str) -> Vec<String> {
+    let written = WRITTEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    String::from_utf8_lossy(&written)
+        .lines()
+        .filter(|line| line.contains(volume))
+        .map(str::to_owned)
+        .collect()
+}
+
 #[path = "server/attach_again.rs"]
 mod attach_again;
 #[path = "server/carry.rs"]
@@ -59,6 +116,8 @@ mod machines;
 mod pin;
 #[path = "server/short_disk.rs"]
 mod short_disk;
+#[path = "server/restarts_said.rs"]
+mod restarts_said;
 #[path = "server/stop_stall.rs"]
 mod stop_stall;
 
@@ -277,7 +336,7 @@ impl Server {
         push_before_stop: u64,
     ) -> Self {
         static LOGS: std::sync::Once = std::sync::Once::new();
-        LOGS.call_once(virtax_program::logs);
+        LOGS.call_once(logs);
         let directory = tempfile::tempdir().expect("the fixture works");
         let local = match local {
             Some(local) => local,
