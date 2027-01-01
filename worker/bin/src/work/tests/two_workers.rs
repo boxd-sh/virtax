@@ -222,6 +222,7 @@ async fn start_control(
     at: Ipv4Addr,
     applies: Option<cluster::Applies>,
     stop: &CancellationToken,
+    journal: Option<(&Journal, &Path)>,
 ) -> (Arc<Nodes>, ControlServing) {
     let node = Node::Control(common.controls[0].clone());
     let control = Arc::new(match applies {
@@ -230,6 +231,11 @@ async fn start_control(
             .unwrap(),
         None => Nodes::start(node, common.clone(), keep).await.unwrap(),
     });
+    // Followed before it is served: no worker reaches it before the journal
+    // hears what it applies, so a restart leaves no worker's change unseen.
+    if let Some((journal, pool)) = journal {
+        journal.follow(&control, pool, stop);
+    }
     let mut serving = serve_control(&control, at, stop.child_token());
     serving.listening().await;
     tokio::time::timeout(PATIENCE, async {
@@ -306,7 +312,7 @@ impl Bench {
         let stop = CancellationToken::new();
         let control_keep = directory.path().join("ctl-0");
         let (control, control_serving) =
-            start_control(&common, &control_keep, control_at, applies, &stop).await;
+            start_control(&common, &control_keep, control_at, applies, &stop, None).await;
         let pool = directory.path().join("pool");
         // One host: what a vmm of either worker saves, a vmm of the other
         // takes.
@@ -600,9 +606,9 @@ impl Bench {
             self.control_at,
             None,
             &self.stop,
+            Some((&self.journal, &self.pool)),
         )
         .await;
-        self.journal.follow(&control, &self.pool, &self.stop);
         self.control = control;
         self.control_serving = serving;
     }
@@ -1268,7 +1274,16 @@ async fn run(scenario: Scenario) {
     bench.ok("the first writes", writing.until_written(LEG).await);
     bench.ok("the first read back", writing.read_back().await);
     bench.ok("the second disk's read back", pressure.read_back().await);
-    bench.check("the first writes", &[]);
+    bench
+        .check(
+            "the first writes",
+            &[],
+            &[
+                (moved_disk.as_str(), &writing),
+                (pressing_disk.as_str(), &pressure),
+            ],
+        )
+        .await;
     let mut on = "worker-0";
     for n in 0..moves {
         let to = if on == "worker-0" {
@@ -1279,7 +1294,16 @@ async fn run(scenario: Scenario) {
         if raised == Some(n) {
             bench.restart_control().await;
             bench.raise(virtax_cluster::APPLIES.to).await;
-            bench.check("the raise", &[&moved_disk]);
+            bench
+                .check(
+                    "the raise",
+                    &[&moved_disk],
+                    &[
+                        (moved_disk.as_str(), &writing),
+                        (pressing_disk.as_str(), &pressure),
+                    ],
+                )
+                .await;
             bench.ok("the read back after the raise", writing.read_back().await);
             tracing::info!(
                 to = virtax_cluster::APPLIES.to,
@@ -1348,7 +1372,16 @@ async fn run(scenario: Scenario) {
         writing.moving(false);
         on = ends_on;
         let step = format!("move {n} to {to}{}", if undoes { ", undone" } else { "" });
-        bench.check(&step, &[&moved_disk]);
+        bench
+            .check(
+                &step,
+                &[&moved_disk],
+                &[
+                    (moved_disk.as_str(), &writing),
+                    (pressing_disk.as_str(), &pressure),
+                ],
+            )
+            .await;
         bench.ok(
             &format!("the writes after {step}"),
             writing.until_written(LEG).await,
@@ -1361,7 +1394,16 @@ async fn run(scenario: Scenario) {
             &format!("the second disk's read back after {step}"),
             pressure.read_back().await,
         );
-        bench.check(&format!("the writes after {step}"), &[&moved_disk]);
+        bench
+            .check(
+                &format!("the writes after {step}"),
+                &[&moved_disk],
+                &[
+                    (moved_disk.as_str(), &writing),
+                    (pressing_disk.as_str(), &pressure),
+                ],
+            )
+            .await;
         tracing::info!(step, answered = writing.answered(), "a bench step is done");
     }
     if held {
@@ -1432,7 +1474,7 @@ async fn run(scenario: Scenario) {
         "after the removal of {moved_disk} and each worker's next Local, places stay held for its layers {layers:?}: {:?}",
         bench.held_for(&layers)
     );
-    bench.check("the removal", &[]);
+    bench.check("the removal", &[], &[]).await;
     bench.down().await;
 }
 
@@ -2334,7 +2376,9 @@ async fn from_the_tenth_rules_a_running_disk_keeps_a_base_that_holds_something_a
     let writing = Writing::start(machine, &disk, &serves);
     bench.ok("the first writes", writing.until_written(LEG).await);
     bench.ok("the first read back", writing.read_back().await);
-    bench.check("the first writes", &[]);
+    bench
+        .check("the first writes", &[], &[(disk.as_str(), &writing)])
+        .await;
     let mut on = "worker-0";
     for n in 0..2 {
         let to = if on == "worker-0" {
@@ -2350,7 +2394,9 @@ async fn from_the_tenth_rules_a_running_disk_keeps_a_base_that_holds_something_a
         writing.moving(false);
         on = to;
         let step = format!("move {n} to {to} at the tenth rules");
-        bench.check(&step, &[&disk]);
+        bench
+            .check(&step, &[&disk], &[(disk.as_str(), &writing)])
+            .await;
         bench.ok(
             &format!("the writes after {step}"),
             writing.until_written(LEG).await,
