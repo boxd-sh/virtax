@@ -796,7 +796,8 @@ fn a_held_merge_waits_before_it_is_told_merged_and_goes_on_or_fails_as_its_test_
         let place = Place::small();
         let (engine, _, _, _) = three_frozen(&place, 8 * MIB);
         let run = vec![name("v-1"), name("v-2")];
-        let held = virtax_storage::engine::merge_held::hold(volume().as_str());
+        let held =
+            virtax_storage::engine::merge_held::hold_under(place.dir.path(), volume().as_str());
         let merging = {
             let (engine, run) = (Arc::clone(&engine), run.clone());
             thread::spawn(move || engine.merge(&volume(), &run, &name("m-1")))
@@ -832,4 +833,36 @@ fn a_held_merge_waits_before_it_is_told_merged_and_goes_on_or_fails_as_its_test_
         }
         let _ = engine.stop();
     }
+}
+
+/// A merge's layer is written by this engine while the merge is under way:
+/// a put of it a bucket refuses on a place's earlier life is written over,
+/// as any layer's written here, not asked again as one no writer here owns.
+#[test]
+fn a_merge_s_layer_is_written_here_while_its_merge_is_under_way() {
+    let place = Place::small();
+    let (engine, _, _, _) = three_frozen(&place, 8 * MIB);
+    let run = vec![name("v-1"), name("v-2")];
+    let into = AnyLayer::Disk(name("m-1"));
+    assert!(!engine.writes(&into), "no merge into m-1 is under way");
+    let held = virtax_storage::engine::merge_held::hold_under(place.dir.path(), volume().as_str());
+    let merging = {
+        let (engine, run) = (Arc::clone(&engine), run.clone());
+        thread::spawn(move || engine.merge(&volume(), &run, &name("m-1")))
+    };
+    assert!(
+        held.reached(Duration::from_secs(60)),
+        "the merge reaches its hold"
+    );
+    assert!(
+        engine.writes(&into),
+        "m-1 is written here while its merge is under way"
+    );
+    held.go();
+    merging.join().expect("the merge").expect("merged");
+    assert!(
+        !engine.writes(&into),
+        "and no more once it is merged and whole"
+    );
+    let _ = engine.stop();
 }

@@ -221,7 +221,7 @@ impl Engine {
         })?;
         self.keep(&fresh);
         #[cfg(feature = "testing")]
-        if let Some(held) = merge_held::reached(volume.as_str())
+        if let Some(held) = merge_held::reached(&self.shared.layers_root, volume.as_str())
             && !held.went_on()
         {
             return Err(EngineError::Invalid(format!(
@@ -353,6 +353,14 @@ impl Engine {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Whether a merge into `into` is being made here now: its layer is
+    /// written by this engine until the merge ends, whole or failed.
+    pub(super) fn merges_into(&self, into: &LayerName) -> bool {
+        self.merges
+            .lock()
+            .is_ok_and(|merges| merges.under_way.contains(into))
     }
 
     /// Whether `into` is a merge this server holds unfinished: an
@@ -841,6 +849,7 @@ fn mark_in(
 /// unfinished, as one cut there is).
 #[cfg(feature = "testing")]
 pub mod merge_held {
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Condvar, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
@@ -943,26 +952,46 @@ pub mod merge_held {
             self.0.changed.notify_all();
             HELD.lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .retain(|(_, held)| !Arc::ptr_eq(held, &self.0));
+                .retain(|(_, _, held)| !Arc::ptr_eq(held, &self.0));
         }
     }
 
-    static HELD: Mutex<Vec<(String, Arc<Held>)>> = Mutex::new(Vec::new());
+    /// Each hold: under which root (none: any engine's), of which volume.
+    type Holds = Vec<(Option<PathBuf>, String, Arc<Held>)>;
 
-    /// The next merge of `volume` waits before it is told merged, until the
-    /// hold answered here says go on or fail, or is dropped.
+    static HELD: Mutex<Holds> = Mutex::new(Vec::new());
+
+    /// The next merge of `volume`, by any engine, waits before it is told
+    /// merged, until the hold answered here says go on or fail, or is
+    /// dropped: for a test whose volume's name is its own.
     pub fn hold(volume: &str) -> Hold {
+        held(None, volume)
+    }
+
+    /// As [`hold`], for a merge by an engine whose dir is under `root` alone:
+    /// tests that run beside each other with volumes of the same name hold
+    /// only their own.
+    pub fn hold_under(root: &Path, volume: &str) -> Hold {
+        held(Some(root.to_path_buf()), volume)
+    }
+
+    fn held(root: Option<PathBuf>, volume: &str) -> Hold {
         let held = Arc::new(Held::default());
-        HELD.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((volume.to_owned(), Arc::clone(&held)));
+        HELD.lock().unwrap_or_else(PoisonError::into_inner).push((
+            root,
+            volume.to_owned(),
+            Arc::clone(&held),
+        ));
         Hold(held)
     }
 
-    /// The hold of `volume`'s merge, taken off the list: each holds one.
-    pub(super) fn reached(volume: &str) -> Option<Arc<Held>> {
+    /// The hold of `volume`'s merge by the engine whose layers are under
+    /// `layers`, taken off the list: each holds one.
+    pub(super) fn reached(layers: &Path, volume: &str) -> Option<Arc<Held>> {
         let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-        let at = held.iter().position(|(of, _)| of == volume)?;
-        Some(held.remove(at).1)
+        let at = held.iter().position(|(root, of, _)| {
+            of == volume && root.as_ref().is_none_or(|root| layers.starts_with(root))
+        })?;
+        Some(held.remove(at).2)
     }
 }
