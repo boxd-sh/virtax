@@ -1789,16 +1789,28 @@ impl State {
                 segments,
                 by,
             } => {
+                // As the record has it: a give-back frees only places still
+                // held, never one sealed, and every place of a disk or
+                // memory layer told whole, or of a point's state kept, is
+                // sealed. So whatever order the words come in, a give-back
+                // after a merge was taken, or a layer told whole, frees
+                // nothing of it.
                 let found = match layer {
-                    AnyLayer::Disk(name) => {
-                        self.layers.get_mut(name).map(|found| &mut found.segments)
-                    }
-                    AnyLayer::Memory(name) => {
-                        self.memory.get_mut(name).map(|found| &mut found.segments)
-                    }
-                    AnyLayer::State(point) => {
-                        self.points.get_mut(point).map(|found| &mut found.segments)
-                    }
+                    AnyLayer::Disk(name) => self
+                        .layers
+                        .get_mut(name)
+                        .filter(|found| !found.is_whole())
+                        .map(|found| &mut found.segments),
+                    AnyLayer::Memory(name) => self
+                        .memory
+                        .get_mut(name)
+                        .filter(|found| !found.whole)
+                        .map(|found| &mut found.segments),
+                    AnyLayer::State(point) => self
+                        .points
+                        .get_mut(point)
+                        .filter(|found| !found.kept_in_pool)
+                        .map(|found| &mut found.segments),
                 };
                 if let Some(found) = found {
                     found.retain(|placed| {
@@ -2976,6 +2988,44 @@ mod tests {
         assert_eq!(held, vec![(second.on.clone(), second.at)]);
         let again = state.grant(&layer, &node()).unwrap();
         assert_eq!((again.on, again.at), (first.on, first.at));
+    }
+
+    /// A give-back frees nothing of a layer told whole, as the record frees
+    /// no place sealed: a merge taken and then forgotten by a storage server
+    /// that asked for its places while they were held, whose give-back comes
+    /// after its word that it merged, leaves the merged layer whole in all
+    /// its places.
+    #[test]
+    fn a_give_back_after_a_layer_is_told_whole_frees_nothing_of_it() {
+        let mut state = state();
+        frozen_base(&mut state);
+        let layer = AnyLayer::Disk("base".into());
+        let places: Vec<_> = (0..2)
+            .map(|_| {
+                let placed = state.grant(&layer, &node()).unwrap();
+                (placed.on, placed.at)
+            })
+            .collect();
+        state
+            .apply(&Change::Whole {
+                layer: layer.clone(),
+                of: Some(places.clone()),
+            })
+            .unwrap();
+        state
+            .apply(&Change::GivenBack {
+                layer: layer.clone(),
+                segments: places.clone(),
+                by: node(),
+            })
+            .unwrap();
+        let held: Vec<_> = state.layers[&LayerName::from("base")]
+            .segments
+            .iter()
+            .map(|placed| (placed.on.clone(), placed.at))
+            .collect();
+        assert_eq!(held, places, "the whole layer keeps every place");
+        assert!(state.layers[&LayerName::from("base")].is_whole());
     }
 
     #[test]
