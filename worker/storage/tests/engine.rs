@@ -84,6 +84,17 @@ impl State {
     }
 }
 
+/// What a worker keeps of `segments` of `segment` bytes for what is new, as
+/// production's record has it: 5% of them, at least 64 GiB of them, never
+/// more than a quarter. A test of a pool that keeps none sets 0.
+fn kept_for(segments: u64, segment: u64) -> usize {
+    const RESERVE: u64 = 64 << 30;
+    let kept = (segments / 20)
+        .max(RESERVE.div_ceil(segment))
+        .min(segments / 4);
+    usize::try_from(kept).unwrap_or(usize::MAX)
+}
+
 #[derive(Clone)]
 struct Record {
     state: Arc<Mutex<State>>,
@@ -95,6 +106,7 @@ impl Record {
     }
 
     fn range(pool: &str, from: u64, to: u64, segment: u64) -> Self {
+        let kept = kept_for((to - from) / segment, segment);
         let segments = (from / segment..to / segment)
             .map(|index| Segment {
                 on: PoolName::from(pool),
@@ -109,7 +121,7 @@ impl Record {
                 told: Vec::new(),
                 volume_asks: 0,
                 agreed_at_freeze: std::collections::VecDeque::new(),
-                kept: 0,
+                kept,
                 grants_held: false,
                 lends_before_held: None,
                 after_next_volume_ask: None,
