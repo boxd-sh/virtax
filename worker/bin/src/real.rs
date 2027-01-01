@@ -386,13 +386,15 @@ struct Granted {
     /// at every grant in debug builds.
     unagreed: u64,
     from: usize,
-    /// What `from` was set under: the free places it was counted from, and
-    /// the places of this worker's give-backs on their way it counted taken.
+    /// What `from` was set under: the free places it was counted from (held
+    /// weakly, so that no older state is kept alive for it, and compared by
+    /// address, which the weak hold keeps from being taken again), and the
+    /// places of this worker's give-backs on their way it counted taken.
     /// Every place below `from` is taken only while both still hold: a
     /// delete that ends, or a give-back that leaves its way, frees a place
     /// with no new agreed state, and the next grant starts again from the
     /// lowest place.
-    from_under: Option<(Arc<Free>, Places)>,
+    from_under: Option<(std::sync::Weak<Free>, Places)>,
 }
 
 /// What became of a grant proposed to the cluster.
@@ -847,6 +849,29 @@ impl Real {
     #[cfg(test)]
     pub fn hold_grants(&self, held: Option<Arc<tokio::sync::Notify>>) {
         *self.grants_held.lock().expect("a test's hold") = held;
+    }
+
+    /// For tests: forgets this worker's give-backs on their way, as their
+    /// outcome does, with no new agreed state.
+    #[cfg(test)]
+    pub fn forget_give_backs_on_their_way(&self) {
+        let given: Vec<cluster::Change> = self.cluster.repository().with_own(|own| {
+            own.iter()
+                .filter(|change| {
+                    matches!(
+                        &change.change,
+                        Some(cluster::change::Change::Reported(cluster::Reported {
+                            reported: Some(cluster::reported::Reported::GivenBack(_)),
+                            ..
+                        }))
+                    )
+                })
+                .cloned()
+                .collect()
+        });
+        for change in &given {
+            self.cluster.repository().forget(change);
+        }
     }
 
     /// For tests: how many grants have picked their place so far.
@@ -2620,7 +2645,7 @@ impl Real {
                 .repository()
                 .with_own(|own| given_back_on_the_way(own, &self.node));
             let still = granted.from_under.as_ref().is_some_and(|(under, counted)| {
-                Arc::ptr_eq(under, &free)
+                std::ptr::eq(under.as_ptr(), Arc::as_ptr(&free))
                     && counted
                         .0
                         .iter()
@@ -2667,7 +2692,7 @@ impl Real {
             granted.places.insert(on.clone(), at);
             granted.unagreed += 1;
             granted.from = position + 1;
-            granted.from_under = Some((Arc::clone(&free), returning.clone()));
+            granted.from_under = Some((Arc::downgrade(&free), returning));
             #[cfg(test)]
             self.picked
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
