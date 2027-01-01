@@ -61,6 +61,10 @@ fn view_used(staged: &Staged) -> [(&'static str, BTreeSet<(String, u64)>); 4] {
     ]
 }
 
+/// How long the places a worker keeps as its own grants are given to
+/// settle: past the minute a place left unsure is kept untaken.
+const KEPT_SETTLES: Duration = Duration::from_secs(75);
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_place_this_worker_granted_and_the_cluster_freed_before_it_granted_again_is_free_again() {
     let staged = Staged::up(15).await;
@@ -86,10 +90,11 @@ async fn a_place_this_worker_granted_and_the_cluster_freed_before_it_granted_aga
                 })
                 .collect();
             eprintln!(
-                "round {round}: record {}; {}; granted kept {}",
+                "round {round}: record {}; {}; granted kept {} (unchecked {})",
                 record.len(),
                 said.join("; "),
-                staged.real.granted_kept()
+                staged.real.granted_kept(),
+                staged.real.granted_kept_unchecked()
             );
             for (what, used) in &view {
                 assert!(
@@ -97,10 +102,21 @@ async fn a_place_this_worker_granted_and_the_cluster_freed_before_it_granted_aga
                     "the view counts {what} places the record does not hold"
                 );
             }
+            // A leak keeps places for good; a grant in flight, or left
+            // unsure while a loaded control node answers late, is let go once
+            // the agreed state settles it, or given back once untaken for a
+            // minute (UNSURE_UNTAKEN): so the count is waited for, past that.
+            let settled = tokio::time::timeout(KEPT_SETTLES, async {
+                while staged.real.granted_kept() > 2 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await;
             assert!(
-                staged.real.granted_kept() <= 2,
-                "the worker keeps {} places out of the free ones as its own grants, after {round} rounds",
-                staged.real.granted_kept()
+                settled.is_ok(),
+                "the worker keeps {} places out of the free ones as its own grants ({} unchecked), {KEPT_SETTLES:?} after {round} rounds",
+                staged.real.granted_kept(),
+                staged.real.granted_kept_unchecked()
             );
         }
     }

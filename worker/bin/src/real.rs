@@ -2062,9 +2062,22 @@ fn after_refusal(
 
 impl Real {
     /// How many places this worker keeps out of the free places as its own
-    /// grants not yet held by the agreed state.
+    /// grants not yet held by the agreed state, as the agreed state now has
+    /// them: the grants are checked against it first, as the next grant
+    /// would, so that one agreed and freed since the last grant is not
+    /// counted. Unchecked, the count is of the last grant's moment, and
+    /// holds what that grant's round granted until another grant comes.
     #[cfg(test)]
     pub(crate) fn granted_kept(&self) -> usize {
+        let mut granted = self.granted.lock().expect("the grants are not poisoned");
+        let free = self.free();
+        checked_against(&mut granted, &free);
+        granted.places.0.values().map(BTreeSet::len).sum()
+    }
+
+    /// As [`Self::granted_kept`], unchecked: of the last grant's moment.
+    #[cfg(test)]
+    pub(crate) fn granted_kept_unchecked(&self) -> usize {
         self.granted
             .lock()
             .expect("the grants are not poisoned")
