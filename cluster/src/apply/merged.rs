@@ -94,6 +94,29 @@ fn on_its_way(state: &State, volume: &str) -> bool {
         .any(|machine| machine.moving.is_some() || machine.arriving.is_some())
 }
 
+/// Whether `into` is a name the record knows already from before the merge:
+/// a layer a row still keeps in its run, a stored layer made whole, or a
+/// place of the pool sealed for it or held for it by a worker other than
+/// `by`, whose places for it are the merge's own (its grants made the
+/// stored layer, not whole yet). Sealed under such a name, the merged
+/// layer's places would be taken for an old layer's.
+fn known_before(state: &State, into: &str, by: &str) -> bool {
+    let name = disk_layer(into);
+    state
+        .table::<Replacements>()
+        .in_order()
+        .any(|row| row.run.iter().any(|layer| layer == into))
+        || super::stored_layer(state, &name).is_some_and(|stored| stored.whole)
+        || state
+            .segments()
+            .on_layer(&name)
+            .any(|(_, segment)| match &segment.r#use {
+                Some(Use::Held(held)) => held.by != by,
+                Some(_) => true,
+                None => false,
+            })
+}
+
 /// How many places of the pool are sealed for the layers of `run`: what the
 /// merge gives back once every reader has let them go. The merged layer is
 /// taken only in fewer, so that a merge always gives back at least one
@@ -141,8 +164,17 @@ pub fn said(state: &mut State, merged: proto::Merged, by: &str) -> Applied {
     if !namers(state, &into).is_empty()
         || state.table::<Replacements>().get(&into).is_some()
         || state.table::<Images>().names(&into)
+        || known_before(state, &into, by)
     {
         return Err(refused("a merged layer that nothing names yet"));
+    }
+    if run
+        .iter()
+        .any(|layer| state.table::<Replacements>().get(layer).is_some())
+    {
+        return Err(refused(
+            "a run of no merged layer whose replaced run is still kept",
+        ));
     }
     let images = state.table::<Images>();
     for layer in &run {

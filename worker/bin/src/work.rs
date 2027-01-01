@@ -1356,6 +1356,9 @@ struct Shared<C, P> {
     /// From rules 17: the record's namers of frozen layers, as of the
     /// position they were read at, for every machine's pass at that state.
     namers: Mutex<Option<(u64, std::sync::Arc<disk_merges::Namers>)>>,
+    /// From rules 17: the merged layers no volume names whose row this
+    /// worker has let go, kept while the record still waits for it.
+    let_go_unnamed: Mutex<BTreeSet<LayerName>>,
     /// Each region left over that the last listing did not name: one the
     /// next listing leaves out too is taken as gone, never removed by name.
     left_unlisted: Mutex<BTreeSet<(MachineId, RegionName)>>,
@@ -4565,6 +4568,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 disk_merges_failed: Mutex::default(),
                 replacing: Mutex::default(),
                 namers: Mutex::default(),
+                let_go_unnamed: Mutex::default(),
                 left_unlisted: Mutex::default(),
                 receiving: tokio::sync::Mutex::default(),
                 arrivals: Mutex::default(),
@@ -7679,6 +7683,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             return;
         }
         let node = self.node();
+        lock(&self.let_go_unnamed).retain(|into| {
+            state
+                .replaced
+                .get(into)
+                .is_some_and(|replaced| replaced.readers.contains(&node))
+        });
         let mut ordered = lock(&self.replacing);
         ordered.retain(|(_, into)| {
             state
@@ -7722,6 +7732,19 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                         || followed.contains(*name)
                 })
                 .collect();
+            // No volume names the merged layer (its disk closed and removed
+            // before the swap here): nothing here can read its run, so the
+            // run is let go at once, once.
+            if namers.is_empty() {
+                if lock(&self.let_go_unnamed).insert(into.clone()) {
+                    tracing::info!(%into, layers = replaced.run.len(), "the record took a merge that no volume names any more: this worker reads none of its run, and lets it go");
+                    self.parts.cluster.register(Change::LetGo {
+                        into: into.clone(),
+                        by: node.clone(),
+                    });
+                }
+                continue;
+            }
             if here.is_empty() {
                 here.extend(namers.first());
             }

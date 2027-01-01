@@ -730,3 +730,126 @@ fn a_merge_is_refused_while_the_machine_moves_or_arrives() {
         refused_changing_nothing(&state, "w1", &["a", "b"], "ab", 10);
     }
 }
+
+/// Sequence B of the read: a run holding a merged layer whose replaced run
+/// a row still keeps is refused, changing nothing. Merged again, the merged
+/// layer would leave every chain, and no reader could ever let the row go,
+/// so the run's places would stay for good. Refused, the chains keep the
+/// merged layer, the readers let it go, the row goes and the run's places
+/// come back free; only then may the merged layer be merged again.
+#[test]
+fn a_run_holding_a_merged_layer_whose_row_is_kept_is_refused_until_the_row_goes() {
+    let mut state = cluster();
+    put_volume(
+        &mut state,
+        "C",
+        vec![frozen("a"), frozen("b"), frozen("c"), live("C-live")],
+        Some("w2"),
+    );
+    running(&mut state, "m2", "C", "w2");
+    taken(merge(&mut state, "w1", &["a", "b"], "ab", 10));
+    assert_eq!(
+        readers(&state, "ab"),
+        Some(vec![String::from("w1"), String::from("w2")])
+    );
+    refused_changing_nothing(&state, "w1", &["ab", "c"], "abc", 11);
+    noted_by(&mut state, "w1", Reported::LetGo(String::from("ab")));
+    refused_changing_nothing(&state, "w1", &["ab", "c"], "abc", 11);
+    assert_eq!(chain_of(&state, "C"), ["ab", "c", "C-live"]);
+    noted_by(&mut state, "w2", Reported::LetGo(String::from("ab")));
+    assert_eq!(readers(&state, "ab"), None, "the row goes");
+    assert!(
+        !in_the_pool(&state, "a") && !in_the_pool(&state, "b"),
+        "the run's places come back free"
+    );
+    taken(merge(&mut state, "w1", &["ab", "c"], "abc", 11));
+    assert_eq!(chain_of(&state, "C"), ["abc", "C-live"]);
+    assert_eq!(chain_of(&state, "D"), ["abc", "d", "D-live"]);
+}
+
+/// A merged layer's name is one the record has never known: not a layer a
+/// kept row still holds in its run, not a stored layer, and not a layer
+/// with places sealed for it or held for it by another worker. Under an old
+/// name the merge would seal new places for an old layer.
+#[test]
+fn a_merged_layer_named_as_a_layer_the_record_knows_is_refused() {
+    let mut state = cluster();
+    taken(merge(&mut state, "w1", &["a", "b"], "ab", 10));
+    // "a": kept in the row's run (and a stored layer).
+    refused_changing_nothing(&state, "w1", &["c", "d"], "a", 11);
+    // "e": a stored layer made whole that no chain names. A layer sealed
+    // while nothing names it is freed at once, so the record holds one only
+    // where something else keeps it: put here as such a record holds it.
+    let Ok(_) = state.put::<Layers>(proto::StoredLayer {
+        layer: named("e"),
+        whole: true,
+        here: Vec::new(),
+    });
+    refused_changing_nothing(&state, "w1", &["c", "d"], "e", 11);
+    // "f": a place another worker holds for it.
+    grant(&mut state, "w2", 5, "f");
+    refused_changing_nothing(&state, "w1", &["c", "d"], "f", 11);
+    // A name the record has never known is taken.
+    taken(merge(&mut state, "w1", &["c", "d"], "cd", 11));
+    assert_eq!(chain_of(&state, "D"), ["ab", "cd", "D-live"]);
+}
+
+/// Where the place a merge's layer is held in goes when the record never
+/// takes the merge. A run overlapping one merged already names a layer no
+/// chain holds any more, and a merge of a disk removed while it was under
+/// way names a run no chain names: both are refused, changing nothing. The
+/// record never frees the place held for the merged layer while its holder
+/// is a member (nothing collects it, no chain naming it): it stays held
+/// until the worker, giving the merge up, gives it back.
+#[test]
+fn a_merge_never_taken_leaves_its_layer_s_place_held_until_its_worker_gives_it_back() {
+    let mut state = cluster();
+    taken(merge(&mut state, "w1", &["a", "b"], "ab", 10));
+    refused_changing_nothing(&state, "w1", &["b", "c"], "bc", 11);
+
+    let mut state = cluster();
+    grant(&mut state, "w1", 10, "m");
+    // D removed, as a removal leaves the record (these tests' D is a
+    // volume alone): its machine and its volume gone.
+    state.delete::<Machines>(&String::from("m1"));
+    state.delete::<Volumes>(&String::from("D"));
+    let held = |state: &State| {
+        state
+            .segments()
+            .at("pool-a", 10)
+            .and_then(|(_, segment)| segment.r#use.clone())
+    };
+    assert!(
+        matches!(held(&state), Some(proto::segment::Use::Held(ref held)) if held.by == "w1"),
+        "the merged layer's place stays held while the merge is under way: {:?}",
+        held(&state)
+    );
+    assert!(matches!(
+        merged_only(&mut state, "w1", &["a", "b"], "m", 10),
+        Outcome::Refused(_)
+    ));
+    assert!(
+        matches!(held(&state), Some(proto::segment::Use::Held(ref held)) if held.by == "w1"),
+        "refused, the merge frees nothing: {:?}",
+        held(&state)
+    );
+    noted_by(
+        &mut state,
+        "w1",
+        Reported::GivenBack(proto::reported::GivenBack {
+            layer: named("m"),
+            segments: vec![proto::SegmentAt {
+                on: String::from("pool-a"),
+                at: 10,
+            }],
+            node: String::from("w1"),
+            runs: Vec::new(),
+        }),
+    );
+    assert!(
+        matches!(held(&state), Some(proto::segment::Use::Free(_)) | None),
+        "the worker's give-back frees it: {:?}",
+        held(&state)
+    );
+    assert!(!in_the_pool(&state, "m"));
+}

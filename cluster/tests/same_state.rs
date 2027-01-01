@@ -1138,13 +1138,13 @@ fn a_log_at_the_newest_rules_takes_its_merges_and_makes_an_older_image_anew() {
         }
         assert_eq!(
             seen.get("Reported::Merged"),
-            Some(&(2, 1)),
-            "seed {seed}: the merge under a held capture and the one while a hibernation is wanted taken, the one over the live layer refused"
+            Some(&(6, 2)),
+            "seed {seed}: the merge under a held capture and the one while a hibernation is wanted taken, the one over the live layer refused; of the rows kept, dka's, dkb's, dkb's again once its row went, and dkc's taken, dkb's again refused while its row was kept"
         );
         assert_eq!(
             seen.get("Reported::LetGo"),
-            Some(&(3, 0)),
-            "seed {seed}: both let-goes, and the one that finds no row"
+            Some(&(10, 0)),
+            "seed {seed}: both let-goes, the one that finds no row, and the seven of the rows kept"
         );
         let point_chains: Vec<Vec<String>> = state
             .table::<virtax_cluster::state::Volumes>()
@@ -1208,6 +1208,104 @@ fn a_log_at_the_newest_rules_takes_its_merges_and_makes_an_older_image_anew() {
                 disk(id),
                 (Some(image.layer.clone()), false, None),
                 "seed {seed}: {id} is on the new block, waiting for its make"
+            );
+        }
+    }
+}
+
+/// The rows a merge keeps go, each way the read of the disk merges named:
+/// a reader whose copy was removed lets go though no chain names the merged
+/// layer (sequence A); a run holding a merged layer whose row is kept is
+/// refused, and taken once the row is gone (sequence B); a reader that
+/// leaves is waited for no more. A capture waiting over a merge is taken
+/// with the run's old top, read as the merged layer. Every row goes, and the
+/// places of the runs they kept come back free.
+#[test]
+fn a_log_at_the_newest_rules_lets_every_row_a_merge_keeps_go_each_way() {
+    use virtax_cluster::proto::reported::Reported;
+    let rules = virtax_cluster::APPLIES.to;
+    let disk_layer = |name: &str| proto::StoredLayerName {
+        name: Some(proto::stored_layer_name::Name::Disk(String::from(name))),
+    };
+    for seed in SEEDS {
+        let mut state = adapter::hold_whole(&generator::start(rules, seed));
+        let (mut again, mut taken, mut removed, mut left) = (Vec::new(), None, None, None);
+        let mut kept_after_removal = None;
+        for change in generator::generated(seed, steps(seed), rules) {
+            let what = change.change.clone();
+            let outcome = adapter::apply(&mut state, change);
+            let done = matches!(outcome, Outcome::Done(_));
+            match what {
+                Some(proto::change::Change::Reported(reported)) => match reported.reported {
+                    Some(Reported::Merged(merged)) if merged.into == "dkb-merged-again" => {
+                        again.push(done);
+                    }
+                    Some(Reported::Taken(here))
+                        if here.point.starts_with("m")
+                            && here.of.as_ref().is_some_and(|of| {
+                                of.disks.iter().any(|disk| disk.volume == "dka")
+                            }) =>
+                    {
+                        taken = Some(done);
+                    }
+                    _ => {}
+                },
+                Some(proto::change::Change::RemoveDisk(remove)) if remove.disk == "dka-copy" => {
+                    removed = Some(done);
+                    kept_after_removal = state
+                        .table::<virtax_cluster::state::Replacements>()
+                        .get(&String::from("dka-merged"))
+                        .map(|row| row.readers.clone());
+                }
+                Some(proto::change::Change::Leave(leave)) if leave.node == "w11" => {
+                    left = Some(done);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            taken,
+            Some(true),
+            "seed {seed}: the capture waiting over dka's merge is taken with the run's old top"
+        );
+        assert_eq!(removed, Some(true), "seed {seed}: dka's copy is removed");
+        assert_eq!(
+            kept_after_removal,
+            Some(vec![String::from("w10")]),
+            "seed {seed}: once the copy is removed the row waits for w10 alone, whose chain names the merged layer no more"
+        );
+        assert_eq!(
+            again,
+            [false, true],
+            "seed {seed}: dkb's run of its merged layer is refused while the row is kept, taken once it is gone"
+        );
+        assert_eq!(left, Some(true), "seed {seed}: w11 leaves");
+        for into in ["dka-merged", "dkb-merged", "dkb-merged-again", "dkc-merged"] {
+            assert!(
+                state
+                    .table::<virtax_cluster::state::Replacements>()
+                    .get(&String::from(into))
+                    .is_none(),
+                "seed {seed}: the row of {into} goes"
+            );
+        }
+        for layer in [
+            "dka-live",
+            "dka-l2",
+            "dkb-live",
+            "dkb-l2",
+            "dkb-merged",
+            "dkb-l3",
+            "dkc-live",
+            "dkc-l2",
+        ] {
+            assert!(
+                state
+                    .segments()
+                    .on_layer(&disk_layer(layer))
+                    .next()
+                    .is_none(),
+                "seed {seed}: the places of {layer}, in a run a row kept, come back free"
             );
         }
     }

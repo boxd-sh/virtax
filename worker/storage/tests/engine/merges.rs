@@ -580,7 +580,10 @@ fn a_merge_not_taken_is_given_up_and_one_taken_is_refused_then_settled_by_its_sw
 
 /// A volume written all the time by two writers, frozen, its two newest
 /// frozen layers merged (the live layer's parent among them) and swapped in,
-/// round after round: every write is answered within a bound.
+/// round after round, so that from the third on a merge merges a merge:
+/// every write is answered within a bound, and the disk reads back as each
+/// writer last wrote its half of it, here and from the pool on a worker that
+/// never had it open.
 #[test]
 fn every_write_is_answered_across_freezes_merges_and_swaps_round_after_round() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -595,24 +598,26 @@ fn every_write_is_answered_across_freezes_merges_and_swaps_round_after_round() {
     // When each writer's write under way began, in ms since `epoch`; 0 for none.
     let epoch = Instant::now();
     let began: Arc<Vec<AtomicU64>> = Arc::new((0..2).map(|_| AtomicU64::new(0)).collect());
+    // Each writer its own half of the disk, and its own model of it.
+    let half = size / 2;
     let writers: Vec<_> = (0..2u64)
         .map(|writer| {
             let (disk, stop, began) = (Arc::clone(&disk), Arc::clone(&stop), Arc::clone(&began));
+            let mut model = model.clone();
             thread::spawn(move || {
                 let mut state = 7 + writer;
                 let mut written = 0u64;
                 while !stop.load(Ordering::Acquire) {
                     state = next(state);
                     let len = ((state >> 40) % 16 + 1) * 4096;
-                    let at = (state >> 9) % ((size - len) / 4096) * 4096;
+                    let at = writer * half + (state >> 9) % ((half - len) / 4096) * 4096;
                     began[writer as usize]
                         .store(epoch.elapsed().as_millis() as u64 + 1, Ordering::Release);
-                    disk.write(at, &pattern(state, len as usize))
-                        .expect("a write");
+                    model.write(&disk, at, &pattern(state, len as usize));
                     began[writer as usize].store(0, Ordering::Release);
                     written += 1;
                 }
-                written
+                (written, model)
             })
         })
         .collect();
@@ -692,9 +697,32 @@ fn every_write_is_answered_across_freezes_merges_and_swaps_round_after_round() {
     }
     stop.store(true, Ordering::Release);
     watching.join().expect("the watch");
+    let mut written: Vec<Model> = Vec::new();
     for writer in writers {
-        assert!(writer.join().expect("a writer") > 0);
+        let (count, model) = writer.join().expect("a writer");
+        assert!(count > 0);
+        written.push(model);
     }
+    // The disk as the two writers left it: each half as its writer wrote it.
+    let mut last = written[0].clone();
+    last.bytes[half as usize..].copy_from_slice(&written[1].bytes[half as usize..]);
+    last.check(&disk);
+    // From the pool, on a worker that never had it open: the live layer
+    // frozen too, everything whole, the chain as the record has it.
+    engine
+        .freeze(&volume(), name("v-301"))
+        .expect("the last freeze");
+    frozen.push(name("v-300"));
+    settle(&engine);
+    let names: Vec<String> = frozen.iter().map(ToString::to_string).collect();
+    let chain: Vec<&str> = names.iter().map(String::as_str).collect();
+    place.record.put("copy", size, &chain, None, None);
+    let other = place.worker("worker-1");
+    let read = other
+        .warm(&VolumeName::from("copy"))
+        .expect("the chain warms on another worker");
+    last.check(&read);
+    let _ = other.stop();
     let _ = engine.stop();
 }
 
@@ -866,5 +894,353 @@ fn a_merge_s_layer_is_written_here_while_its_merge_is_under_way() {
         !engine.writes(&into),
         "and no more once it is merged and whole"
     );
+    let _ = engine.stop();
+}
+
+/// A merge waits, writing nothing, while this worker's disk does not hold
+/// its layer above the reserve its machines' writes keep; it goes on once
+/// the disk does; and a merge that waits so ends once its volume is let go
+/// of here.
+#[test]
+fn a_merge_writes_nothing_while_the_worker_s_disk_lacks_room_for_it_above_its_reserve() {
+    let place = Place::small();
+    let (engine, _, _, _) = three_frozen(&place, 8 * MIB);
+    let run = vec![name("v-1"), name("v-2")];
+    let gib = 1u64 << 30;
+    // A disk of 64 GiB with its reserve of 2 GiB and 2 GiB free: no room.
+    engine.room_seen(2 * gib, 2 * gib, 64 * gib);
+    let merging = {
+        let (engine, run) = (Arc::clone(&engine), run.clone());
+        thread::spawn(move || engine.merge(&volume(), &run, &name("m-1")))
+    };
+    thread::sleep(Duration::from_secs(3));
+    assert!(!merging.is_finished(), "the merge waits for room");
+    assert!(merged(&place, "m-1").is_empty(), "nothing merged");
+    assert!(
+        uses_of(&place, "m-1").is_empty(),
+        "nothing of the merged layer is written or granted while it waits"
+    );
+    // Room comes back.
+    engine.room_seen(32 * gib, 2 * gib, 64 * gib);
+    let places = merging.join().expect("the merge").expect("merged");
+    assert!(!places.is_empty());
+    assert_eq!(merged(&place, "m-1").len(), 1, "told merged once room came");
+
+    // Waiting again, into another layer, the volume let go of: it ends.
+    engine.room_seen(2 * gib, 2 * gib, 64 * gib);
+    let merging = {
+        let engine = Arc::clone(&engine);
+        thread::spawn(move || engine.merge(&volume(), &[name("v-0"), name("v-1")], &name("m-2")))
+    };
+    thread::sleep(Duration::from_secs(2));
+    assert!(!merging.is_finished(), "the merge waits for room");
+    engine.drop_volume(&volume()).expect("the volume let go of");
+    let since = Instant::now();
+    while !merging.is_finished() {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "a merge whose volume is let go of ends"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        merging.join().expect("the merge").is_err(),
+        "and is not merged"
+    );
+    assert!(merged(&place, "m-2").is_empty());
+    let _ = engine.stop();
+}
+
+/// A merge into a layer left unfinished here by a merge of another run is
+/// refused: a merge's layer is named for its run.
+#[test]
+fn a_merge_into_a_layer_left_unfinished_by_another_run_is_refused() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let (engine, _, _, _) = three_frozen(&place, size);
+    virtax_storage::engine::hold_whole_under(place.dir.path(), true);
+    assert!(
+        engine
+            .merge(&volume(), &[name("v-1"), name("v-2")], &name("m-1"))
+            .is_err()
+    );
+    virtax_storage::engine::hold_whole_under(place.dir.path(), false);
+    let _ = engine.stop();
+    drop(engine);
+    chain_again(&place, size, false);
+    let engine = place.worker("worker-0");
+    let _disk = engine.warm(&volume()).expect("warm after the restart");
+    let refused = engine.merge(&volume(), &[name("v-0"), name("v-1")], &name("m-1"));
+    assert!(
+        refused.is_err(),
+        "another run into the same layer: {refused:?}"
+    );
+    assert!(merged(&place, "m-1").is_empty());
+    let _ = engine.stop();
+}
+
+/// Whether a Local told now names `layer` as kept on this worker's disk.
+fn local_names(engine: &Engine, layer: &str) -> bool {
+    engine
+        .local_layers()
+        .expect("the local layers")
+        .contains(&LocalLayer::Disk(name(layer)))
+}
+
+/// A Local told while a merge waits for room, while it runs, and after a
+/// cut left it unfinished, never leaves a place the record holds for its
+/// layer unnamed: waiting, nothing is held for it; running and unfinished,
+/// its layer is named kept.
+#[test]
+fn a_local_told_at_each_moment_of_a_merge_names_its_layer_whenever_a_place_is_held_for_it() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let (engine, _, _, _) = three_frozen(&place, size);
+    let run = vec![name("v-1"), name("v-2")];
+    let gib = 1u64 << 30;
+
+    // Waiting for room: nothing held for it, nothing to name.
+    engine.room_seen(2 * gib, 2 * gib, 64 * gib);
+    let merging = {
+        let (engine, run) = (Arc::clone(&engine), run.clone());
+        thread::spawn(move || engine.merge(&volume(), &run, &name("m-1")))
+    };
+    thread::sleep(Duration::from_secs(2));
+    assert!(!merging.is_finished(), "the merge waits for room");
+    assert!(
+        uses_of(&place, "m-1").is_empty(),
+        "nothing held for it while it waits"
+    );
+
+    // Running (held once its layer is whole, before it is told merged).
+    let held = virtax_storage::engine::merge_held::hold_under(place.dir.path(), volume().as_str());
+    engine.room_seen(32 * gib, 2 * gib, 64 * gib);
+    assert!(
+        held.reached(Duration::from_secs(60)),
+        "the merge reaches its hold"
+    );
+    assert!(!uses_of(&place, "m-1").is_empty(), "places held for it");
+    assert!(
+        local_names(&engine, "m-1"),
+        "a Local names it while it runs"
+    );
+    held.fail();
+    assert!(merging.join().expect("the merge").is_err());
+
+    // Left unfinished, and the storage server started again.
+    assert!(
+        !uses_of(&place, "m-1").is_empty(),
+        "places still held for it"
+    );
+    let _ = engine.stop();
+    drop(engine);
+    chain_again(&place, size, false);
+    let engine = place.worker("worker-0");
+    let _disk = engine.warm(&volume()).expect("warm after the restart");
+    assert_eq!(engine.unfinished_merges().len(), 1, "unfinished");
+    assert!(local_names(&engine, "m-1"), "a Local names it, unfinished");
+    let _ = engine.stop();
+}
+
+/// A run a merge reads is in use while the merge is under way, whatever
+/// else is ordered: its volume let go of here and its layer forgotten, the
+/// layer is refused as served until the merge ends, and forgotten after.
+#[test]
+fn a_run_s_layer_forgotten_while_its_merge_is_under_way_is_held_until_the_merge_ends() {
+    let place = Place::small();
+    let (engine, _, _, _) = three_frozen(&place, 8 * MIB);
+    let run = vec![name("v-1"), name("v-2")];
+    let held = virtax_storage::engine::merge_held::hold_under(place.dir.path(), volume().as_str());
+    let merging = {
+        let (engine, run) = (Arc::clone(&engine), run.clone());
+        thread::spawn(move || engine.merge(&volume(), &run, &name("m-1")))
+    };
+    assert!(
+        held.reached(Duration::from_secs(60)),
+        "the merge reaches its hold"
+    );
+    // No chain names the run any more: only the merge under way uses it.
+    engine.drop_volume(&volume()).expect("the volume let go of");
+    let refused = engine
+        .forget(&[LocalLayer::Disk(name("v-1"))])
+        .expect("the forget");
+    assert!(
+        matches!(
+            refused.as_slice(),
+            [Refused {
+                by: InUse::Served,
+                ..
+            }]
+        ),
+        "the run's layer is in use while its merge is under way: {refused:?}"
+    );
+    assert!(
+        local_names(&engine, "v-1"),
+        "and kept on this worker's disk"
+    );
+    held.go();
+    let _ = merging.join().expect("the merge");
+    let refused = engine
+        .forget(&[LocalLayer::Disk(name("v-1"))])
+        .expect("the forget again");
+    assert!(
+        refused.is_empty(),
+        "forgotten once the merge ended: {refused:?}"
+    );
+    let _ = engine.stop();
+}
+
+/// Two merges at once on a disk with room above its reserve for one of
+/// them: the second does not begin while the first holds the room promised
+/// to it, though the first has written nothing yet, and begins once there
+/// is room for it; neither waits on the other for good.
+#[test]
+fn a_merge_begins_only_with_room_for_it_beside_what_the_merges_under_way_still_write() {
+    let place = Place::small();
+    let (engine, _, _, _) = three_frozen(&place, 8 * MIB);
+    // Nothing here the keeper could let go of for the merges.
+    engine.make_room(u64::MAX);
+    let gib = 1u64 << 30;
+    // A disk of 64 GiB, its reserve of 2 GiB and margin of 1 GiB, with room
+    // above them for one merge of the 8 MiB disk and not two; looked at as
+    // the watcher does, nothing written meanwhile.
+    let one = 3 * gib + 9 * MIB;
+    let looking = Arc::new(std::sync::atomic::AtomicU64::new(one));
+    let watcher = {
+        let (engine, looking) = (Arc::clone(&engine), Arc::clone(&looking));
+        thread::spawn(move || {
+            loop {
+                match looking.load(std::sync::atomic::Ordering::Relaxed) {
+                    0 => return,
+                    free => engine.room_seen(free, 2 * gib, 64 * gib),
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
+    let held =
+        virtax_storage::engine::merge_held::hold_begun_under(place.dir.path(), volume().as_str());
+    let first = {
+        let engine = Arc::clone(&engine);
+        thread::spawn(move || engine.merge(&volume(), &[name("v-1"), name("v-2")], &name("m-1")))
+    };
+    assert!(
+        held.reached(Duration::from_secs(60)),
+        "the first merge begins"
+    );
+    let second = {
+        let engine = Arc::clone(&engine);
+        thread::spawn(move || engine.merge(&volume(), &[name("v-0"), name("v-1")], &name("m-2")))
+    };
+    thread::sleep(Duration::from_secs(2));
+    assert!(!second.is_finished(), "the second merge waits for room");
+    assert!(
+        uses_of(&place, "m-2").is_empty(),
+        "nothing of the second merge is written or granted while it waits"
+    );
+    held.go();
+    first.join().expect("the first merge").expect("merged");
+    looking.store(32 * gib, std::sync::atomic::Ordering::Relaxed);
+    second
+        .join()
+        .expect("the second merge")
+        .expect("merged once there is room");
+    assert_eq!(merged(&place, "m-2").len(), 1);
+    looking.store(0, std::sync::atomic::Ordering::Relaxed);
+    watcher.join().expect("the watcher");
+    let _ = engine.stop();
+}
+
+/// A merge that waits for room the room keeper could not free does not ask
+/// it, however often the disk is looked at: it is asked only when what it
+/// could let go of would be enough.
+#[test]
+fn a_merge_that_waits_for_room_the_keeper_cannot_free_does_not_ask_it() {
+    let place = Place::small();
+    let (engine, _, _, _) = three_frozen(&place, 8 * MIB);
+    engine.make_room(u64::MAX);
+    let gib = 1u64 << 30;
+    // Above the reserve and margin, where the keeper does nothing for the
+    // machines' writes, and short of what the merge writes.
+    let short = 3 * gib + MIB;
+    let looking = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let watcher = {
+        let (engine, looking) = (Arc::clone(&engine), Arc::clone(&looking));
+        thread::spawn(move || {
+            while looking.load(std::sync::atomic::Ordering::Relaxed) {
+                engine.room_seen(short, 2 * gib, 64 * gib);
+                thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
+    let merging = {
+        let engine = Arc::clone(&engine);
+        thread::spawn(move || engine.merge(&volume(), &[name("v-1"), name("v-2")], &name("m-1")))
+    };
+    thread::sleep(Duration::from_secs(3));
+    assert!(!merging.is_finished(), "the merge waits for room");
+    assert_eq!(
+        engine.merge_room_asks(),
+        0,
+        "the keeper is not asked for room it cannot make"
+    );
+    engine.drop_volume(&volume()).expect("the volume let go of");
+    assert!(merging.join().expect("the merge").is_err());
+    looking.store(false, std::sync::atomic::Ordering::Relaxed);
+    watcher.join().expect("the watcher");
+    let _ = engine.stop();
+}
+
+/// A run's layers a give-up passed over while its merge read them, its
+/// volume let go of here, are given up as the merge ends: none stays open
+/// here for good.
+#[test]
+fn a_run_s_layers_passed_over_by_a_give_up_while_its_merge_reads_them_are_given_up_as_it_ends() {
+    let place = Place::small();
+    let (engine, _, _, _) = three_frozen(&place, 8 * MIB);
+    let held = virtax_storage::engine::merge_held::hold_under(place.dir.path(), volume().as_str());
+    let merging = {
+        let engine = Arc::clone(&engine);
+        thread::spawn(move || engine.merge(&volume(), &[name("v-1"), name("v-2")], &name("m-1")))
+    };
+    assert!(
+        held.reached(Duration::from_secs(60)),
+        "the merge reaches its hold"
+    );
+    engine.drop_volume(&volume()).expect("the volume let go of");
+    assert!(
+        local_names(&engine, "v-1") && local_names(&engine, "v-2"),
+        "the run is kept while its merge reads it"
+    );
+    held.go();
+    let _ = merging.join().expect("the merge");
+    assert!(
+        !local_names(&engine, "v-1") && !local_names(&engine, "v-2"),
+        "the run is given up as its merge ends, no volume here using it"
+    );
+    let _ = engine.stop();
+}
+
+/// A look at the worker's disk older than the room keeper acts on is not
+/// begun on: the merge waits for a fresh one.
+#[test]
+fn a_merge_begins_on_no_look_at_the_worker_s_disk_older_than_the_keeper_acts_on() {
+    let place = Place::small();
+    let (engine, _, _, _) = three_frozen(&place, 8 * MIB);
+    let gib = 1u64 << 30;
+    engine.room_seen(32 * gib, 2 * gib, 64 * gib);
+    thread::sleep(Duration::from_millis(800));
+    let merging = {
+        let engine = Arc::clone(&engine);
+        thread::spawn(move || engine.merge(&volume(), &[name("v-1"), name("v-2")], &name("m-1")))
+    };
+    thread::sleep(Duration::from_secs(2));
+    assert!(!merging.is_finished(), "the merge waits for a fresh look");
+    assert!(uses_of(&place, "m-1").is_empty());
+    engine.room_seen(32 * gib, 2 * gib, 64 * gib);
+    merging
+        .join()
+        .expect("the merge")
+        .expect("merged on a fresh look");
     let _ = engine.stop();
 }

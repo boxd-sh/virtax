@@ -234,3 +234,235 @@ async fn a_wake_elsewhere_while_a_merge_is_held_is_no_slower_and_the_merge_faile
 {
     a_wake_elsewhere_while_a_merge_is_held(19, End::Fail).await;
 }
+
+/// A worker whose let-go of a disk waits for a merge held in its storage
+/// server, started again inside that wait: the word it held in memory is
+/// gone, and the record still has the disk held by it. A wake asked on the
+/// other worker still starts there: the worker started again lets go of the
+/// disk it holds and no machine of its own has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_started_again_while_its_let_go_waits_for_a_merge_lets_a_wake_elsewhere_start() {
+    let mut bench = Bench::up(21, None).await;
+    bench.machine(MACHINE, "worker-0").await;
+    let serves = bench.serves();
+    let writing = Writing::start(MACHINE, DISK, &serves);
+    bench.ok("the first writes", writing.until_written(LEG / 4).await);
+    bench
+        .hibernated_and_woken_on(&writing, MACHINE, "worker-0")
+        .await;
+    let held = Arc::new(merge_held::hold(DISK));
+    let mut rounds = 0;
+    loop {
+        bench.ok(
+            "the writes on worker-0",
+            writing.until_written(LEG / 4).await,
+        );
+        let reached = {
+            let held = Arc::clone(&held);
+            blocking(move || held.reached(Duration::from_secs(2))).await
+        };
+        if reached {
+            break;
+        }
+        rounds += 1;
+        assert!(
+            rounds < 20,
+            "a merge of {DISK} is ordered and held: {:?}",
+            bench.layers_of(DISK)
+        );
+        bench
+            .hibernated_and_woken_on(&writing, MACHINE, "worker-0")
+            .await;
+    }
+    writing.moving(true);
+    bench.hibernate(MACHINE).await;
+    bench.until_hibernated(MACHINE).await;
+    // Inside the let-go's hold (the merge is held): worker-0's program
+    // starts again, its held word gone with it.
+    bench.restart_worker(0).await;
+    let asked = Instant::now();
+    bench.wake_on(MACHINE, "worker-1").await;
+    bench
+        .until_on(MACHINE, "worker-1", model::Phase::Running)
+        .await;
+    eprintln!(
+        "a wake on worker-1 after worker-0 started again inside its held let-go took {:?}",
+        asked.elapsed()
+    );
+    writing.moving(false);
+    held.go();
+    bench.ok(
+        "the writes on worker-1",
+        writing.until_written(LEG / 4).await,
+    );
+    bench.ok("the read back", writing.read_back().await);
+    let _ = writing.end();
+    bench.down().await;
+}
+
+/// As [`a_worker_started_again_while_its_let_go_waits_for_a_merge_lets_a_wake_elsewhere_start`],
+/// the disk not written since its last freeze: its hibernation freezes
+/// nothing (from the tenth rules), so its live layer is the one the freeze
+/// before made and a wake opened here, written by no one. The worker started
+/// again still lets it go, and the wake elsewhere starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_started_again_while_its_let_go_waits_lets_go_of_a_disk_unwritten_since_its_freeze()
+ {
+    let mut bench = Bench::up(22, None).await;
+    bench.machine(MACHINE, "worker-0").await;
+    let serves = bench.serves();
+    let writing = Writing::start(MACHINE, DISK, &serves);
+    bench.ok("the first writes", writing.until_written(LEG / 4).await);
+    bench
+        .hibernated_and_woken_on(&writing, MACHINE, "worker-0")
+        .await;
+    let held = Arc::new(merge_held::hold(DISK));
+    let mut rounds = 0;
+    loop {
+        writing.pause(false);
+        bench.ok(
+            "the writes on worker-0",
+            writing.until_written(LEG / 4).await,
+        );
+        // Nothing written from here: the next hibernation freezes nothing.
+        writing.pause(true);
+        bench
+            .hibernated_and_woken_on(&writing, MACHINE, "worker-0")
+            .await;
+        let reached = {
+            let held = Arc::clone(&held);
+            blocking(move || held.reached(Duration::from_secs(2))).await
+        };
+        if reached {
+            break;
+        }
+        rounds += 1;
+        assert!(
+            rounds < 20,
+            "a merge of {DISK} is ordered and held: {:?}",
+            bench.layers_of(DISK)
+        );
+    }
+    let chain = bench.layers_of(DISK);
+    writing.moving(true);
+    bench.hibernate(MACHINE).await;
+    bench.until_hibernated(MACHINE).await;
+    assert_eq!(
+        bench.layers_of(DISK),
+        chain,
+        "a disk not written is not frozen by its hibernation"
+    );
+    bench.restart_worker(0).await;
+    let asked = Instant::now();
+    bench.wake_on(MACHINE, "worker-1").await;
+    bench
+        .until_on(MACHINE, "worker-1", model::Phase::Running)
+        .await;
+    eprintln!(
+        "a wake on worker-1 of a disk unwritten since its freeze, after worker-0 started again inside its held let-go, took {:?}",
+        asked.elapsed()
+    );
+    writing.moving(false);
+    writing.pause(false);
+    held.go();
+    bench.ok(
+        "the writes on worker-1",
+        writing.until_written(LEG / 4).await,
+    );
+    bench.ok("the read back", writing.read_back().await);
+    let _ = writing.end();
+    bench.down().await;
+}
+
+/// As the two above for a stop: the machine stopped while a merge of its
+/// disk is held, its disk written since its last freeze (a stop freezes
+/// nothing, so its live layer holds what was written in this worker's
+/// store), and worker-0's program started again inside the held let-go. A
+/// start asked on worker-1 still starts there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_started_again_while_a_stops_let_go_waits_for_a_merge_lets_a_start_elsewhere_start()
+ {
+    let mut bench = Bench::up(23, None).await;
+    bench.machine(MACHINE, "worker-0").await;
+    let serves = bench.serves();
+    let writing = Writing::start(MACHINE, DISK, &serves);
+    bench.ok("the first writes", writing.until_written(LEG / 4).await);
+    bench
+        .hibernated_and_woken_on(&writing, MACHINE, "worker-0")
+        .await;
+    let held = Arc::new(merge_held::hold(DISK));
+    let mut rounds = 0;
+    loop {
+        bench.ok(
+            "the writes on worker-0",
+            writing.until_written(LEG / 4).await,
+        );
+        let reached = {
+            let held = Arc::clone(&held);
+            blocking(move || held.reached(Duration::from_secs(2))).await
+        };
+        if reached {
+            break;
+        }
+        rounds += 1;
+        assert!(
+            rounds < 20,
+            "a merge of {DISK} is ordered and held: {:?}",
+            bench.layers_of(DISK)
+        );
+        bench
+            .hibernated_and_woken_on(&writing, MACHINE, "worker-0")
+            .await;
+    }
+    bench.ok(
+        "written since the last freeze",
+        writing.until_written(LEG / 4).await,
+    );
+    writing.moving(true);
+    bench
+        .propose(cluster::change::Change::StopMachine(cluster::StopMachine {
+            machine: MACHINE.into(),
+            force: true,
+            grace: 0,
+        }))
+        .await;
+    let stopped = tokio::time::timeout(PATIENCE, async {
+        while bench
+            .placed(MACHINE)
+            .is_none_or(|placed| placed.phase() != model::Phase::Stopped)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        stopped.is_ok(),
+        "{MACHINE} stops: {:?}",
+        bench.placed(MACHINE)
+    );
+    bench.restart_worker(0).await;
+    let asked = Instant::now();
+    bench
+        .propose(cluster::change::Change::StartMachine(
+            cluster::StartMachine {
+                machine: MACHINE.into(),
+                on: "worker-1".into(),
+            },
+        ))
+        .await;
+    bench
+        .until_on(MACHINE, "worker-1", model::Phase::Running)
+        .await;
+    eprintln!(
+        "a start on worker-1 after worker-0 started again inside a stop's held let-go took {:?}",
+        asked.elapsed()
+    );
+    writing.moving(false);
+    held.go();
+    bench.ok(
+        "the writes on worker-1",
+        writing.until_written(LEG / 4).await,
+    );
+    let _ = writing.end();
+    bench.down().await;
+}
