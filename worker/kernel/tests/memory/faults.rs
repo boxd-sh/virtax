@@ -269,3 +269,71 @@ fn a_process_with_a_region_mapped_forks_without_copying_the_mapping() {
     );
     removed(&control, vec![(region, mapping)]);
 }
+
+/// A page the own layer holds as zeros over a layer below, read in two
+/// mappings of the region's memory, then written through one: the other
+/// sees what was written, never the zero page it had mapped. The write
+/// zaps the page only where a fault mapped it, and that is enough.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_page_held_as_zeros_written_through_one_mapping_is_seen_through_every_other() {
+    use std::os::fd::AsRawFd;
+    use virtax_host_module::Pages;
+    const PAGES: u64 = 64;
+    let run = std::process::id();
+    let control = crate::common::open().unwrap();
+    let base = crate::common::Base::imported(&control, "held-zeros-two", PAGES);
+    let region = control
+        .create(
+            virtax_machine::Bytes(PAGES * virtax_host_module::PAGE),
+            std::slice::from_ref(&base.layer),
+            &crate::common::own(),
+        )
+        .unwrap()
+        .unwrap();
+    control
+        .write_zeros(
+            &region.name,
+            Pages {
+                from: virtax_machine::Bytes(0),
+                size: virtax_machine::Bytes(PAGES * virtax_host_module::PAGE),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let name = virtax_host_module::MemoryName::try_from(format!("held-zeros-two-{run}")).unwrap();
+    control.map(&region.name, &name, virtax_machine::Bytes(0)).unwrap().unwrap();
+    let first = crate::mapping::Mapping::of(virtax_host_module::Memory::take(&name).unwrap().unwrap());
+    // A second mapping of the same memory, as a vmm's and a reader's are.
+    // SAFETY: a shared mapping of the memory's descriptor, unmapped below.
+    let second = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            first.size,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            first.memory.file().as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(second, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
+    let read_second = |page: u64| {
+        // SAFETY: inside the second mapping, which lives until its unmap below.
+        unsafe { second.cast::<u8>().add((page * virtax_host_module::PAGE) as usize + 100).read_volatile() }
+    };
+    for page in 0..PAGES {
+        assert_eq!(first.address().read(page), 0, "page {page} reads as zeros");
+        assert_eq!(read_second(page), 0, "page {page} reads as zeros in the other");
+    }
+    for page in 0..PAGES {
+        first.write(page, 0x5a);
+    }
+    for page in 0..PAGES {
+        assert_eq!(read_second(page), 0x5a, "page {page} written is seen through the other mapping");
+    }
+    // SAFETY: the address and length are those mmap returned.
+    unsafe { libc::munmap(second, first.size) };
+    println!("virtax-try: pages held as zeros, mapped twice and written through one, are seen written through the other");
+    crate::common::removed(&control, vec![(region, first)]);
+    base.forgotten(&control);
+}
