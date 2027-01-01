@@ -146,6 +146,65 @@ async fn a_directory_bucket_s_session_is_asked_for_with_the_host_s_key() {
     );
 }
 
+/// A directory bucket's short session, and the host's key ended with no
+/// new one yet: the store refuses each ask for a session as ExpiredToken,
+/// and each is asked again a second later at the soonest, not at once (five
+/// seconds ask at most six times). Once the host has a new key, a session
+/// is made with it and the client writes again.
+#[tokio::test]
+async fn a_session_refused_as_ended_is_asked_for_again_a_second_later_at_the_soonest() {
+    let metadata = Metadata::start(Duration::from_secs(3600))
+        .await
+        .expect("metadata");
+    let store = Store::directory(Duration::from_secs(2));
+    taking_host_keys(&store);
+    let domain = Endpoint::zonal(BUCKET, REGION).expect("a name").host;
+    let (at, task) = store.serve_named(Some(&domain)).await.expect("served");
+    std::mem::forget(task);
+    let client = client(at, Service::S3Express, Provider::host(metadata.at()))
+        .await
+        .expect("a session asked for with the host's key");
+    client
+        .put(&key("x"), Bytes::from_static(b"x"), &Condition::IfAbsent)
+        .await
+        .expect("written in the session");
+    // The host's key ends, and the metadata service gives the same one
+    // again: the host has no new key.
+    store.end_key(&key_of(0).0);
+    let made = store.sessions_made();
+    // The session ends within its two seconds and is asked for again.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let before = store.requests();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let asked = store.requests() - before;
+    assert!(
+        asked <= 6,
+        "{asked} requests in five seconds while the store refuses the session"
+    );
+    assert_eq!(store.sessions_made(), made, "no session made meanwhile");
+    // A new key: a session is made with it, and the client writes again.
+    metadata.rotate(true);
+    let since = Instant::now();
+    while store.sessions_made() == made {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "a session made with the host's new key"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    client
+        .put(&key("y"), Bytes::from_static(b"y"), &Condition::IfAbsent)
+        .await
+        .expect("written in the new session");
+    assert!(
+        store
+            .keys_seen()
+            .iter()
+            .any(|access| access == &key_of(1).0),
+        "the host's new key was used"
+    );
+}
+
 #[tokio::test]
 async fn an_append_cut_after_the_store_took_it_is_ours() {
     let store = Store::directory(Duration::from_secs(300));

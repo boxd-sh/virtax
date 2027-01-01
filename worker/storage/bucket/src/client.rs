@@ -938,6 +938,14 @@ impl Inner {
     }
 
     async fn session(&self) -> Result<(Credentials, Timestamp), Error> {
+        self.session_asked()
+            .await?
+            .map_err(|refused| Error::NoSession(refused.to_string()))
+    }
+
+    /// As [`Inner::session`], with the store's refusal as it said it, apart
+    /// from a failure to ask or to read the answer.
+    async fn session_asked(&self) -> Result<Result<(Credentials, Timestamp), Error>, Error> {
         let mut headers = HeaderMap::new();
         headers.insert(
             HeaderName::from_static("x-amz-create-session-mode"),
@@ -958,8 +966,7 @@ impl Inner {
             )
             .await?;
         if status != StatusCode::OK {
-            let failed = self.failed(status, &answer, body).await;
-            return Err(Error::NoSession(failed.to_string()));
+            return Ok(Err(self.failed(status, &answer, body).await));
         }
         let read = collect(body, MOST_ERROR_BODY, self.config.deadlines.stall).await?;
         let session = xml::session(&read)?;
@@ -967,25 +974,33 @@ impl Inner {
             .expiration
             .parse()
             .map_err(|_| Error::NoSession("its expiration is not a time".to_owned()))?;
-        Ok((
+        Ok(Ok((
             Credentials {
                 access_key: session.access_key,
                 secret: Secret::new(session.secret),
                 token: Some(Token::Session(Secret::new(session.token))),
             },
             expires,
-        ))
+        )))
     }
 }
 
 /// Keeps a session fresh until the client is dropped: a new one a minute before
-/// the last expires, and asked again each second while the store refuses.
+/// the last expires, and asked again while the store refuses. Never sooner
+/// than [`SESSION_AGAIN`] after the last ask, however the loop is woken: a
+/// refusal of the ask itself as `ExpiredToken` wakes it too, and would else
+/// ask again at once, for as long as the host has no new key. A refusal is
+/// said once while it lasts, and its end once.
 async fn sessions(
     inner: std::sync::Weak<Inner>,
     renew: Arc<tokio::sync::Notify>,
     send: watch::Sender<Credentials>,
     mut expires: Timestamp,
 ) {
+    let mut asked = tokio::time::Instant::now();
+    // What the last ask was refused as, while refusals last: said once, and
+    // again when it changes.
+    let mut refused: Option<SessionRefusal> = None;
     loop {
         let left = Timestamp::now().duration_until(expires);
         let left = match left.is_negative() {
@@ -993,22 +1008,52 @@ async fn sessions(
             false => left.unsigned_abs(),
         };
         let wait = left.saturating_sub(SESSION_EARLY).min(left / 2);
+        let soonest = asked + SESSION_AGAIN;
         tokio::select! {
             () = tokio::time::sleep(wait.max(SESSION_AGAIN)) => {}
             () = renew.notified() => {}
         }
+        tokio::time::sleep_until(soonest).await;
         let Some(inner) = inner.upgrade() else {
             return;
         };
-        match inner.session().await {
+        asked = tokio::time::Instant::now();
+        match inner.session_asked().await.and_then(|asked| asked) {
             Ok((credentials, until)) => {
                 send.send_replace(credentials);
                 expires = until;
+                if refused.take().is_some() {
+                    tracing::info!("a new session is made again");
+                }
             }
             Err(error) => {
-                tracing::warn!(%error, "a new session was not made; the last is used while it lasts");
+                let kind = SessionRefusal::of(&error);
+                if refused.as_ref() != Some(&kind) {
+                    tracing::warn!(%error, "a new session was not made; the last is used while it lasts, and one is asked for again each second until it is made");
+                    refused = Some(kind);
+                }
                 expires = Timestamp::now() + SESSION_AGAIN + SESSION_AGAIN;
             }
+        }
+    }
+}
+
+/// What an ask for a session was refused as, to say it again only when it
+/// changes: the error's kind, and a status's code and number.
+#[derive(Debug, PartialEq, Eq)]
+struct SessionRefusal {
+    kind: std::mem::Discriminant<Error>,
+    status: Option<(u16, Option<Code>)>,
+}
+
+impl SessionRefusal {
+    fn of(error: &Error) -> Self {
+        Self {
+            kind: std::mem::discriminant(error),
+            status: match error {
+                Error::Status { status, code, .. } => Some((*status, code.clone())),
+                _ => None,
+            },
         }
     }
 }
@@ -1234,4 +1279,41 @@ fn crc(body: &[u8]) -> String {
 fn header(text: &str) -> Result<HeaderValue, Error> {
     HeaderValue::from_str(text)
         .map_err(|_| Error::Request(format!("not a header's value: {text:?}")))
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    /// A spell of refusals is said again when what is refused changes: a
+    /// session refused as ended, then the key refused outright, then a store
+    /// gone, are three; the same refusal again is one.
+    #[test]
+    fn a_refusal_is_one_kind_while_it_is_the_same_and_another_once_it_changes() {
+        let ended = || Error::NoSession("the session has ended".to_owned());
+        let status = |status: u16, code: Option<Code>| Error::Status {
+            status,
+            code,
+            message: None,
+        };
+        let denied = || status(403, Some(Code::Other("AccessDenied".to_owned())));
+        assert_eq!(SessionRefusal::of(&ended()), SessionRefusal::of(&ended()));
+        assert_eq!(SessionRefusal::of(&denied()), SessionRefusal::of(&denied()));
+        assert_ne!(SessionRefusal::of(&ended()), SessionRefusal::of(&denied()));
+        assert_ne!(
+            SessionRefusal::of(&denied()),
+            SessionRefusal::of(&status(
+                403,
+                Some(Code::Other("InvalidAccessKeyId".to_owned()))
+            ))
+        );
+        assert_ne!(
+            SessionRefusal::of(&denied()),
+            SessionRefusal::of(&status(500, None))
+        );
+        assert_ne!(
+            SessionRefusal::of(&ended()),
+            SessionRefusal::of(&Error::Timeout(crate::Phase::FirstByte))
+        );
+    }
 }
