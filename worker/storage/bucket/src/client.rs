@@ -979,13 +979,19 @@ impl Inner {
 }
 
 /// Keeps a session fresh until the client is dropped: a new one a minute before
-/// the last expires, and asked again each second while the store refuses.
+/// the last expires, and asked again while the store refuses. Never sooner
+/// than [`SESSION_AGAIN`] after the last ask, however the loop is woken: a
+/// refusal of the ask itself as `ExpiredToken` wakes it too, and would else
+/// ask again at once, for as long as the host has no new key. A refusal is
+/// said once while it lasts, and its end once.
 async fn sessions(
     inner: std::sync::Weak<Inner>,
     renew: Arc<tokio::sync::Notify>,
     send: watch::Sender<Credentials>,
     mut expires: Timestamp,
 ) {
+    let mut asked = tokio::time::Instant::now();
+    let mut refused = false;
     loop {
         let left = Timestamp::now().duration_until(expires);
         let left = match left.is_negative() {
@@ -993,20 +999,28 @@ async fn sessions(
             false => left.unsigned_abs(),
         };
         let wait = left.saturating_sub(SESSION_EARLY).min(left / 2);
+        let soonest = asked + SESSION_AGAIN;
         tokio::select! {
             () = tokio::time::sleep(wait.max(SESSION_AGAIN)) => {}
             () = renew.notified() => {}
         }
+        tokio::time::sleep_until(soonest).await;
         let Some(inner) = inner.upgrade() else {
             return;
         };
+        asked = tokio::time::Instant::now();
         match inner.session().await {
             Ok((credentials, until)) => {
                 send.send_replace(credentials);
                 expires = until;
+                if std::mem::take(&mut refused) {
+                    tracing::info!("a new session is made again");
+                }
             }
             Err(error) => {
-                tracing::warn!(%error, "a new session was not made; the last is used while it lasts");
+                if !std::mem::replace(&mut refused, true) {
+                    tracing::warn!(%error, "a new session was not made; the last is used while it lasts, and one is asked for again each second until it is made");
+                }
                 expires = Timestamp::now() + SESSION_AGAIN + SESSION_AGAIN;
             }
         }
