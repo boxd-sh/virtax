@@ -636,6 +636,22 @@ impl Client {
         }
     }
 
+    /// Whether a HEAD's `error` may be that the key it was signed with ended:
+    /// a HEAD's 400 or 403 says no code, and wakes the renewal of a key this
+    /// client renews, so it passes once the renewal is done.
+    #[must_use]
+    pub fn head_passing(&self, error: &Error) -> bool {
+        self.inner.renews()
+            && matches!(
+                error,
+                Error::Status {
+                    status: 400 | 403,
+                    code: None,
+                    ..
+                }
+            )
+    }
+
     /// One page of the keys under `prefix`, from `after` (the last page's
     /// `next`). For sweeps only: the engine itself never lists.
     ///
@@ -872,12 +888,18 @@ impl Inner {
         let _ = collect(returned, MOST_ERROR_BODY, self.config.deadlines.stall).await;
     }
 
+    /// Whether a key this client signs with is renewed while it runs: a
+    /// session, or the host's key.
+    fn renews(&self) -> bool {
+        matches!(self.config.credentials, Provider::Host(_))
+            || self.config.service == Service::S3Express
+    }
+
     /// Wakes the renewal of a session or of the host's key, if one is in
     /// use, for a refusal that cannot say whether the key ended: at most
     /// once each [`RENEWAL_AGAIN`].
     fn renewal_wanted(&self) {
-        let host = matches!(self.config.credentials, Provider::Host(_));
-        if !host && self.config.service != Service::S3Express {
+        if !self.renews() {
             return;
         }
         {

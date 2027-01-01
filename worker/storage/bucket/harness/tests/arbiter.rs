@@ -401,6 +401,62 @@ fn the_probe_serves_both_kinds_of_store_and_says_their_tags() {
     );
 }
 
+/// A listing of two pages whose second the store answers SlowDown twice, on
+/// both kinds: the continuation is asked again within the deadline, and the
+/// keys come whole, none twice.
+#[test]
+fn a_listing_s_second_page_slowed_down_is_asked_again_and_lists_every_key_once() {
+    for directory in [false, true] {
+        let rig = rig(directory);
+        let keys: Vec<String> = (0..1001).map(|n| format!("l/{n:05}")).collect();
+        for key in &keys {
+            rig.store.insert(key, Bytes::from_static(b"x"));
+        }
+        rig.store.slow_next_listings_after(1, 2);
+        let listed = wait(|done| {
+            rig.objects
+                .list("l/", Instant::now() + Duration::from_secs(30), done)
+        })
+        .expect("listed");
+        let mut sorted = listed.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            listed.len(),
+            "directory {directory}: a key twice"
+        );
+        assert_eq!(sorted, keys, "directory {directory}: every key");
+    }
+}
+
+/// A conditional put the store takes but answers 408, asked again and
+/// refused 412 (Unsure), is settled by HEADs and a read of what is there;
+/// its first HEAD answered SlowDown is asked again, and the write is ours,
+/// on both kinds.
+#[test]
+fn an_unsure_put_whose_settling_head_is_slowed_is_still_settled_as_ours() {
+    for directory in [false, true] {
+        let rig = rig(directory);
+        rig.store.take_then_time_out_next(1);
+        rig.store.slow_next_heads(1);
+        let data = Bytes::from(pattern(3, 4096));
+        let written = wait(|done| {
+            rig.objects.write(
+                "u/x",
+                data.clone(),
+                Condition::IfAbsent,
+                virtax_bucket::Tried::First,
+                virtax_bucket::Shape::Whole,
+                Instant::now() + Duration::from_secs(30),
+                done,
+            )
+        });
+        assert!(written.is_ok(), "directory {directory}: {written:?}");
+        assert_eq!(rig.store.object("u/x"), Some(data), "directory {directory}");
+    }
+}
+
 /// A HEAD the store answers SlowDown twice, on both kinds: asked again
 /// within its deadline, it says what the object is.
 #[test]

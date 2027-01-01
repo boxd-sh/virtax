@@ -125,6 +125,8 @@ struct State {
     slow_appends: AtomicU64,
     /// Listings to answer 503 SlowDown, as a store busy for a moment does.
     slow_listings: AtomicU64,
+    /// Listings to answer before those slowed: so a page after the first is.
+    slow_listings_after: AtomicU64,
     /// How many puts (or appends) to come are taken and then answered 408,
     /// as a store that timed out the request after taking it.
     taken_timed_out: AtomicU64,
@@ -330,6 +332,15 @@ impl Store {
     /// Answers the next `count` listings 503 SlowDown, as a store busy for a
     /// moment does.
     pub fn slow_next_listings(&self, count: u64) {
+        self.state.slow_listings.store(count, Ordering::SeqCst);
+    }
+
+    /// Answers the next `passing` listings, then the `count` after them 503
+    /// SlowDown: a page after the first slowed, as a store busy midway.
+    pub fn slow_next_listings_after(&self, passing: u64, count: u64) {
+        self.state
+            .slow_listings_after
+            .store(passing, Ordering::SeqCst);
         self.state.slow_listings.store(count, Ordering::SeqCst);
     }
 
@@ -819,7 +830,8 @@ impl S3 for Store {
     ) -> S3Result<S3Response<ListObjectsV2Output>> {
         self.counted();
         self.allowed(&req)?;
-        if Self::one_of(&self.state.slow_listings) {
+        if !Self::one_of(&self.state.slow_listings_after) && Self::one_of(&self.state.slow_listings)
+        {
             return Err(s3_error!(SlowDown, "slowed on purpose"));
         }
         let input = req.input;

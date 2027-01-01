@@ -476,6 +476,52 @@ async fn a_head_refused_once_the_host_key_ended_wakes_its_renewal() {
     }
 }
 
+/// The fetcher's HEAD on the host's key the store has just ended: the
+/// store's 403 says no code, and may be that the key ended, so it is asked
+/// again to its deadline, not taken as a refusal, and answered once the
+/// renewal has a new key: a pool's HEAD waits for the renewal, as it did.
+#[tokio::test]
+async fn a_fetcher_s_head_refused_as_the_host_key_ends_is_answered_once_it_is_renewed() {
+    let metadata = Metadata::start(Duration::from_secs(3600))
+        .await
+        .expect("metadata");
+    metadata.rotate(true);
+    let store = Store::new();
+    taking_host_keys(&store);
+    store.insert("k", Bytes::from_static(b"x"));
+    let (at, task) = store.serve().await.expect("served");
+    std::mem::forget(task);
+    let fetcher = Fetcher::new(
+        client(at, Service::S3, Provider::host(metadata.at()))
+            .await
+            .expect("connected with the host's credentials"),
+        FetchSettings::default(),
+    );
+    let by = || Instant::now() + Duration::from_secs(30);
+    assert!(
+        fetcher
+            .head(&key("k"), by())
+            .await
+            .expect("a head")
+            .is_some(),
+        "a head with the first key"
+    );
+    let first = store.keys_seen();
+    let [first] = first.as_slice() else {
+        panic!("one key: {first:?}");
+    };
+    store.end_key(first);
+    let head = fetcher.head(&key("k"), by()).await;
+    assert!(
+        matches!(head, Ok(Some(_))),
+        "answered once the key is renewed: {head:?}"
+    );
+    assert!(
+        store.keys_seen().iter().any(|access| access != first),
+        "a new key"
+    );
+}
+
 /// A conditional put the store took but answered 408 is asked again, and the
 /// 412 that follows is no refusal: the try may have landed, so it is Unsure,
 /// settled by what is there.
