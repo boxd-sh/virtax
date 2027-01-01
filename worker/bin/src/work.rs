@@ -7578,24 +7578,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .collect();
         let mut later = Vec::new();
         for (volume, run, into) in self.parts.link.heard.take_unfinished_but(&running_here) {
-            let taken = state.replaced.contains_key(&into)
-                || state
-                    .volumes
-                    .get(&volume)
-                    .is_some_and(|found| found.frozen.contains(&into));
-            if taken {
-                continue;
-            }
-            // A Merged of it this worker reported, not yet decided: the
-            // record may take it, and a Forget then would leave its chains
-            // naming a layer the server let go. Judged again once decided.
-            if self
-                .parts
-                .cluster
-                .own_report_pending(&crate::state::AnyLayer::Disk(into.clone()))
-            {
-                later.push((volume, run, into));
-                continue;
+            // Taken, pending and neither judged from one read: a Merged of it
+            // agreed between two reads would be in neither, and a Forget then
+            // would leave the chains naming a layer the server let go.
+            match self.parts.cluster.merged_fate(&into) {
+                crate::cluster::MergedFate::Taken => continue,
+                crate::cluster::MergedFate::Pending => {
+                    later.push((volume, run, into));
+                    continue;
+                }
+                crate::cluster::MergedFate::Neither => {}
             }
             tracing::info!(%volume, %into, "a merge the storage server holds unfinished is of a disk no machine running here has: it is given up");
             self.give_up_merge(&volume, &into);
@@ -11277,13 +11269,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             })
             .collect();
         self.settle_merges(state);
-        let taken = |volume: &VolumeName, into: &LayerName| {
-            state.replaced.contains_key(into)
-                || state
-                    .volumes
-                    .get(volume)
-                    .is_some_and(|found| found.frozen.contains(into))
-        };
         lock(&self.disk_merges_failed).retain(|_, since| since.elapsed() < MERGE_AGAIN);
         // Not while it moves or is on another worker: the record refuses
         // then, and nothing is made for nothing. A capture asked or a
@@ -11316,18 +11301,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // very run, else given up. One the record took is the swap's.
         let mut later = Vec::new();
         for (volume, run, into) in self.parts.link.heard.take_unfinished(&volumes) {
-            if taken(&volume, &into) {
-                continue;
-            }
-            // A Merged of it on its way to the record: neither asked again
-            // nor given up until it is decided.
-            if self
-                .parts
-                .cluster
-                .own_report_pending(&crate::state::AnyLayer::Disk(into.clone()))
-            {
-                later.push((volume, run, into));
-                continue;
+            // Taken, or a Merged of it on its way: judged from one read,
+            // neither asked again nor given up until it is decided.
+            match self.parts.cluster.merged_fate(&into) {
+                crate::cluster::MergedFate::Taken => continue,
+                crate::cluster::MergedFate::Pending => {
+                    later.push((volume, run, into));
+                    continue;
+                }
+                crate::cluster::MergedFate::Neither => {}
             }
             let wanted = matches!(
                 disk_merges::chosen(state, &namers, &volume, &pinned, room),

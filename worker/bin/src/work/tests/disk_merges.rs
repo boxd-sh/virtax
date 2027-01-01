@@ -738,3 +738,55 @@ async fn a_reader_of_a_merge_no_volume_names_lets_the_run_go_at_once() {
     );
     bench.end().await;
 }
+
+/// A merge the storage server holds unfinished of a disk not run here, its
+/// Merged on its way as the pass reads the record, and taken by the record
+/// (its report no longer on its way) just before the merge is judged: it is
+/// judged taken, from the one read its fate is judged by, and never
+/// forgotten, though the pass's own state is older than the taking.
+#[tokio::test]
+async fn an_unfinished_merge_taken_between_the_passs_read_and_its_judgement_is_never_forgotten() {
+    let into = LayerName::from("gone.root.merged");
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        local.report_pending(crate::state::AnyLayer::Disk(into.clone()), true);
+        let mut here = here.lock().unwrap();
+        here.merges = true;
+        here.unfinished = vec![unfinished(
+            "gone.root",
+            &[String::from("gone.root.a"), String::from("gone.root.b")],
+            "gone.root.merged",
+        )];
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    // The record takes the merge, and its report leaves this worker's, as
+    // the merge is next judged: after the pass read its state.
+    let taken = into.clone();
+    bench.local.before_fate(move |local| {
+        local
+            .change(|state| {
+                state.volumes.insert(
+                    VolumeName::from("gone.root"),
+                    crate::state::Volume {
+                        size: 1 << 30,
+                        frozen: vec![taken.clone()],
+                        live: Some(LayerName::from("gone.root.live")),
+                        open: None,
+                        held: None,
+                        lost: None,
+                        left: None,
+                    },
+                );
+            })
+            .unwrap();
+        local.report_pending(crate::state::AnyLayer::Disk(taken), false);
+    });
+    tokio::time::sleep(crate::work::TICK * 2 + Duration::from_secs(1)).await;
+    assert!(
+        !forgets(&bench, "gone.root.merged"),
+        "a merge the record took is never forgotten"
+    );
+    bench.end().await;
+}
