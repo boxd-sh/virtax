@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { connect, VirtaxError } from "virtax";
 import { createServer as httpServer } from "node:http";
+import { createServer, type Socket } from "node:net";
 import { dialWith, proxyFor, waitForLeaderUpTo } from "../src/internal/wire.js";
 import { fake } from "../src/testing/fake.js";
 // @ts-expect-error: a plain module of the tests, shared with node.mjs
@@ -104,14 +105,32 @@ test("a call cut short by close is told the client is closed, not that the API d
   await new Promise((later) => setTimeout(later, 100));
   await one.close();
   await answering.close();
-  // A call that looks for a node, none of which answers any more.
-  const gone = await fake({});
-  const other = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
-  await gone.close();
-  const looking = other.network.list().catch((error: unknown) => error);
-  await new Promise((later) => setTimeout(later, 300));
-  await other.close();
-  for (const cut of [await listing, await looking]) {
+  // A call that looks for a node while the only one there takes connections and never speaks: no HTTP/2 settings,
+  // no answer, so the call is still waiting for it when the close comes, whatever the timing.
+  const held: Socket[] = [];
+  const mute = createServer((socket) => {
+    held.push(socket);
+    socket.on("error", () => {});
+  });
+  await new Promise<void>((resolve) => mute.listen(0, "127.0.0.1", resolve));
+  dialWith({ resolve: async () => ["127.0.0.1"], port: (mute.address() as { port: number }).port });
+  // connect() looks for the leader too: a short wait for it there, and the call's own wait as it always is.
+  waitForLeaderUpTo(200);
+  let looking: unknown;
+  try {
+    const other = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+    waitForLeaderUpTo(undefined);
+    const asked = other.network.list().catch((error: unknown) => error);
+    await new Promise((later) => setTimeout(later, 300));
+    await other.close();
+    looking = await asked;
+  } finally {
+    waitForLeaderUpTo(undefined);
+    dialWith(undefined);
+    for (const socket of held) socket.destroy();
+    mute.close();
+  }
+  for (const cut of [await listing, looking]) {
     expect(cut).toBeInstanceOf(VirtaxError);
     expect((cut as VirtaxError).failure).toEqual({ class: "unavailable", code: "closed", message: "the client is closed" });
   }
