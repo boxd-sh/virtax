@@ -5827,8 +5827,14 @@ fn what_could_be_a_machine_s_and_no_socket_of_the_host_s_takes_is_not_answered()
         assert!(crate::outside::keep(&card).expect("the table"));
         let listening =
             std::net::TcpListener::bind((HOST, 2222)).expect("a listener of the host's");
+        // Each question from a caller's port of its own: one that shared a port
+        // with an earlier question would ride the connection the host tracks
+        // from it, and ask two things at once.
+        let port = std::cell::Cell::new(9001_u16);
         let answered = |to: (Ipv4Addr, u16), flags: u8| {
-            outside.within(|| reset_for((CALLER, 9001), to, flags))
+            let from = port.get();
+            port.set(from + 1);
+            outside.within(|| reset_for((CALLER, from), to, flags))
         };
         assert!(
             !answered((HOST, 50000), ACK),
