@@ -3760,6 +3760,7 @@ fn reports_whole_or_kept(own: &[cluster::Change], thing: &AnyLayer) -> bool {
         Some(cluster::change::Change::Reported(reported)) => match &reported.reported {
             Some(R::Whole(layer)) => layer_name(Some(layer)).as_ref() == Some(thing),
             Some(R::Kept(point)) => *thing == AnyLayer::State(point.as_str().into()),
+            Some(R::Merged(merged)) => *thing == AnyLayer::Disk(merged.into.as_str().into()),
             _ => false,
         },
         _ => false,

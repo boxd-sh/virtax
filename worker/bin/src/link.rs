@@ -1179,6 +1179,16 @@ impl Hearing {
         taken
     }
 
+    /// Puts back merges taken of what the storage server holds unfinished,
+    /// to be judged again at the next pass.
+    pub fn put_back_unfinished(&self, merges: Vec<(VolumeName, Vec<LayerName>, LayerName)>) {
+        if merges.is_empty() {
+            return;
+        }
+        let mut heard = self.heard.lock().expect("what was heard is not poisoned");
+        heard.unfinished_merges.extend(merges);
+    }
+
     /// Whether a merge of `volume` ordered here waits for its answer.
     fn merge_under_way(&self, volume: &VolumeName) -> bool {
         !self

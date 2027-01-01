@@ -454,3 +454,24 @@ async fn an_unsure_place_given_back_while_an_ask_takes_it_is_never_given() {
     .await;
     pool.down().await;
 }
+
+/// A Merged of this worker's own on its way to the record counts as its own
+/// report pending of the merged layer, as a Whole does, until it is decided.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merged_on_its_way_is_an_own_report_pending_of_its_layer() {
+    let (pool, writer) = up(22).await;
+    let into = LayerName::from("dsk-u.merged");
+    let merged = crate::state::AnyLayer::Disk(into.clone());
+    writer.hold_reports_back(true);
+    writer.register(Change::Merged {
+        run: vec![LayerName::from(LIVE)],
+        into,
+        places: Vec::new(),
+        by: "worker-1".into(),
+    });
+    assert!(writer.own_report_pending(&merged), "on its way");
+    writer.hold_reports_back(false);
+    pool.until("decided", |_| !writer.own_report_pending(&merged))
+        .await;
+    pool.down().await;
+}

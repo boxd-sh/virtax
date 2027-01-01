@@ -665,3 +665,39 @@ async fn an_unfinished_merge_of_a_disk_no_machine_here_runs_is_forgotten() {
     );
     bench.end().await;
 }
+
+/// A merge the storage server holds unfinished of a disk not run here,
+/// whose Merged this worker reported and the record has not decided yet: it
+/// is neither given up nor left, but judged again once the Merged is
+/// decided; only then, not taken, is it forgotten.
+#[tokio::test]
+async fn an_unfinished_merge_whose_merged_is_on_its_way_is_forgotten_only_once_decided() {
+    let into = LayerName::from("gone.root.merged");
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        local.report_pending(crate::state::AnyLayer::Disk(into.clone()), true);
+        let mut here = here.lock().unwrap();
+        here.merges = true;
+        here.unfinished = vec![unfinished(
+            "gone.root",
+            &[String::from("gone.root.a"), String::from("gone.root.b")],
+            "gone.root.merged",
+        )];
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    tokio::time::sleep(crate::work::TICK + Duration::from_secs(1)).await;
+    assert!(
+        !forgets(&bench, "gone.root.merged"),
+        "not forgotten while its Merged is on its way"
+    );
+    bench
+        .local
+        .report_pending(crate::state::AnyLayer::Disk(into.clone()), false);
+    eventually("forgotten once its Merged is decided, not taken", || {
+        forgets(&bench, "gone.root.merged")
+    })
+    .await;
+    bench.end().await;
+}

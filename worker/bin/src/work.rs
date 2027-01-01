@@ -7572,7 +7572,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             })
             .flat_map(|machine| machine.disks.iter().map(|disk| disk.volume.clone()))
             .collect();
-        for (volume, _, into) in self.parts.link.heard.take_unfinished_but(&running_here) {
+        let mut later = Vec::new();
+        for (volume, run, into) in self.parts.link.heard.take_unfinished_but(&running_here) {
             let taken = state.replaced.contains_key(&into)
                 || state
                     .volumes
@@ -7581,9 +7582,21 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             if taken {
                 continue;
             }
+            // A Merged of it this worker reported, not yet decided: the
+            // record may take it, and a Forget then would leave its chains
+            // naming a layer the server let go. Judged again once decided.
+            if self
+                .parts
+                .cluster
+                .own_report_pending(&crate::state::AnyLayer::Disk(into.clone()))
+            {
+                later.push((volume, run, into));
+                continue;
+            }
             tracing::info!(%volume, %into, "a merge the storage server holds unfinished is of a disk no machine running here has: it is given up");
             self.give_up_merge(&volume, &into);
         }
+        self.parts.link.heard.put_back_unfinished(later);
     }
 
     /// From rules 17: ends each merge ordered here that is over, whatever
@@ -11278,8 +11291,19 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // The merges the storage server holds unfinished, as a conversation
         // opens: asked again under the same name when the decider wants that
         // very run, else given up. One the record took is the swap's.
+        let mut later = Vec::new();
         for (volume, run, into) in self.parts.link.heard.take_unfinished(&volumes) {
             if taken(&volume, &into) {
+                continue;
+            }
+            // A Merged of it on its way to the record: neither asked again
+            // nor given up until it is decided.
+            if self
+                .parts
+                .cluster
+                .own_report_pending(&crate::state::AnyLayer::Disk(into.clone()))
+            {
+                later.push((volume, run, into));
                 continue;
             }
             let wanted = matches!(
@@ -11307,6 +11331,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
         }
+        self.parts.link.heard.put_back_unfinished(later);
         for volume in volumes {
             if lock(&self.disk_merges_failed).contains_key(&volume) {
                 continue;
