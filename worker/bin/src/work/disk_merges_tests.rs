@@ -194,3 +194,44 @@ fn the_record_is_not_walked_for_a_disk_of_one_frozen_layer() {
     );
     assert!(namers.get().is_none());
 }
+
+/// A run a disk shares with a copy open on another worker is merged once in
+/// the cluster: by the worker of the least-named namer open or held there,
+/// which every worker finds alike from the record; the other leaves it, and
+/// takes it up once that namer is neither open nor held.
+#[test]
+fn a_run_shared_with_a_copy_elsewhere_is_merged_by_one_namer_alone() {
+    let mut state = disk(&[("a", 2), ("b", 2)]);
+    let mut copy = volume(["a", "b"]);
+    copy.open = Some("worker-1".into());
+    state.volumes.insert(VolumeName::from("c"), copy);
+    let of = |state: &State, volume: &str| {
+        chosen(
+            state,
+            &OnceCell::new(),
+            &VolumeName::from(volume),
+            &BTreeSet::new(),
+            PLENTY,
+        )
+    };
+    assert_eq!(
+        of(&state, "d"),
+        Choice::Nothing,
+        "the copy's worker merges it"
+    );
+    assert_eq!(merged(of(&state, "c")), (names(&["a", "b"]), Rule::Small));
+    let c = VolumeName::from("c");
+    state.volumes.get_mut(&c).unwrap().open = None;
+    state.volumes.get_mut(&c).unwrap().held = Some("worker-1".into());
+    assert_eq!(
+        of(&state, "d"),
+        Choice::Nothing,
+        "held, as while its let-go waits for its merge, it is still the copy's"
+    );
+    state.volumes.get_mut(&c).unwrap().held = None;
+    assert_eq!(
+        merged(of(&state, "d")),
+        (names(&["a", "b"]), Rule::Small),
+        "once the copy is neither open nor held, the disk's worker merges it"
+    );
+}

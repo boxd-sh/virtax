@@ -9,7 +9,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use crate::names::{LayerName, VolumeName};
+use crate::names::{LayerName, NodeName, VolumeName};
 use crate::state::State;
 
 /// A layer of at most this many places of data (its places but its map) is
@@ -27,12 +27,17 @@ pub(super) const BOUND: usize = 4;
 /// The most merges under way on a worker at once.
 pub(super) const AT_ONCE: usize = 2;
 
-/// The name of the layer `run` of `volume` is merged into: derived from the
-/// run, so that the same run is asked under the same name after any restart
-/// or refusal, and never one of a layer frozen out of a live one.
-pub(super) fn into_of(volume: &VolumeName, run: &[LayerName]) -> LayerName {
+/// The name of the layer `run` of `volume` is merged into by worker `node`:
+/// derived from the run and the worker, so that the same run is asked under
+/// the same name after any restart of this worker or refusal, never one of a
+/// layer frozen out of a live one, and never the name another worker's merge
+/// of the same run took (as before a move), whose places that worker still
+/// holds until it gives them back.
+pub(super) fn into_of(node: &NodeName, volume: &VolumeName, run: &[LayerName]) -> LayerName {
     use sha2::Digest as _;
     let mut hashed = sha2::Sha256::new();
+    hashed.update((node.0.len() as u64).to_le_bytes());
+    hashed.update(node.0.as_bytes());
     for layer in run {
         hashed.update((layer.0.len() as u64).to_le_bytes());
         hashed.update(layer.0.as_bytes());
@@ -103,6 +108,31 @@ impl Namers {
             }
         }
         Self { by_layer }
+    }
+
+    /// The one volume whose worker merges a run whose bottom layer is
+    /// `bottom`, as every worker finds it from the same record: of the
+    /// volumes naming it, the least by name of those open or held by any
+    /// worker, or the least of all when none is. A run shared by a disk and
+    /// its copies is merged once in the cluster, not by every worker that
+    /// has one open, each lent places out of what is kept. A volume stays
+    /// held while its let-go waits for its merge, so its worker stays the
+    /// one that merges until the merge is over.
+    fn decider(&self, state: &State, bottom: &LayerName) -> Option<VolumeName> {
+        let naming = self.by_layer.get(bottom)?;
+        let used = |volume: &VolumeName| {
+            state
+                .volumes
+                .get(volume)
+                .is_some_and(|found| found.open.is_some() || found.held.is_some())
+        };
+        naming
+            .iter()
+            .map(|(volume, _)| volume)
+            .filter(|volume| used(volume))
+            .min()
+            .or_else(|| naming.iter().map(|(volume, _)| volume).min())
+            .cloned()
     }
 
     /// Whether `upper` lies on `lower` in every volume naming either, and
@@ -211,7 +241,7 @@ fn longest(
 /// passed over for one it can; none placeable is a wait.
 pub(super) fn chosen(
     state: &State,
-    namers: &OnceCell<Namers>,
+    namers: &OnceCell<std::sync::Arc<Namers>>,
     volume: &VolumeName,
     pinned: &BTreeSet<LayerName>,
     room: Room,
@@ -224,9 +254,13 @@ pub(super) fn chosen(
     if found.frozen.len() < 2 {
         return Choice::Nothing;
     }
-    let namers = namers.get_or_init(|| Namers::of(state));
+    let namers = namers.get_or_init(|| std::sync::Arc::new(Namers::of(state)));
     let frozen = &found.frozen;
-    let runs = runs(state, namers, volume, pinned);
+    // Only the run's one decider merges it: another namer's worker leaves it.
+    let runs: Vec<Range<usize>> = runs(state, namers, volume, pinned)
+        .into_iter()
+        .filter(|run| namers.decider(state, &frozen[run.start]).as_ref() == Some(volume))
+        .collect();
     let data = |at: usize| data_places(state, &frozen[at]);
     let mut due: Vec<(Range<usize>, Rule)> = Vec::new();
     for run in &runs {

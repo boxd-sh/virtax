@@ -68,6 +68,7 @@ async fn two_small_frozen_layers_of_a_running_disk_are_merged_taken_by_the_recor
     assert_eq!(
         into,
         crate::work::disk_merges::into_of(
+            &"worker-0".into(),
             &VolumeName::from("m.root"),
             &[LayerName::from("m.root.a"), LayerName::from("m.root.b")]
         )
@@ -197,7 +198,7 @@ fn the_merge() -> (String, Vec<String>, String) {
     (
         String::from("m.root"),
         run.iter().map(|layer| layer.0.clone()).collect(),
-        crate::work::disk_merges::into_of(&VolumeName::from("m.root"), &run).0,
+        crate::work::disk_merges::into_of(&"worker-0".into(), &VolumeName::from("m.root"), &run).0,
     )
 }
 
