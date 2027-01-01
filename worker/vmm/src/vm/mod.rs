@@ -73,6 +73,40 @@ impl Fault<'_> {
     }
 }
 
+/// Once a boot's `finish` answered, made or failed: what the machine's
+/// devices say from then on (a block joined again hours later, what a tap
+/// left at a crash, or what a boot that failed lets go) is said as any
+/// machine's is, until an ending says otherwise ([`Vm::quiet`]).
+fn said_after_boot<T>(
+    quieted: &std::sync::atomic::AtomicBool,
+    finished: anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    quieted.store(false, std::sync::atomic::Ordering::Relaxed);
+    finished
+}
+
+#[cfg(test)]
+mod said_after_boot_tests {
+    /// A counted restart's boot quiets its devices while it is made; once
+    /// its finish answers, made or failed, they are said as any machine's.
+    #[test]
+    fn a_counted_restart_whose_boot_fails_in_finish_has_its_devices_said_again() {
+        let quieted = std::sync::atomic::AtomicBool::new(true);
+        let failed: anyhow::Result<()> = Err(anyhow::anyhow!("cannot start the processors"));
+        assert!(super::said_after_boot(&quieted, failed).is_err());
+        assert!(
+            !quieted.load(std::sync::atomic::Ordering::Relaxed),
+            "a failed boot is said"
+        );
+        quieted.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(super::said_after_boot(&quieted, Ok(7)).unwrap(), 7);
+        assert!(
+            !quieted.load(std::sync::atomic::Ordering::Relaxed),
+            "a made boot is said"
+        );
+    }
+}
+
 #[cfg(test)]
 mod fault_tests {
     use super::Fault;
@@ -1912,14 +1946,7 @@ impl Vm {
                 }
                 built.steps.mark("set");
                 let quieted = built.maker.quiet.clone();
-                let vm = built.finish(wanted, How::Booted)?;
-                // The boot of a counted restart is made and its blocks are
-                // joined: what the machine's devices say from now on (a
-                // block joined again hours later, what a tap left at a
-                // crash) is said as any machine's is, until an ending says
-                // otherwise (`quiet`).
-                quieted.store(false, std::sync::atomic::Ordering::Relaxed);
-                Ok(vm)
+                said_after_boot(&quieted, built.finish(wanted, How::Booted))
             }
             Beginning::Carry(state) => {
                 let shape = Shape::of_state(state)?;
