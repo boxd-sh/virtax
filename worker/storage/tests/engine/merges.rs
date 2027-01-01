@@ -1041,3 +1041,51 @@ fn a_local_told_at_each_moment_of_a_merge_names_its_layer_whenever_a_place_is_he
     assert!(local_names(&engine, "m-1"), "a Local names it, unfinished");
     let _ = engine.stop();
 }
+
+/// A run a merge reads is in use while the merge is under way, whatever
+/// else is ordered: its volume let go of here and its layer forgotten, the
+/// layer is refused as served until the merge ends, and forgotten after.
+#[test]
+fn a_run_s_layer_forgotten_while_its_merge_is_under_way_is_held_until_the_merge_ends() {
+    let place = Place::small();
+    let (engine, _, _, _) = three_frozen(&place, 8 * MIB);
+    let run = vec![name("v-1"), name("v-2")];
+    let held = virtax_storage::engine::merge_held::hold_under(place.dir.path(), volume().as_str());
+    let merging = {
+        let (engine, run) = (Arc::clone(&engine), run.clone());
+        thread::spawn(move || engine.merge(&volume(), &run, &name("m-1")))
+    };
+    assert!(
+        held.reached(Duration::from_secs(60)),
+        "the merge reaches its hold"
+    );
+    // No chain names the run any more: only the merge under way uses it.
+    engine.drop_volume(&volume()).expect("the volume let go of");
+    let refused = engine
+        .forget(&[LocalLayer::Disk(name("v-1"))])
+        .expect("the forget");
+    assert!(
+        matches!(
+            refused.as_slice(),
+            [Refused {
+                by: InUse::Served,
+                ..
+            }]
+        ),
+        "the run's layer is in use while its merge is under way: {refused:?}"
+    );
+    assert!(
+        local_names(&engine, "v-1"),
+        "and kept on this worker's disk"
+    );
+    held.go();
+    let _ = merging.join().expect("the merge");
+    let refused = engine
+        .forget(&[LocalLayer::Disk(name("v-1"))])
+        .expect("the forget again");
+    assert!(
+        refused.is_empty(),
+        "forgotten once the merge ended: {refused:?}"
+    );
+    let _ = engine.stop();
+}
