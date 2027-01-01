@@ -4372,6 +4372,7 @@ async fn an_image_is_resolved_first_and_made_from_its_digest_once_the_state_says
         [Change::Resolved {
             disk: disk.clone(),
             digest: DIGEST.into(),
+            conversion: virtax_images::CONVERSION,
         }]
     );
 
@@ -4423,6 +4424,7 @@ async fn an_image_s_layer_is_made_only_under_the_name_and_by_the_maker_the_agree
     cluster.local.register(Change::Resolved {
         disk: disk.clone(),
         digest: DIGEST.into(),
+        conversion: virtax_images::CONVERSION,
     });
     let viewed = cluster.state();
     let Step::Make { layer, .. } = &viewed.making[&disk].step else {
@@ -4484,6 +4486,7 @@ async fn a_disk_whose_image_s_layer_waits_long_for_the_agreed_record_says_so() {
     cluster.local.register(Change::Resolved {
         disk: disk.clone(),
         digest: DIGEST.into(),
+        conversion: virtax_images::CONVERSION,
     });
     let viewed = cluster.state();
     let Step::Make { layer, .. } = &viewed.making[&disk].step else {
@@ -4540,6 +4543,7 @@ fn resolved_disk(cluster: &Recorded, disk: &VolumeName) -> (Arc<State>, LayerNam
     cluster.local.register(Change::Resolved {
         disk: disk.clone(),
         digest: DIGEST.into(),
+        conversion: virtax_images::CONVERSION,
     });
     let viewed = cluster.state();
     let Step::Make { layer, .. } = &viewed.making[disk].step else {

@@ -582,9 +582,14 @@ message Reported {
   message Resolved {
     string disk = 1;
     string digest = 2;
-    // The version of the conversion the worker makes an image's layer by
-    // (virtax_images::CONVERSION). From rules 17, an image whose layer an
-    // older one made is made anew under the same image for this disk.
+    // The version of the conversion the worker asks the disk's image be made
+    // by, at least: its own (virtax_images::CONVERSION), or, while its pool
+    // has no room for the image's block anew beyond what it keeps for what
+    // is new, the one the record says made the block (0 for one made before
+    // rules 17, counted as made by the oldest). From rules 17, an image whose
+    // layer an older conversion than this one made is made anew under the
+    // same image for this disk; asked no newer, the disk is made from the
+    // block there is.
     uint32 conversion = 3;
   }
   message Unreadable {

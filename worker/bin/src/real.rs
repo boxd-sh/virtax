@@ -4267,6 +4267,15 @@ fn makings_of(
     makings
 }
 
+/// An image of the record as the worker keeps it.
+pub(crate) fn image_row(image: &virtax_cluster::proto::ImageLayer) -> crate::state::ImageRow {
+    crate::state::ImageRow {
+        layer: LayerName::from(image.layer.as_str()),
+        made: image.made,
+        conversion: image.conversion,
+    }
+}
+
 fn stretches_of(row: &virtax_cluster::state::Pool) -> Vec<Stretch> {
     row.pool()
         .stretches
@@ -4443,6 +4452,11 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         .table::<Images>()
         .in_order()
         .map(|image| image.layer.as_str().into())
+        .collect();
+    state.image_rows = agreed
+        .table::<Images>()
+        .in_order()
+        .map(|image| (image.digest.clone(), image_row(image)))
         .collect();
     state.replaced = replaced_of(agreed);
     state.asked_on = asked_on_of(agreed);
