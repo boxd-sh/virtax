@@ -978,3 +978,66 @@ fn a_merge_into_a_layer_left_unfinished_by_another_run_is_refused() {
     assert!(merged(&place, "m-1").is_empty());
     let _ = engine.stop();
 }
+
+/// Whether a Local told now names `layer` as kept on this worker's disk.
+fn local_names(engine: &Engine, layer: &str) -> bool {
+    engine
+        .local_layers()
+        .expect("the local layers")
+        .contains(&LocalLayer::Disk(name(layer)))
+}
+
+/// A Local told while a merge waits for room, while it runs, and after a
+/// cut left it unfinished, never leaves a place the record holds for its
+/// layer unnamed: waiting, nothing is held for it; running and unfinished,
+/// its layer is named kept.
+#[test]
+fn a_local_told_at_each_moment_of_a_merge_names_its_layer_whenever_a_place_is_held_for_it() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let (engine, _, _, _) = three_frozen(&place, size);
+    let run = vec![name("v-1"), name("v-2")];
+    let gib = 1u64 << 30;
+
+    // Waiting for room: nothing held for it, nothing to name.
+    engine.room_seen(2 * gib, 2 * gib, 64 * gib);
+    let merging = {
+        let (engine, run) = (Arc::clone(&engine), run.clone());
+        thread::spawn(move || engine.merge(&volume(), &run, &name("m-1")))
+    };
+    thread::sleep(Duration::from_secs(2));
+    assert!(!merging.is_finished(), "the merge waits for room");
+    assert!(
+        uses_of(&place, "m-1").is_empty(),
+        "nothing held for it while it waits"
+    );
+
+    // Running (held once its layer is whole, before it is told merged).
+    let held = virtax_storage::engine::merge_held::hold_under(place.dir.path(), volume().as_str());
+    engine.room_seen(32 * gib, 2 * gib, 64 * gib);
+    assert!(
+        held.reached(Duration::from_secs(60)),
+        "the merge reaches its hold"
+    );
+    assert!(!uses_of(&place, "m-1").is_empty(), "places held for it");
+    assert!(
+        local_names(&engine, "m-1"),
+        "a Local names it while it runs"
+    );
+    held.fail();
+    assert!(merging.join().expect("the merge").is_err());
+
+    // Left unfinished, and the storage server started again.
+    assert!(
+        !uses_of(&place, "m-1").is_empty(),
+        "places still held for it"
+    );
+    let _ = engine.stop();
+    drop(engine);
+    chain_again(&place, size, false);
+    let engine = place.worker("worker-0");
+    let _disk = engine.warm(&volume()).expect("warm after the restart");
+    assert_eq!(engine.unfinished_merges().len(), 1, "unfinished");
+    assert!(local_names(&engine, "m-1"), "a Local names it, unfinished");
+    let _ = engine.stop();
+}
