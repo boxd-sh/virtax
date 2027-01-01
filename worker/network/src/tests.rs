@@ -7454,3 +7454,66 @@ fn a_worker_whose_read_fails_otherwise_says_why_and_not_that_the_kernel_lacks_it
         "{said:?}"
     );
 }
+
+/// A host whose outside table was made by an earlier build, with its base
+/// chain `leaving` on the forward hook and its chain `untranslating`: the
+/// network opens over it, those chains are gone, and the drop after srcnat
+/// is there, with the translation's rule.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_table_an_earlier_build_made_is_taken_over_and_its_old_chains_go() {
+    isolated("earlier-table", |mut settings| {
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        netlink
+            .make_pair("vx-out", "vx-outp")
+            .expect("a card to the outside");
+        let mut earlier = std::process::Command::new("nft")
+            .args(["-f", "-"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("nft runs");
+        std::io::Write::write_all(
+            earlier.stdin.as_mut().expect("its input"),
+            b"table ip virtax-net {\n\
+              \tset nets { type ipv4_addr; }\n\
+              \tcounter untranslated { }\n\
+              \tchain out { type nat hook postrouting priority srcnat; policy accept; }\n\
+              \tchain leaving { type filter hook forward priority filter; policy accept; }\n\
+              \tchain untranslating { }\n\
+              }\n\
+              add rule ip virtax-net leaving ct state invalid jump untranslating\n\
+              add rule ip virtax-net untranslating oifname \"vx-out\" ip saddr @nets counter name untranslated drop\n",
+        )
+        .expect("the earlier table");
+        drop(earlier.stdin.take());
+        assert!(
+            earlier.wait().expect("nft ends").success(),
+            "the earlier build's table"
+        );
+        settings.outside = Some(Outside {
+            card: "vx-out".parse().expect("a device name"),
+            source_ports: None,
+            public: Vec::new(),
+            public_ports: Vec::new(),
+            kept_for_boot: kept_for_boot(),
+        });
+        let network = Network::open(settings).expect("the network opens over it");
+        let listed = std::process::Command::new("nft")
+            .args(["list", "table", "ip", "virtax-net"])
+            .output()
+            .expect("nft runs");
+        let text = String::from_utf8_lossy(&listed.stdout);
+        assert!(
+            !text.contains("chain leaving") && !text.contains("chain untranslating"),
+            "the earlier chains are gone: {text}"
+        );
+        assert!(
+            text.contains("chain outward")
+                && text.contains("hook postrouting priority srcnat + 1")
+                && text.contains("ip saddr @nets counter name \"untranslated\" drop")
+                && text.contains("ip saddr @nets masquerade"),
+            "the drop after srcnat, and the translation: {text}"
+        );
+        drop(network);
+    });
+}
