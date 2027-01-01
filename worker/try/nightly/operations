@@ -643,8 +643,9 @@ class Operations:
         seen = threading.Event()
         until = time.monotonic() + PATIENCE
         while time.monotonic() < until and not seen.is_set():
+            # A connection of its own: killed, the console ends on the control host with it.
             console = subprocess.Popen(
-                nightly.SSH + [nightly.CONTROL, f"source ~/virtax-env && exec {shlex.quote(self.stage.vx_path)} "
+                nightly.ssh_alone() + [nightly.CONTROL, f"source ~/virtax-env && exec {shlex.quote(self.stage.vx_path)} "
                                                 f"machine console {shlex.quote(machine)}"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             when = []
