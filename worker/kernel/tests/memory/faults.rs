@@ -270,9 +270,10 @@ fn a_process_with_a_region_mapped_forks_without_copying_the_mapping() {
     removed(&control, vec![(region, mapping)]);
 }
 
-/// A page the own layer holds as zeros over a layer below, read in two
-/// mappings of the region's memory, then written through one: the other
-/// sees what was written, never the zero page it had mapped. The write
+/// A page the own layer holds as zeros over a layer below, read through one
+/// mapping of the region's memory and then written through another that
+/// never mapped it: the first sees what was written, never the zero page it
+/// had mapped. The write
 /// zaps the page only where a fault mapped it, and that is enough.
 #[test]
 #[ignore = "needs root and the host module loaded"]
@@ -321,9 +322,10 @@ fn a_page_held_as_zeros_written_through_one_mapping_is_seen_through_every_other(
         // SAFETY: inside the second mapping, which lives until its unmap below.
         unsafe { second.cast::<u8>().add((page * virtax_host_module::PAGE) as usize + 100).read_volatile() }
     };
+    // Read through the second mapping alone: the first has none of these
+    // pages mapped, so its writes zap only by the mark the second's reads left.
     for page in 0..PAGES {
-        assert_eq!(first.address().read(page), 0, "page {page} reads as zeros");
-        assert_eq!(read_second(page), 0, "page {page} reads as zeros in the other");
+        assert_eq!(read_second(page), 0, "page {page} reads as zeros");
     }
     for page in 0..PAGES {
         first.write(page, 0x5a);
