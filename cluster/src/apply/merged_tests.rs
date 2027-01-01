@@ -793,3 +793,63 @@ fn a_merged_layer_named_as_a_layer_the_record_knows_is_refused() {
     taken(merge(&mut state, "w1", &["c", "d"], "cd", 11));
     assert_eq!(chain_of(&state, "D"), ["ab", "cd", "D-live"]);
 }
+
+/// Where the place a merge's layer is held in goes when the record never
+/// takes the merge. A run overlapping one merged already names a layer no
+/// chain holds any more, and a merge of a disk removed while it was under
+/// way names a run no chain names: both are refused, changing nothing. The
+/// record never frees the place held for the merged layer while its holder
+/// is a member (nothing collects it, no chain naming it): it stays held
+/// until the worker, giving the merge up, gives it back.
+#[test]
+fn a_merge_never_taken_leaves_its_layer_s_place_held_until_its_worker_gives_it_back() {
+    let mut state = cluster();
+    taken(merge(&mut state, "w1", &["a", "b"], "ab", 10));
+    refused_changing_nothing(&state, "w1", &["b", "c"], "bc", 11);
+
+    let mut state = cluster();
+    grant(&mut state, "w1", 10, "m");
+    // D removed, as a removal leaves the record (these tests' D is a
+    // volume alone): its machine and its volume gone.
+    state.delete::<Machines>(&String::from("m1"));
+    state.delete::<Volumes>(&String::from("D"));
+    let held = |state: &State| {
+        state
+            .segments()
+            .at("pool-a", 10)
+            .and_then(|(_, segment)| segment.r#use.clone())
+    };
+    assert!(
+        matches!(held(&state), Some(proto::segment::Use::Held(ref held)) if held.by == "w1"),
+        "the merged layer's place stays held while the merge is under way: {:?}",
+        held(&state)
+    );
+    assert!(matches!(
+        merged_only(&mut state, "w1", &["a", "b"], "m", 10),
+        Outcome::Refused(_)
+    ));
+    assert!(
+        matches!(held(&state), Some(proto::segment::Use::Held(ref held)) if held.by == "w1"),
+        "refused, the merge frees nothing: {:?}",
+        held(&state)
+    );
+    noted_by(
+        &mut state,
+        "w1",
+        Reported::GivenBack(proto::reported::GivenBack {
+            layer: named("m"),
+            segments: vec![proto::SegmentAt {
+                on: String::from("pool-a"),
+                at: 10,
+            }],
+            node: String::from("w1"),
+            runs: Vec::new(),
+        }),
+    );
+    assert!(
+        matches!(held(&state), Some(proto::segment::Use::Free(_)) | None),
+        "the worker's give-back frees it: {:?}",
+        held(&state)
+    );
+    assert!(!in_the_pool(&state, "m"));
+}
