@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { connect, VirtaxError } from "virtax";
-import { proxyFor } from "../src/internal/wire.js";
+import { createServer as httpServer } from "node:http";
+import { dialWith, proxyFor, waitForLeaderUpTo } from "../src/internal/wire.js";
 import { fake } from "../src/testing/fake.js";
 // @ts-expect-error: a plain module of the tests, shared with node.mjs
 import { afterClose, modes } from "./closed/closed.mjs";
@@ -17,8 +18,10 @@ test("a closed client holds nothing open, in bun, whatever it was still trying t
     expect(got[mode]!.after, mode).toBeLessThan(2_000);
   }
   // Behind a proxy, the address is asked through it, as grpc reaches it: the call is answered there.
-  expect(got["proxied"]).toMatchObject({ answered: true });
-  expect(got["proxied"]!.proxied).toBeGreaterThan(0);
+  for (const proxied of ["proxied", "proxied6"]) {
+    expect(got[proxied], proxied).toMatchObject({ answered: true });
+    expect(got[proxied]!.proxied, proxied).toBeGreaterThan(0);
+  }
 }, 120_000);
 
 test("the proxy the probe takes is the one grpc-js takes, for every way of naming one or none", () => {
@@ -49,15 +52,49 @@ test("the proxy the probe takes is the one grpc-js takes, for every way of namin
     { http_proxy: "http://proxy.example:3128", no_proxy: "example.com,10.1.2.3" },
     { http_proxy: "http://proxy.example:3128", no_grpc_proxy: "api.example.com", no_proxy: "10.0.0.0/8" },
     { http_proxy: "http://proxy.example:3128", no_proxy: " 10.1.2.3" },
+    { http_proxy: "http://[::1]:3128" },
+    { http_proxy: "http://u:p@[2001:db8::7]" },
   ];
   for (const host of ["10.1.2.3", "10.9.9.9", "api.example.com", "other.example.org"]) {
     for (const environment of ways) {
       const probe = proxyFor(host, environment);
-      const ours = probe === undefined ? undefined : { at: `${probe.host}:${probe.port}`, creds: probe.creds };
+      // grpc-js keeps the address as the URL writes it, an IPv6 one in brackets; the probe connects to it without.
+      const ours = probe === undefined ? undefined : { at: `${probe.host.includes(":") ? `[${probe.host}]` : probe.host}:${probe.port}`, creds: probe.creds };
       expect(ours, `${host} ${JSON.stringify(environment)}`).toEqual(grpcTakes(host, environment));
     }
   }
 });
+
+test("a proxy that will not reach the API is said, by where it is and what it answered, never with its credentials", async () => {
+  let authorized: string | undefined;
+  const proxy = httpServer();
+  proxy.on("connect", (request, socket) => {
+    authorized = request.headers["proxy-authorization"];
+    socket.on("error", () => {});
+    socket.end("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  const at = (proxy.address() as { port: number }).port;
+  const before = process.env["http_proxy"];
+  process.env["http_proxy"] = `http://someone:s3cret@127.0.0.1:${at}`;
+  waitForLeaderUpTo(1_500);
+  dialWith({ resolve: async (name) => [name], port: 7400 });
+  try {
+    const client = await connect({ endpoint: "127.0.0.3", apiKey: "key-1" });
+    const error = await client.network.list().catch((caught: unknown) => caught);
+    await client.close();
+    expect(error).toBeInstanceOf(VirtaxError);
+    expect((error as VirtaxError).failure).toEqual({ class: "unavailable", code: "api-unreachable", message: `no control node of the API answers: the proxy at 127.0.0.1:${at} answered 407` });
+    expect(String((error as VirtaxError).message)).not.toContain("s3cret");
+    expect(authorized).toBe(`Basic ${Buffer.from("someone:s3cret").toString("base64")}`);
+  } finally {
+    if (before === undefined) delete process.env["http_proxy"];
+    else process.env["http_proxy"] = before;
+    waitForLeaderUpTo(undefined);
+    dialWith(undefined);
+    proxy.close();
+  }
+}, 30_000);
 
 test("a call cut short by close is told the client is closed, not that the API did not answer", async () => {
   // A call under way, to a node that takes it and does not answer yet.

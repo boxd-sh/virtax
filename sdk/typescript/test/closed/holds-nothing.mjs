@@ -5,6 +5,7 @@
 //   call SILENT PORT    a call is under way, to a node that takes it and never answers it
 //   duplex SILENT PORT  the API's own address is SILENT, and the first call of its own is a command's (both ways)
 //   proxied SILENT PORT SILENT is reached only through the proxy that http_proxy names; a call is answered through it
+//   proxied6 SILENT PORT the same, through a proxy given by an IPv6 address
 import { connect } from "virtax";
 import { fake } from "virtax/testing";
 
@@ -16,8 +17,8 @@ const server = await fake(
   },
   { address: "127.0.0.1", port: Number(port) },
 );
-const client = await connect({ endpoint: ["known", "duplex", "proxied"].includes(mode) ? silentAt : "api.virtax.example", apiKey: "key-1" });
-if (mode === "proxied") console.log(`answered ${(await client.network.list()).length}`);
+const client = await connect({ endpoint: ["known", "duplex", "proxied", "proxied6"].includes(mode) ? silentAt : "api.virtax.example", apiKey: "key-1" });
+if (mode.startsWith("proxied")) console.log(`answered ${(await client.network.list()).length}`);
 if (mode === "duplex") {
   void client.machine.spawn("mch_m1", ["true"]).then((process) => process.exit).catch(() => {});
   await new Promise((later) => setTimeout(later, 200));

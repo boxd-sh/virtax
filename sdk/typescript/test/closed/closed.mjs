@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 export const silent = "127.0.0.2";
-export const modes = ["leader", "known", "call", "duplex", "proxied"];
+export const modes = ["leader", "known", "call", "duplex", "proxied", "proxied6"];
 
 /** A port free both on 127.0.0.1, for the fake, and on the silent address. */
 async function freePort() {
@@ -40,7 +40,7 @@ async function neverAnswers(port) {
 }
 
 /** An HTTP CONNECT proxy, as a company network's: it reaches the silent address's port on 127.0.0.1, where the fake is. */
-async function proxy(port) {
+async function proxy(port, on = "127.0.0.1") {
   const asked = [];
   const server = httpServer();
   server.on("connect", (request, client, head) => {
@@ -54,8 +54,9 @@ async function proxy(port) {
     upstream.on("error", () => client.destroy());
     client.on("error", () => upstream.destroy());
   });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  return { at: `http://127.0.0.1:${server.address().port}`, asked, end: () => server.closeAllConnections() || server.close() };
+  await new Promise((resolve) => server.listen(0, on, resolve));
+  const shown = on.includes(":") ? `[${on}]` : on;
+  return { at: `http://${shown}:${server.address().port}`, asked, end: () => server.closeAllConnections() || server.close() };
 }
 
 /** For each mode, how many ms the process of RUNTIME went on after its client was closed, and what it still held then. */
@@ -63,13 +64,16 @@ export async function afterClose(runtime) {
   const port = await freePort();
   const listener = await neverAnswers(port);
   const through = await proxy(port);
+  // A proxy given by an IPv6 address, as http://[::1]:port.
+  const through6 = await proxy(port, "::1");
   try {
     const got = {};
     for (const mode of modes) {
       const environment = { ...process.env };
       for (const name of ["grpc_proxy", "https_proxy", "http_proxy", "no_grpc_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"]) delete environment[name];
       if (mode === "proxied") environment["http_proxy"] = through.at;
-      const before = through.asked.length;
+      if (mode === "proxied6") environment["http_proxy"] = through6.at;
+      const before = through.asked.length + through6.asked.length;
       const child = spawn(runtime, [`${here}holds-nothing.mjs`, mode, silent, String(port)], { stdio: ["ignore", "pipe", "inherit"], env: environment });
       let said = "";
       child.stdout.on("data", (bytes) => (said += bytes));
@@ -77,12 +81,13 @@ export async function afterClose(runtime) {
       const closed = /closed (\d+) (.*)/.exec(said);
       const answered = /answered (\d+)/.exec(said);
       got[mode] = closed
-        ? { code: ended.code, after: ended.at - Number(closed[1]), held: closed[2], answered: answered !== null, proxied: through.asked.length - before }
+        ? { code: ended.code, after: ended.at - Number(closed[1]), held: closed[2], answered: answered !== null, proxied: through.asked.length + through6.asked.length - before }
         : { code: ended.code, said };
     }
     return got;
   } finally {
     listener.end();
     through.end();
+    through6.end();
   }
 }

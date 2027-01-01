@@ -436,7 +436,7 @@ function certificateOf(host: string, port: number, roots: Buffer | undefined, cl
  * (closing its client leaves one under way until the system gives up, two minutes on), so no grpc client is made for
  * an address until it has answered this.
  */
-function answers(host: string, port: number, within: number, closing: AbortSignal): Promise<boolean> {
+function answers(host: string, port: number, within: number, closing: AbortSignal, refused?: (why: string) => void): Promise<boolean> {
   return new Promise((resolve) => {
     if (within <= 0 || closing.aborted) return resolve(false);
     const proxy = proxyFor(host);
@@ -457,12 +457,14 @@ function answers(host: string, port: number, within: number, closing: AbortSigna
       socket.once("error", stop);
       return;
     }
-    // Through the proxy grpc takes for it, as grpc asks: it answers once the proxy has connected to it.
+    // Through the proxy grpc takes for it, as grpc asks: it answers once the proxy has connected to it. grpc-js writes
+    // the target as its host and port joined, an IPv6 address without brackets (getProxiedConnection), and so does this.
     const to = `${host}:${port}`;
     const asked = httpRequest({ host: proxy.host, port: proxy.port, method: "CONNECT", path: to, headers: { Host: to, ...(proxy.creds === undefined ? {} : { "Proxy-Authorization": `Basic ${Buffer.from(proxy.creds).toString("base64")}` }) } });
     reached = { destroy: () => asked.destroy() };
     asked.once("connect", (answer, socket) => {
       socket.destroy();
+      if (answer.statusCode !== 200) refused?.(`the proxy at ${hostPort(proxy.host, proxy.port)} answered ${answer.statusCode}`);
       done(answer.statusCode === 200);
     });
     asked.once("error", stop);
@@ -499,7 +501,9 @@ export function proxyFor(host: string, environment: NodeJS.ProcessEnv = process.
     }
   }
   const creds = url.username ? (url.password ? decodeURIComponent(`${url.username}:${url.password}`) : url.username) : undefined;
-  return { host: url.hostname, port: Number(url.port || "80"), ...(creds === undefined ? {} : { creds }) };
+  // An IPv6 address is bracketed in a URL and connected to without them.
+  const at = url.hostname.startsWith("[") && url.hostname.endsWith("]") ? url.hostname.slice(1, -1) : url.hostname;
+  return { host: at, port: Number(url.port || "80"), ...(creds === undefined ? {} : { creds }) };
 }
 
 /** What a call is told once its client is closed: made after the close, or cut short by it. */
@@ -644,13 +648,14 @@ export class Wire {
     let probed = false;
     const closing = this.#closing.signal;
     const ended = this.#ending(signal);
+    let refused: string | undefined;
     for (;;) {
       const way = this.#way();
       const slice = Math.min(waiting.left(), 1_000);
       const started = Date.now();
       // An address no client is made for yet is asked with a connection of its own first, one that can be ended.
       let client = this.#clients.get(way.target);
-      if (client === undefined && (await answers(way.host, way.port, slice, ended)) && !this.#closed) {
+      if (client === undefined && (await answers(way.host, way.port, slice, ended, (why) => (refused = why))) && !this.#closed) {
         client = this.#clients.get(way.target) ?? way.make();
         this.#clients.set(way.target, client);
       }
@@ -677,7 +682,7 @@ export class Wire {
       }
       if (signal?.aborted) throw signal.reason;
       if (this.#closed) throw closedFailure();
-      if (waiting.left() <= 0) throw this.#plain("does-not-answer");
+      if (waiting.left() <= 0) throw this.#plain("does-not-answer", refused);
       // A node is asked at most once a slice: one that refuses at once (nothing listens, a proxy that will not reach
       // it) is asked again only once the slice has passed, as grpc's own wait for a connection does.
       const rest = slice - (Date.now() - started);
@@ -693,7 +698,8 @@ export class Wire {
     }
   }
 
-  #plain(what: "does-not-answer" | "broke" | "silent" | "untrusted" | "misnamed"): VirtaxError {
+  /** A failure of the client's own; `why`, where there is one, is what was last heard instead of an answer. */
+  #plain(what: "does-not-answer" | "broke" | "silent" | "untrusted" | "misnamed", why?: string): VirtaxError {
     const at = this.#outside === undefined ? undefined : `the API at ${this.#outside}`;
     const messages = {
       "does-not-answer": at === undefined ? "no control node of the API answers" : `${at} does not answer`,
@@ -703,7 +709,7 @@ export class Wire {
       misnamed: `${at} shows a certificate for another name`,
     };
     const codes = { "does-not-answer": "api-unreachable", broke: "connection-lost", silent: "connection-lost", untrusted: "certificate-refused", misnamed: "certificate-refused" } as const;
-    return new VirtaxError({ class: "unavailable", code: codes[what], message: messages[what] });
+    return new VirtaxError({ class: "unavailable", code: codes[what], message: why === undefined ? messages[what] : `${messages[what]}: ${why}` });
   }
 
   /** A call given up unanswered: failed as its connection lost, and the next call goes to another node, as after a
