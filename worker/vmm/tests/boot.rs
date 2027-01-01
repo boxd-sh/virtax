@@ -165,6 +165,9 @@ async fn boots_a_machine_and_follows_what_it_does() {
 
     let directory = tempfile::tempdir().unwrap();
     let orders = directory.path().join("vmm.sock");
+    // Declared before the vmm, so dropped after it, a failure's way too: the
+    // region is in use until the vmm is gone.
+    let made: std::cell::OnceCell<Made> = std::cell::OnceCell::new();
     let mut running = Running::start(&program, &["--orders", orders.to_str().unwrap()]);
     let mut vmm = VmmClient::new(unix(&mut running, &orders).await);
     let mut console = Console::open(&mut vmm).await;
@@ -235,6 +238,28 @@ async fn boots_a_machine_and_follows_what_it_does() {
         );
         (control, region, name)
     });
+    // What the test makes in the host module goes on every way out, a
+    // failure's too: its region, the region's layers, and the layer of old
+    // memory under it with its file.
+    if let Some(guard) = layered.as_ref().map(|(_, region, _)| {
+        let own = region.chain.own.clone();
+        let next = virtax_host_module::MemoryLayerName::try_from(format!("{own}.next")).unwrap();
+        let mut layers = vec![own, next];
+        let mut file = None;
+        let kept = under_kept.lock().unwrap().take();
+        if let Some((layer, path)) = kept {
+            layers.push(layer);
+            file = Some(path);
+        }
+        Made {
+            control: virtax_host_module::Control::open().expect("the host module is loaded"),
+            region: region.name.clone(),
+            layers,
+            file,
+        }
+    }) {
+        let _ = made.set(guard);
+    }
     let mut command_line = String::from("console=ttyS0 root=/dev/vda rw init=/init panic=-1");
     if let Some((_, address, _)) = &network {
         command_line.push_str(&format!(" virtax_address={address}"));
@@ -484,19 +509,25 @@ async fn boots_a_machine_and_follows_what_it_does() {
     drop(console);
     drop(vmm);
     assert!(running.stop().await.success());
-    // What the test made in the host module goes with it: its region, the
-    // region's layers and the layer of old memory under it.
-    if let Some((control, region, _)) = &layered {
-        let gone = control.remove(&region.name).unwrap();
+}
+
+/// What the test made in the host module, taken away when it is dropped.
+struct Made {
+    control: virtax_host_module::Control,
+    region: virtax_host_module::RegionName,
+    layers: Vec<virtax_host_module::MemoryLayerName>,
+    file: Option<std::path::PathBuf>,
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        let gone = self.control.remove(&self.region);
         println!("virtax-try: the region is removed: {gone:?}");
-        let mut layers = vec![region.chain.own.clone()];
-        let kept = under_kept.lock().unwrap().take();
-        if let Some((layer, path)) = kept {
-            layers.push(layer);
-            std::fs::remove_file(path).unwrap();
+        for layer in &self.layers {
+            let _ = self.control.forget(layer);
         }
-        for layer in layers {
-            let _ = control.forget(&layer);
+        if let Some(file) = &self.file {
+            let _ = std::fs::remove_file(file);
         }
     }
 }

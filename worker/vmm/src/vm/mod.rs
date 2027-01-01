@@ -107,7 +107,15 @@ pub struct Setup<'a> {
 }
 
 pub enum Beginning<'a> {
+    /// A boot over memory that may hold what a run before wrote: memory that
+    /// keeps its contents is given back whole first.
     Boot,
+    /// The first boot over memory made for this machine: it reads as zeros
+    /// already, and nothing of it is walked.
+    New,
+    /// A boot over memory given back whole just before, as a restart's is
+    /// once its machine is let go: only its first 16 MiB are written anew.
+    Again,
     Carry(&'a saved::State),
 }
 
@@ -923,6 +931,18 @@ impl Differing {
 #[cfg(test)]
 mod differing_tests;
 
+/// What of a machine's memory is made anew before it is built on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clear {
+    /// Nothing: a machine carried on from its state keeps its memory.
+    Nothing,
+    /// Given back whole, and its first 16 MiB written with zeros: a boot.
+    Whole,
+    /// Its first 16 MiB written with zeros, the rest given back already: a
+    /// boot just after a restart's give-back.
+    First,
+}
+
 /// How much of a machine's memory, from its start, is written with zeros at
 /// every boot: where a firmware works before it has memory of its own.
 pub const FIRST_ZEROED: u64 = 16 << 20;
@@ -1231,27 +1251,7 @@ fn set_back(
 }
 
 impl Built {
-    /// Gives back all of the machine's memory before it boots, so that it
-    /// boots over memory that reads as zeros wherever it is not given
-    /// something at its start, as a machine started anew does: a machine that
-    /// restarted itself boots over the memory it had, and a firmware reads
-    /// some of it before it writes there.
-    fn cleared(&mut self) {
-        let whole = self.shape.size + self.room.memory;
-        let began = std::time::Instant::now();
-        let given = self
-            .giver
-            .give_back_whole(whole, || false)
-            .unwrap_or_default();
-        tracing::debug!(
-            given_mib = given >> 20,
-            took_us = began.elapsed().as_micros(),
-            "the machine's memory is given back before it boots"
-        );
-        self.steps.mark("cleared");
-    }
-
-    fn make(setup: Setup<'_>, shape: Shape, defer: bool) -> anyhow::Result<Self> {
+    fn make(setup: Setup<'_>, shape: Shape, defer: bool, clear: Clear) -> anyhow::Result<Self> {
         let Setup {
             machine,
             fittings,
@@ -1281,6 +1281,22 @@ impl Built {
             giver,
         } = memory::make(backing, size, room.memory)?;
         room.memory = growth.as_ref().map_or(0, |growth| growth.size);
+        // A boot starts over memory that reads as zeros where it is given
+        // nothing, before anything of the machine is written into it.
+        if clear != Clear::Nothing {
+            if clear == Clear::Whole {
+                let whole = size + room.memory;
+                let began = std::time::Instant::now();
+                let given = giver.give_back_whole(whole, || false).unwrap_or_default();
+                tracing::debug!(
+                    given_mib = given >> 20,
+                    took_us = began.elapsed().as_micros(),
+                    "the machine's memory is given back before it boots"
+                );
+            }
+            first_zeroed(&guest)?;
+            steps.mark("cleared");
+        }
         arch::fits(
             arch::address_bits(&kvm),
             size,
@@ -1898,11 +1914,15 @@ impl Vm {
         wanted: Wanted,
     ) -> anyhow::Result<Self> {
         match beginning {
-            Beginning::Boot => {
+            Beginning::Boot | Beginning::New | Beginning::Again => {
                 let shape = Shape::of_machine(setup.machine)?;
-                let mut built = Built::make(setup, shape, false)?;
-                built.cleared();
-                first_zeroed(&built.guest)?;
+                let clear = match beginning {
+                    Beginning::Again => Clear::First,
+                    // Plain memory is a file made anew for every boot.
+                    Beginning::Boot if setup.memory.keeps_contents() => Clear::Whole,
+                    _ => Clear::Nothing,
+                };
+                let mut built = Built::make(setup, shape, false, clear)?;
                 comeback::booted(&built.guest)?;
                 let entry = arch::boot(
                     &built.guest,
@@ -1928,7 +1948,7 @@ impl Vm {
                     machine: &kept,
                     ..setup
                 };
-                let mut built = Built::make(setup, shape, false)?;
+                let mut built = Built::make(setup, shape, false, Clear::Nothing)?;
                 for device in &differing.standing_in {
                     tracing::warn!(kind = ?device.kind(), name = %device.name, "the state has a device the machine no longer has, as a state kept while its unplug was under way: a device that does nothing stands in for it until it is taken away");
                     built.maker.add(
@@ -1953,7 +1973,7 @@ impl Vm {
             setup.memory.keeps_contents(),
             "a machine is restored only into memory that holds what was written into it, and plain memory starts empty"
         );
-        let mut built = Built::make(setup, shape, true)?;
+        let mut built = Built::make(setup, shape, true, Clear::Nothing)?;
         built.steps.log("prepared");
         built.steps = Steps::new();
         Ok(Prepared(built))

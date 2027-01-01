@@ -724,30 +724,55 @@ async fn a_machine_carried_on_from_a_state_that_restarts_itself_boots_again_what
         optional("VIRTAX_TRY_MEMORY_MIB").map_or(2048, |mib| mib.parse().unwrap()) << 20;
     let byte: u8 = optional("VIRTAX_TRY_UNDER").map_or(2, |byte| byte.parse().unwrap());
     let run = std::process::id();
-    let control = Control::open().expect("the host module is loaded");
     let layer =
         |what: &str| MemoryLayerName::try_from(format!("virtax-try-restart-{what}-{run}")).unwrap();
-    let old = filled(size, byte, &format!("virtax-try-restart-{run}.old"));
-    control
-        .import(&layer("old"), &HostFile::from(old.clone()))
+    // What the test makes goes on every way out, a failure's too.
+    let mut made = Made {
+        control: Control::open().expect("the host module is loaded"),
+        file: filled(size, byte, &format!("virtax-try-restart-{run}.old")),
+        layers: vec![layer("old"), layer("own")],
+        region: None,
+    };
+    made.control
+        .import(&layer("old"), &HostFile::from(made.file.clone()))
         .unwrap()
         .unwrap();
-    let region = control
+    let region = made
+        .control
         .create(Bytes(size), &[layer("old")], &layer("own"))
         .unwrap()
         .unwrap();
+    made.region = Some(region.name.clone());
     let name = MemoryName::try_from(format!("virtax-try-restart-{run}")).unwrap();
-    control.map(&region.name, &name, Bytes(0)).unwrap().unwrap();
+    made.control
+        .map(&region.name, &name, Bytes(0))
+        .unwrap()
+        .unwrap();
     println!(
         "\nvirtax-try: the machine's memory is over a layer of {} MiB, every byte {byte:#04x}",
         size >> 20
     );
     restarted_over(Backing::Module(name), |_| {}).await;
-    assert_eq!(
-        control.remove(&region.name).unwrap(),
-        Ok(region.name.clone())
-    );
-    let _ = control.forget(&region.chain.own);
-    let _ = control.forget(&layer("old"));
-    std::fs::remove_file(&old).unwrap();
+    drop(made);
+}
+
+/// What a test made in the host module and on disk, taken away when it is
+/// dropped, on every way out: its region, its layers, the file of old memory.
+struct Made {
+    control: virtax_host_module::Control,
+    file: std::path::PathBuf,
+    layers: Vec<virtax_host_module::MemoryLayerName>,
+    region: Option<virtax_host_module::RegionName>,
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        if let Some(region) = &self.region {
+            let _ = self.control.remove(region);
+        }
+        for layer in &self.layers {
+            let _ = self.control.forget(layer);
+        }
+        let _ = std::fs::remove_file(&self.file);
+    }
 }
