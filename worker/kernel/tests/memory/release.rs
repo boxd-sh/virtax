@@ -248,52 +248,83 @@ fn what_each_way_to_zeros_over_a_layer_below_costs_is_timed() {
     let base = Base::imported(&control, "zeros-below", PAGES);
     let per_page = |took: std::time::Duration, pages: u64| took.as_nanos() as f64 / pages as f64;
 
-    // The worker's way: the whole region zeros while no vmm has it taken.
-    let region = control
-        .create(Bytes(PAGES * PAGE), std::slice::from_ref(&base.layer), &crate::common::own())
-        .unwrap()
-        .unwrap();
-    let began = std::time::Instant::now();
-    control
-        .write_zeros(&region.name, Pages { from: Bytes(0), size: Bytes(PAGES * PAGE) })
-        .unwrap()
-        .unwrap();
-    let zeros_all = began.elapsed();
-    let name = virtax_host_module::MemoryName::try_from(format!("zeros-below-{run}")).unwrap();
-    control.map(&region.name, &name, Bytes(0)).unwrap().unwrap();
-    let mapping = crate::mapping::Mapping::of(virtax_host_module::Memory::take(&name).unwrap().unwrap());
-    let began = std::time::Instant::now();
-    for page in 0..FIRMWARE {
-        assert_eq!(mapping.address().read(page), 0);
-    }
-    let read_zero = began.elapsed();
-    let began = std::time::Instant::now();
-    for page in 0..FIRMWARE {
-        mapping.write(FIRMWARE + page, 1);
-    }
-    let write_zero = began.elapsed();
-    removed(&control, vec![(region, mapping)]);
+    // Each way is run twice, in turn, and the second round is the one said:
+    // the first pays for the guest's first touch of fresh memory.
+    let mut said = None;
+    for round in 0..2 {
+        // Before: pages read from the layer below, and copied up for a write.
+        let (region, mapping) = mapped(
+            &control,
+            PAGES,
+            std::slice::from_ref(&base.layer),
+            &format!("zeros-before-{run}-{round}"),
+        );
+        let began = std::time::Instant::now();
+        for page in 0..FIRMWARE {
+            let _ = mapping.address().read(page);
+        }
+        let read_below = began.elapsed();
+        let began = std::time::Instant::now();
+        for page in 0..FIRMWARE {
+            mapping.write(FIRMWARE + page, 1);
+        }
+        let write_below = began.elapsed();
 
-    // Before: pages read from the layer below, and copied up for a write.
-    let (region, mapping) = mapped(&control, PAGES, std::slice::from_ref(&base.layer), &format!("zeros-before-{run}"));
-    let began = std::time::Instant::now();
-    for page in 0..FIRMWARE {
-        let _ = mapping.address().read(page);
-    }
-    let read_below = began.elapsed();
-    let began = std::time::Instant::now();
-    for page in 0..FIRMWARE {
-        mapping.write(FIRMWARE + page, 1);
-    }
-    let write_below = began.elapsed();
+        // The vmm's way meanwhile: the first 16 MiB written as zeros.
+        let began = std::time::Instant::now();
+        // SAFETY: the first 16 MiB lie inside the live, writable mapping.
+        unsafe { std::ptr::write_bytes(mapping.address().0, 0, (FIRMWARE * PAGE) as usize) };
+        let firmware_zeros = began.elapsed();
+        assert!((0..FIRMWARE).all(|page| mapping.address().read(page) == 0));
+        removed(&control, vec![(region, mapping)]);
 
-    // The vmm's way meanwhile: the first 16 MiB written as zeros.
-    let began = std::time::Instant::now();
-    // SAFETY: the first 16 MiB lie inside the live, writable mapping.
-    unsafe { std::ptr::write_bytes(mapping.address().0, 0, (FIRMWARE * PAGE) as usize) };
-    let firmware_zeros = began.elapsed();
-    assert!((0..FIRMWARE).all(|page| mapping.address().read(page) == 0));
-    removed(&control, vec![(region, mapping)]);
+        // The worker's way: the whole region zeros while no vmm has it taken.
+        let region = control
+            .create(
+                Bytes(PAGES * PAGE),
+                std::slice::from_ref(&base.layer),
+                &crate::common::own(),
+            )
+            .unwrap()
+            .unwrap();
+        let began = std::time::Instant::now();
+        control
+            .write_zeros(
+                &region.name,
+                Pages {
+                    from: Bytes(0),
+                    size: Bytes(PAGES * PAGE),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let zeros_all = began.elapsed();
+        let name =
+            virtax_host_module::MemoryName::try_from(format!("zeros-below-{run}-{round}")).unwrap();
+        control.map(&region.name, &name, Bytes(0)).unwrap().unwrap();
+        let mapping =
+            crate::mapping::Mapping::of(virtax_host_module::Memory::take(&name).unwrap().unwrap());
+        let began = std::time::Instant::now();
+        for page in 0..FIRMWARE {
+            assert_eq!(mapping.address().read(page), 0);
+        }
+        let read_zero = began.elapsed();
+        let began = std::time::Instant::now();
+        for page in 0..FIRMWARE {
+            mapping.write(FIRMWARE + page, 1);
+        }
+        let write_zero = began.elapsed();
+        removed(&control, vec![(region, mapping)]);
+        said = Some((
+            zeros_all,
+            firmware_zeros,
+            read_zero,
+            read_below,
+            write_zero,
+            write_below,
+        ));
+    }
+    let (zeros_all, firmware_zeros, read_zero, read_below, write_zero, write_below) = said.unwrap();
     base.forgotten(&control);
     println!(
         "virtax-try: over a layer below holding 1 GiB: write_zeros of it all {zeros_all:?} ({:.0} ns a page); \
