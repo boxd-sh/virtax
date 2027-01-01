@@ -29,6 +29,8 @@ pub(super) struct Journal(
     /// Moved on at each follow: the one before reads what it was told
     /// already, and ends.
     Arc<tokio::sync::watch::Sender<u64>>,
+    /// Set at a follow after another, until its first change is taken.
+    Arc<std::sync::atomic::AtomicBool>,
 );
 
 /// Log indices the journal may have missed, from and through, and why: a
@@ -36,8 +38,6 @@ pub(super) struct Journal(
 pub(super) type Gap = (u64, u64, &'static str);
 
 /// Why the journal may have missed what came before its next change.
-const STARTED_AGAIN: &str =
-    "the control node started again, and the journal follows it only once it is up";
 const FELL_BEHIND: &str =
     "the journal fell behind the control node's changes, which let the oldest go";
 
@@ -113,15 +113,20 @@ impl Journal {
 
     /// Keeps every change `control`, the control node started again, applies
     /// from now on, after what its run before applied. The follow before
-    /// reads what it was told and ends first; what the new node applied
-    /// before it is followed is a gap, said with the indices it spans.
+    /// reads what it was told and ends first. A node started again is
+    /// followed before it is served (`start_control`), so what it applies
+    /// unseen before that is its own (a new leader's blank entry, the log it
+    /// had applied already), never a worker's change: it is no gap. A follow
+    /// that lags is one, said with the indices it spans.
     pub(super) fn follow(&self, control: &Nodes, pool: &Path, stop: &CancellationToken) {
         let (pool, nodes) = (pool.to_owned(), control.repository().clone());
         let mut agreed = control
             .repository()
             .subscribe()
             .expect("the control node keeps the agreed state");
-        let after_another = !self.0.lock().unwrap().is_empty();
+        if !self.0.lock().unwrap().is_empty() {
+            self.5.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.4.send_modify(|follows| *follows += 1);
         let mut newer = self.4.subscribe();
         newer.mark_unchanged();
@@ -130,7 +135,7 @@ impl Journal {
             let _reading = tokio::time::timeout(HANDED_OVER, Arc::clone(&kept.3).lock_owned())
                 .await
                 .ok();
-            let mut behind = after_another.then_some(STARTED_AGAIN);
+            let mut behind = None;
             loop {
                 tokio::select! {
                     () = stop.cancelled() => return,
@@ -173,6 +178,14 @@ impl Journal {
         if last.is_some_and(|last| last >= applied.at.0) {
             return;
         }
+        if self.5.swap(false, std::sync::atomic::Ordering::Relaxed)
+            && let Some(last) = last
+        {
+            eprintln!(
+                "the journal follows the control node started again from #{}, after #{last}",
+                applied.at.0
+            );
+        }
         if let Some(why) = behind.take()
             && let Some(last) = last
             && applied.at.0 > last + 1
@@ -205,20 +218,46 @@ impl Journal {
         self.2.lock().unwrap().clone()
     }
 
-    /// The log index of the last give-back of place `at` by layer `layer`
-    /// the journal saw, and of the last grant of it to `to`.
-    fn given_and_granted(&self, at: u64, layer: &str, to: &str) -> (Option<u64>, Option<u64>) {
-        let applied = self.0.lock().unwrap();
-        let last_of = |what: &str, of: &str| {
-            applied
-                .iter()
-                .rev()
-                .find(|(_, shown, places)| {
-                    places.contains(&at) && shown.contains(what) && shown.contains(of)
-                })
-                .map(|(index, _, _)| *index)
+    /// Of place `at`: the log index of the last grant of it to `to` the
+    /// journal saw, and of the last give-back of it by layer `layer` before
+    /// that grant; and the journal's gaps between the two, where the place
+    /// may have been taken and given again unseen.
+    fn given_and_granted(
+        &self,
+        at: u64,
+        layer: &str,
+        to: &str,
+    ) -> (Option<u64>, Option<u64>, Vec<Gap>) {
+        let granted = {
+            let applied = self.0.lock().unwrap();
+            let naming = |what: &str, of: &str, before: u64| {
+                applied
+                    .iter()
+                    .rev()
+                    .find(|(index, shown, places)| {
+                        *index < before
+                            && places.contains(&at)
+                            && shown.contains(what)
+                            && shown.contains(of)
+                    })
+                    .map(|(index, _, _)| *index)
+            };
+            let granted = naming("Granted", to, u64::MAX);
+            (
+                granted.and_then(|granted| naming("GivenBack", layer, granted)),
+                granted,
+            )
         };
-        (last_of("GivenBack", layer), last_of("Granted", to))
+        let (given, granted) = granted;
+        let between = match (given, granted) {
+            (Some(given), Some(granted)) => self
+                .gaps()
+                .into_iter()
+                .filter(|(from, through, _)| *from < granted && *through > given)
+                .collect(),
+            _ => self.gaps(),
+        };
+        (given, granted, between)
     }
 
     /// Every change applied so far, as it shows.
@@ -434,11 +473,11 @@ impl Bench {
     /// `disks`: panics with what a reader needs on the first thing wrong.
     ///
     /// A place held for a layer whose header is another layer's fails the
-    /// test only as a loss: once a read-back fails, or when it is not
-    /// explained as a grant not written yet over what an older segment of
-    /// that layer left: below that layer's newest held log segment (or a
-    /// layer no chain names), and its holder's header written within
-    /// [`STALE_BOUND`]. Each such grant is counted and said.
+    /// test as a loss once a read-back fails, and otherwise unless it is
+    /// explained as a grant not written yet over what an older segment left
+    /// (see [`Stale::explained`]): the journal saw that older layer let it go,
+    /// with no gap before the grant, and its holder wrote its header before
+    /// its log passed its next segment. Each such grant is counted and said.
     pub(super) async fn check(&self, step: &str, moved_away: &[&str], disks: &[(&str, &Writing)]) {
         // The pool is written while it is read, after the record: a place
         // granted and written between the two reads looks free with the
@@ -466,6 +505,19 @@ impl Bench {
             panic!("{said}");
         }
         let written = self.until_written_over(&stale).await;
+        let seen: Vec<Seen> = stale
+            .iter()
+            .map(|found| {
+                let (given, granted, between) =
+                    self.journal
+                        .given_and_granted(found.at, &found.header.layer, &found.held_for);
+                Seen {
+                    given,
+                    granted,
+                    between,
+                }
+            })
+            .collect();
         let mut lost = Vec::new();
         for (disk, writing) in disks {
             if let Err(why) = writing.read_back().await {
@@ -488,7 +540,9 @@ impl Bench {
             .iter()
             .zip(&written)
             .zip(&shown)
-            .filter(|((found, written), _)| !found.explained(**written))
+            .zip(&seen)
+            .filter(|(((found, written), _), seen)| !found.explained(**written, seen))
+            .map(|(found, _)| found)
             .map(|(_, shown)| shown)
             .collect();
         if !unexplained.is_empty() {
@@ -506,7 +560,7 @@ impl Bench {
             let (took, how) = match written {
                 Written::Within(took) => (took, "until its holder's header was written"),
                 Written::LetGo(took) => (took, "until the record let it go unwritten"),
-                Written::Not => continue,
+                Written::Passed(_) | Written::Not => continue,
             };
             eprintln!(
                 "after {step}: a granted place not yet written carried an older layer's header for {} ms, {how} ({seen} this run): {shown}",
@@ -522,8 +576,27 @@ impl Bench {
         }
     }
 
+    /// The newest log segment of live layer `layer` its open worker holds,
+    /// by the record and the pool's headers now.
+    fn newest_log(&self, layer: &str) -> Option<u32> {
+        let agreed = self.agreed();
+        let pool = std::fs::File::open(&self.pool).ok()?;
+        let listed: BTreeMap<u64, virtax_cluster::proto::Segment> = agreed
+            .segments()
+            .iter()
+            .filter(|segment| segment.on == "p0")
+            .map(|segment| (segment.at, segment.clone()))
+            .collect();
+        let headers: BTreeMap<u64, SegmentHeader> = listed
+            .keys()
+            .filter_map(|at| header(&pool, *at).map(|found| (*at, found)))
+            .collect();
+        newest_of(&other_of(&agreed, &listed, &headers, layer))
+    }
+
     /// Watches each of `stale` until its header is its holder's, the record
-    /// no longer holds it for its holder, or [`STALE_BOUND`] passes.
+    /// no longer holds it for its holder, its holder's log passes its next
+    /// segment, or [`STALE_BACKSTOP`] passes.
     async fn until_written_over(&self, stale: &[Stale]) -> Vec<Written> {
         let since = std::time::Instant::now();
         let mut written: Vec<Option<Written>> = vec![None; stale.len()];
@@ -545,9 +618,14 @@ impl Bench {
                     *written = Some(Written::LetGo(since.elapsed()));
                 } else if header(&pool, found.at).is_some_and(|now| now.layer == found.held_for) {
                     *written = Some(Written::Within(since.elapsed()));
+                } else if let (Some(then), Some(now)) =
+                    (found.holder_newest, self.newest_log(&found.held_for))
+                    && now > then + 1
+                {
+                    *written = Some(Written::Passed(since.elapsed()));
                 }
             }
-            if since.elapsed() >= STALE_BOUND {
+            if since.elapsed() >= STALE_BACKSTOP {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -561,9 +639,9 @@ impl Bench {
     /// What `found` is, with all the judge knows of it.
     fn shown_stale(&self, found: &Stale, written: Option<Written>) -> String {
         let other = &found.header.layer;
-        let (given, granted) = self
-            .journal
-            .given_and_granted(found.at, other, &found.held_for);
+        let (given, granted, between) =
+            self.journal
+                .given_and_granted(found.at, other, &found.held_for);
         let gaps = self.journal.gaps();
         let of = match &found.other {
             Other::Live {
@@ -583,8 +661,12 @@ impl Bench {
             Other::Gone => format!("{other} is named by no chain"),
         };
         let journal = match (given, granted) {
+            (Some(given), Some(granted)) if between.is_empty() => format!(
+                "the journal saw its give-back by {other} at #{given} and its grant to {} at #{granted}, with no gap between",
+                found.held_for
+            ),
             (Some(given), Some(granted)) => format!(
-                "the journal saw its give-back by {other} at #{given} and its grant to {} at #{granted}",
+                "the journal saw its give-back by {other} at #{given} and its grant to {} at #{granted}, but these gaps of it lie between: {between:?}",
                 found.held_for
             ),
             (None, granted) => format!(
@@ -606,8 +688,13 @@ impl Bench {
                 "the record let it go after {} ms, its header not written",
                 took.as_millis()
             ),
+            Some(Written::Passed(took)) => format!(
+                "its holder's log passed its next segment after {} ms, the place still not {}'s",
+                took.as_millis(),
+                found.held_for
+            ),
             Some(Written::Not) => format!(
-                "its header was still not {}'s after the bound of {STALE_BOUND:?}",
+                "its header was still not {}'s after the backstop of {STALE_BACKSTOP:?}",
                 found.held_for
             ),
             None => String::from("not watched"),
@@ -666,6 +753,7 @@ impl Bench {
                         by,
                         header: found.clone(),
                         other: other_of(&agreed, &listed, &headers, &found.layer),
+                        holder_newest: newest_of(&other_of(&agreed, &listed, &headers, layer)),
                     });
                 }
                 Some(found) => wrong.push((
@@ -834,13 +922,13 @@ impl Bench {
 }
 
 /// How long a place held for a layer with another layer's header is watched
-/// for its holder's header. A grant whose answer was lost is given to its
-/// storage server only at its layer's next ask, when that layer's log
-/// reaches its next 64 MiB segment: the bench's disks, written all along,
-/// do so within seconds, under a whole run's load within some ten. Thirty
-/// seconds covers that three times over and stays inside the bench's
-/// patience.
-const STALE_BOUND: Duration = Duration::from_secs(30);
+/// at most, whatever its holder's log does: only a backstop. The watch ends
+/// when the place's holder's header is written, the record lets it go, or
+/// the holder's log passes its next segment (an unsure grant is given at the
+/// layer's next ask, when its log reaches its next segment: past that, the
+/// layer wrote on without it). So a slow disk is waited for as long as it
+/// takes to write a segment, up to this.
+const STALE_BACKSTOP: Duration = Duration::from_secs(120);
 
 /// How many granted places not yet written over another layer's header the
 /// judge has seen in this run.
@@ -853,19 +941,45 @@ pub(super) struct Stale {
     by: String,
     header: SegmentHeader,
     other: Other,
+    /// The newest log segment its holder's open worker held when it was
+    /// found: the watch ends once the holder's log has passed the next.
+    holder_newest: Option<u32>,
+}
+
+/// What the journal saw of a stale place: the give-back of it by the layer
+/// its header names, the grant of it to its holder after, and the gaps
+/// between them.
+pub(super) struct Seen {
+    given: Option<u64>,
+    granted: Option<u64>,
+    between: Vec<Gap>,
 }
 
 impl Stale {
     /// Whether it is a grant not written yet over what an older segment
-    /// left: written within the bound (or let go unwritten), over a segment
-    /// below its layer's newest held one, or of a layer no chain names.
-    fn explained(&self, written: Written) -> bool {
+    /// left: written over (or let go unwritten) before its holder's log
+    /// passed its next segment; over a segment below its layer's newest held
+    /// one, or of a layer no chain names; and, unless that layer is gone,
+    /// let go by that layer in a give-back the journal saw, and judged,
+    /// before the grant to its holder, with no gap of the journal between.
+    fn explained(&self, written: Written, seen: &Seen) -> bool {
         let older = match &self.other {
             Other::Live { newest, .. } => newest.is_some_and(|newest| self.header.ordinal < newest),
             Other::Gone => true,
             Other::Frozen { .. } => false,
         };
-        older && matches!(written, Written::Within(_) | Written::LetGo(_))
+        let let_go_seen = matches!(self.other, Other::Gone)
+            || matches!((seen.given, seen.granted), (Some(given), Some(granted)) if given < granted)
+                && seen.between.is_empty();
+        older && let_go_seen && matches!(written, Written::Within(_) | Written::LetGo(_))
+    }
+}
+
+/// The newest log segment held by its open worker of a live layer.
+fn newest_of(layer: &Other) -> Option<u32> {
+    match layer {
+        Other::Live { newest, .. } => *newest,
+        Other::Frozen { .. } | Other::Gone => None,
     }
 }
 
@@ -891,7 +1005,10 @@ enum Written {
     Within(Duration),
     /// The record let it go after this long, its header not written.
     LetGo(Duration),
-    /// Neither within the bound.
+    /// Its holder's log passed its next segment after this long, the place
+    /// still not written: the layer wrote on without it.
+    Passed(Duration),
+    /// None of them before the backstop, [`STALE_BACKSTOP`].
     Not,
 }
 

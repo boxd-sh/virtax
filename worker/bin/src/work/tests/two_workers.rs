@@ -222,6 +222,7 @@ async fn start_control(
     at: Ipv4Addr,
     applies: Option<cluster::Applies>,
     stop: &CancellationToken,
+    journal: Option<(&Journal, &Path)>,
 ) -> (Arc<Nodes>, ControlServing) {
     let node = Node::Control(common.controls[0].clone());
     let control = Arc::new(match applies {
@@ -230,6 +231,11 @@ async fn start_control(
             .unwrap(),
         None => Nodes::start(node, common.clone(), keep).await.unwrap(),
     });
+    // Followed before it is served: no worker reaches it before the journal
+    // hears what it applies, so a restart leaves no worker's change unseen.
+    if let Some((journal, pool)) = journal {
+        journal.follow(&control, pool, stop);
+    }
     let mut serving = serve_control(&control, at, stop.child_token());
     serving.listening().await;
     tokio::time::timeout(PATIENCE, async {
@@ -306,7 +312,7 @@ impl Bench {
         let stop = CancellationToken::new();
         let control_keep = directory.path().join("ctl-0");
         let (control, control_serving) =
-            start_control(&common, &control_keep, control_at, applies, &stop).await;
+            start_control(&common, &control_keep, control_at, applies, &stop, None).await;
         let pool = directory.path().join("pool");
         // One host: what a vmm of either worker saves, a vmm of the other
         // takes.
@@ -600,9 +606,9 @@ impl Bench {
             self.control_at,
             None,
             &self.stop,
+            Some((&self.journal, &self.pool)),
         )
         .await;
-        self.journal.follow(&control, &self.pool, &self.stop);
         self.control = control;
         self.control_serving = serving;
     }
