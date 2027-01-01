@@ -130,7 +130,7 @@ impl Engine {
             .disk(volume)
             .ok_or_else(|| EngineError::NotWarm(volume.clone()))?;
         let layers = run_in(&disk.chain(), volume, run)?;
-        let _under_way = self.merge_under_way(volume, run, into)?;
+        let _under_way = self.merge_under_way(volume, run, into, &layers)?;
         if let Some(places) = self.left_by_a_cut_merge(into)? {
             tracing::info!(%volume, ?run, %into, places = places.len(), "a merge made whole before this storage server started again is told again, nothing made anew");
             self.shared.tell(Told::Merged {
@@ -157,17 +157,25 @@ impl Engine {
         }
         let stretches = overlay(maps);
         // What the merged layer takes on this worker's disk: its data, the
-        // stretches that are not zeros. It is written only once the disk
-        // holds it above the reserve the guests' writes keep, and each step
-        // of it only while it still does, so that no machine's write waits
-        // for a merge.
+        // stretches that are not zeros. It begins only once the disk holds it
+        // above the reserve the guests' writes keep, less what other merges
+        // under way still write, and is then promised to it; each step is
+        // written only while the disk still holds what the merges promised
+        // are still to write, so that no machine's write waits for a merge.
         let bytes: u64 = stretches
             .iter()
             .filter(|(_, (_, zero))| !*zero)
             .map(|(start, (end, _))| (end - start) * SECTOR)
             .sum();
-        let mut room = MergeRoom::default();
-        self.room_for_merge(volume, into, bytes, &mut room)?;
+        self.room_for_merge(volume, into, MergeStep::Begin(bytes))?;
+        #[cfg(feature = "testing")]
+        if let Some(held) = merge_held::begun(&self.shared.layers_root, volume.as_str())
+            && !held.went_on()
+        {
+            return Err(EngineError::Invalid(format!(
+                "the merge into {into} was made to fail, for a test, as it began"
+            )));
+        }
         let source = Disk::new(
             volume.clone(),
             disk.size(),
@@ -197,8 +205,7 @@ impl Engine {
             let to = end * SECTOR;
             while at < to {
                 let len = (to - at).min(STEP);
-                self.room_for_merge(volume, into, len, &mut room)?;
-                room.wrote(len);
+                self.room_for_merge(volume, into, MergeStep::Write(len))?;
                 buffer.resize(len as usize, 0);
                 source.read(at, &mut buffer).map_err(|error| {
                     EngineError::Invalid(format!(
@@ -303,19 +310,22 @@ impl Engine {
         Ok(None)
     }
 
-    /// Waits until this worker's disk holds `bytes` more of a merge into
-    /// `into` above the reserve its guests' writes keep, with a margin of a
-    /// sixty-fourth of the disk: the room keeper is asked for what is
-    /// lacking, and the wait is said once. The disk as last looked at, less
-    /// what the merge wrote since that look (`room`). A disk not looked at
-    /// (no watcher of it here) is not waited for. A merge whose volume is
-    /// not open here any more ends.
+    /// Waits until this worker's disk holds what the merges under way here
+    /// still write above the reserve its guests' writes keep, with a margin
+    /// of a sixty-fourth of the disk. A merge begins only with room for all
+    /// it writes, promised to it then (`MergeStep::Begin`); each step is
+    /// taken off its promise as it is written (`MergeStep::Write`). The disk
+    /// is as last looked at, less what the merges wrote since that look and
+    /// plus what the room keeper freed for them. The keeper is asked only
+    /// when what it could free would be enough, and the wait is said once. A
+    /// disk not looked at (no watcher of it here) is not waited for; a look
+    /// older than the keeper acts on is waited on as one not yet taken. A
+    /// merge whose volume is not open here any more ends.
     fn room_for_merge(
         &self,
         volume: &VolumeName,
         into: &LayerName,
-        bytes: u64,
-        room: &mut MergeRoom,
+        step: MergeStep,
     ) -> Result<(), EngineError> {
         let mut said = false;
         loop {
@@ -330,26 +340,65 @@ impl Engine {
             let Some(seen) = self.local_room() else {
                 return Ok(());
             };
-            let free = room.free_now(&seen);
-            let want = seen
-                .reserve
-                .saturating_add(seen.total / 64)
-                .saturating_add(bytes);
-            if free >= want {
-                if said {
-                    tracing::info!(layer = %into, free, want, "a merge goes on: the worker's disk holds what it writes above its reserve");
+            let (free, want) = {
+                let mut merges = self.merges.lock().map_err(|_| EngineError::Stopped)?;
+                let free = merges.room.free_now(&seen);
+                let promised: u64 = merges.promised.values().sum();
+                let want = seen
+                    .reserve
+                    .saturating_add(seen.total / 64)
+                    .saturating_add(promised)
+                    .saturating_add(match step {
+                        MergeStep::Begin(bytes) => bytes,
+                        MergeStep::Write(_) => 0,
+                    });
+                if seen.fresh && free >= want {
+                    match step {
+                        MergeStep::Begin(bytes) => {
+                            merges.promised.insert(into.clone(), bytes);
+                        }
+                        MergeStep::Write(len) => {
+                            if let Some(left) = merges.promised.get_mut(into) {
+                                *left = left.saturating_sub(len);
+                            }
+                            merges.room.wrote(len);
+                        }
+                    }
+                    drop(merges);
+                    if said {
+                        tracing::info!(layer = %into, free, want, "a merge goes on: the worker's disk holds what the merges write above its reserve");
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            let freed = self.make_room(want - free);
-            if free.saturating_add(freed) >= want {
-                room.freed(freed);
-                continue;
+                (free, want)
+            };
+            if seen.fresh {
+                let lacking = want - free;
+                if self.could_free() >= lacking {
+                    if let Ok(mut merges) = self.merges.lock() {
+                        merges.asks += 1;
+                    }
+                    let freed = self.make_room(lacking);
+                    if let Ok(mut merges) = self.merges.lock() {
+                        merges.room.freed(&seen, freed);
+                    }
+                    if free.saturating_add(freed) >= want {
+                        continue;
+                    }
+                }
             }
             if !std::mem::replace(&mut said, true) {
-                tracing::warn!(layer = %into, free, want, bytes, reserve = seen.reserve, "a merge waits: the worker's disk does not hold what it writes above the reserve its machines' writes keep, and the room keeper has nothing more to let go of");
+                tracing::warn!(layer = %into, free, want, reserve = seen.reserve, fresh = seen.fresh, "a merge waits: the worker's disk does not hold what the merges write above the reserve its machines' writes keep, and the room keeper could not let go of enough");
             }
-            std::thread::sleep(MERGE_ROOM_LOOKS);
+            // Until the watcher looks again, or at most MERGE_ROOM_LOOKS: a
+            // new look is acted on while it is fresh.
+            let waited = Instant::now();
+            while waited.elapsed() < MERGE_ROOM_LOOKS
+                && self.local_room().is_some_and(|now| now.look == seen.look)
+                && !self.shared.is_stopped()
+            {
+                std::thread::sleep(MERGE_ROOM_NEW_LOOK);
+            }
         }
     }
 
@@ -361,6 +410,7 @@ impl Engine {
         volume: &VolumeName,
         run: &[LayerName],
         into: &LayerName,
+        layers: &[Arc<Layer>],
     ) -> Result<UnderWay<'_>, EngineError> {
         let mut merges = self.merges.lock().map_err(|_| EngineError::Stopped)?;
         // An `into` is named for its run (a hash of it): one left unfinished
@@ -383,6 +433,7 @@ impl Engine {
         Ok(UnderWay {
             engine: self,
             into: into.clone(),
+            run: layers.to_vec(),
         })
     }
 
@@ -426,6 +477,12 @@ impl Engine {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// For a test: how many times a merge asked the room keeper for room.
+    #[cfg(feature = "testing")]
+    pub fn merge_room_asks(&self) -> u64 {
+        self.merges.lock().map_or(0, |merges| merges.asks)
     }
 
     /// The layers of the runs of the merges being made here now: used, as a
@@ -853,6 +910,14 @@ pub(super) struct Merges {
     /// Each merge begun here and not swapped in nor given up: its volume
     /// and its run.
     unfinished: BTreeMap<LayerName, (VolumeName, Vec<LayerName>)>,
+    /// What each merge under way promised to write on this worker's disk
+    /// as it began, less what it wrote since.
+    promised: BTreeMap<LayerName, u64>,
+    /// What the merges wrote and the keeper freed for them since the
+    /// watcher's last look.
+    room: MergeRoom,
+    /// How many times a merge asked the room keeper for room.
+    asks: u64,
 }
 
 impl Merges {
@@ -888,8 +953,8 @@ impl Merges {
             }
         }
         Self {
-            under_way: BTreeSet::new(),
             unfinished,
+            ..Self::default()
         }
     }
 }
@@ -898,12 +963,34 @@ impl Merges {
 pub(super) struct UnderWay<'a> {
     engine: &'a Engine,
     into: LayerName,
+    run: Vec<Arc<Layer>>,
 }
 
 impl Drop for UnderWay<'_> {
+    /// What it promised goes with it; and each layer of its run still open
+    /// here that a give-up passed over while the merge read it, and that no
+    /// volume here uses now, is given up, the merges let go of first.
     fn drop(&mut self) {
         if let Ok(mut merges) = self.engine.merges.lock() {
             merges.under_way.remove(&self.into);
+            merges.promised.remove(&self.into);
+        }
+        let used = self.engine.layers_in_use();
+        let left: Vec<Arc<Layer>> = self
+            .run
+            .iter()
+            .filter(|layer| !used.contains(&layer.name))
+            .filter(|layer| {
+                self.engine
+                    .known(&layer.name)
+                    .is_some_and(|open| Arc::ptr_eq(&open, layer))
+            })
+            .cloned()
+            .collect();
+        if !left.is_empty()
+            && let Err(error) = self.engine.give_up_unused(&left)
+        {
+            tracing::warn!(into = %self.into, %error, "a merge's run layers no volume uses were not given up as it ended");
         }
     }
 }
@@ -1039,9 +1126,12 @@ pub mod merge_held {
             }
             drop(marks);
             self.0.changed.notify_all();
-            HELD.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .retain(|(_, _, held)| !Arc::ptr_eq(held, &self.0));
+            for holds in [&HELD, &BEGUN] {
+                holds
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .retain(|(_, _, held)| !Arc::ptr_eq(held, &self.0));
+            }
         }
     }
 
@@ -1049,24 +1139,32 @@ pub mod merge_held {
     type Holds = Vec<(Option<PathBuf>, String, Arc<Held>)>;
 
     static HELD: Mutex<Holds> = Mutex::new(Vec::new());
+    /// The holds of merges as they begin: room promised, nothing written.
+    static BEGUN: Mutex<Holds> = Mutex::new(Vec::new());
 
     /// The next merge of `volume`, by any engine, waits before it is told
     /// merged, until the hold answered here says go on or fail, or is
     /// dropped: for a test whose volume's name is its own.
     pub fn hold(volume: &str) -> Hold {
-        held(None, volume)
+        held(&HELD, None, volume)
     }
 
     /// As [`hold`], for a merge by an engine whose dir is under `root` alone:
     /// tests that run beside each other with volumes of the same name hold
     /// only their own.
     pub fn hold_under(root: &Path, volume: &str) -> Hold {
-        held(Some(root.to_path_buf()), volume)
+        held(&HELD, Some(root.to_path_buf()), volume)
     }
 
-    fn held(root: Option<PathBuf>, volume: &str) -> Hold {
+    /// As [`hold_under`], the merge held as it begins: the room for all it
+    /// writes promised to it, nothing of it written yet.
+    pub fn hold_begun_under(root: &Path, volume: &str) -> Hold {
+        held(&BEGUN, Some(root.to_path_buf()), volume)
+    }
+
+    fn held(holds: &Mutex<Holds>, root: Option<PathBuf>, volume: &str) -> Hold {
         let held = Arc::new(Held::default());
-        HELD.lock().unwrap_or_else(PoisonError::into_inner).push((
+        holds.lock().unwrap_or_else(PoisonError::into_inner).push((
             root,
             volume.to_owned(),
             Arc::clone(&held),
@@ -1077,7 +1175,16 @@ pub mod merge_held {
     /// The hold of `volume`'s merge by the engine whose layers are under
     /// `layers`, taken off the list: each holds one.
     pub(super) fn reached(layers: &Path, volume: &str) -> Option<Arc<Held>> {
-        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        taken(&HELD, layers, volume)
+    }
+
+    /// As [`reached`], for a hold as the merge begins.
+    pub(super) fn begun(layers: &Path, volume: &str) -> Option<Arc<Held>> {
+        taken(&BEGUN, layers, volume)
+    }
+
+    fn taken(holds: &Mutex<Holds>, layers: &Path, volume: &str) -> Option<Arc<Held>> {
+        let mut held = holds.lock().unwrap_or_else(PoisonError::into_inner);
         let at = held.iter().position(|(root, of, _)| {
             of == volume && root.as_ref().is_none_or(|root| layers.starts_with(root))
         })?;
@@ -1087,25 +1194,31 @@ pub mod merge_held {
 
 /// How often a merge that waits for room on this worker's disk looks again.
 const MERGE_ROOM_LOOKS: Duration = Duration::from_secs(1);
+/// How often a merge that waits looks for a new look at the disk.
+const MERGE_ROOM_NEW_LOOK: Duration = Duration::from_millis(50);
 
-/// What a merge wrote on this worker's disk since the watcher's last look
-/// at it, and what the room keeper freed for it since: the disk's free room
-/// as the merge counts it between looks.
+/// What the merges wrote on this worker's disk since the watcher's last
+/// look at it, and what the room keeper freed for them since: the disk's
+/// free room as the merges count it between looks.
 #[derive(Debug, Default)]
-struct MergeRoom {
+pub(super) struct MergeRoom {
     look: u64,
     written: u64,
     freed: u64,
 }
 
 impl MergeRoom {
-    fn free_now(&mut self, seen: &super::room::LocalRoom) -> u64 {
+    fn since(&mut self, seen: &super::room::LocalRoom) {
         if seen.look != self.look {
             *self = Self {
                 look: seen.look,
                 ..Self::default()
             };
         }
+    }
+
+    fn free_now(&mut self, seen: &super::room::LocalRoom) -> u64 {
+        self.since(seen);
         seen.free
             .saturating_add(self.freed)
             .saturating_sub(self.written)
@@ -1115,7 +1228,16 @@ impl MergeRoom {
         self.written = self.written.saturating_add(bytes);
     }
 
-    fn freed(&mut self, bytes: u64) {
+    fn freed(&mut self, seen: &super::room::LocalRoom, bytes: u64) {
+        self.since(seen);
         self.freed = self.freed.saturating_add(bytes);
     }
+}
+
+/// What a merge asks room for: to begin, with all it writes, or to write a
+/// step of what it was promised.
+#[derive(Debug, Clone, Copy)]
+enum MergeStep {
+    Begin(u64),
+    Write(u64),
 }

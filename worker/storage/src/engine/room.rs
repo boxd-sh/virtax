@@ -152,7 +152,7 @@ struct BackingOff {
     freed: u64,
 }
 
-fn allocated(path: &Path) -> u64 {
+pub(super) fn allocated(path: &Path) -> u64 {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => fs::read_dir(path)
             .map(|entries| {
@@ -302,6 +302,22 @@ impl Engine {
                 0
             }
         }
+    }
+
+    /// What [`Engine::make_room`] could free now, were it asked for all of
+    /// it: nothing is let go of to find it.
+    pub(super) fn could_free(&self) -> u64 {
+        let mut could = self.unclaimed_bytes();
+        could += super::store::set_aside_bytes(&self.shared.layers_root);
+        for (_, _, path) in self.closed_and_whole() {
+            could += allocated(&path);
+        }
+        for layer in self.open_layers() {
+            if !self.is_pinned(&layer.name) {
+                could += layer.droppable_bytes();
+            }
+        }
+        could
     }
 
     /// Lets go of local copies of what is in the pool until `want` bytes are
@@ -577,6 +593,7 @@ impl Engine {
             reserve: seen.reserve,
             total: seen.total,
             look: seen.look,
+            fresh: seen.at.elapsed() <= FRESH,
         })
     }
 
@@ -661,4 +678,6 @@ pub(super) struct LocalRoom {
     pub(super) reserve: u64,
     pub(super) total: u64,
     pub(super) look: u64,
+    /// Whether the look is fresh enough to act on (see `FRESH`).
+    pub(super) fresh: bool,
 }
