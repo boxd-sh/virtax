@@ -69,6 +69,8 @@ pub struct Shared {
     rows_store: std::sync::Mutex<Option<crate::figures::Store>>,
     /// The log's store, followed through the log's own handle once given.
     log: std::sync::OnceLock<super::log::Figured>,
+    #[cfg(test)]
+    keeps_fail: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -93,6 +95,33 @@ impl Shared {
         let _ = self.log.set(figured);
     }
 
+    /// Follows the bytes of the entries the log holds, and where it may be
+    /// purged to, once the log is followed.
+    pub(crate) fn log_held(
+        &self,
+    ) -> Option<(
+        tokio::sync::watch::Receiver<u64>,
+        Arc<std::sync::atomic::AtomicU64>,
+    )> {
+        self.log
+            .get()
+            .map(|figured| (figured.held(), figured.kept()))
+    }
+
+    /// Makes every keep of this node's state fail before its write, or no
+    /// longer: for the tests of a node that cannot keep its state.
+    #[cfg(test)]
+    pub(crate) fn fail_keeps(&self, failing: bool) {
+        self.keeps_fail
+            .store(failing, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether every keep fails, in a test.
+    #[cfg(test)]
+    pub(super) fn keeps_fail(&self) -> bool {
+        self.keeps_fail.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// What the log's store holds now.
     pub(crate) fn log_store(&self) -> Option<crate::figures::Store> {
         self.log.get().and_then(super::log::Figured::store)
@@ -115,6 +144,8 @@ impl Shared {
             installed: std::sync::atomic::AtomicU64::new(0),
             rows_store: std::sync::Mutex::new(None),
             log: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            keeps_fail: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -634,6 +665,8 @@ impl Machine {
                 installed: std::sync::atomic::AtomicU64::new(0),
                 rows_store: std::sync::Mutex::new(None),
                 log: std::sync::OnceLock::new(),
+                #[cfg(test)]
+                keeps_fail: std::sync::atomic::AtomicBool::new(false),
             }),
             on_disk,
             since_kept: 0,
@@ -718,6 +751,10 @@ impl Machine {
             membership: self.kept.membership.clone(),
         };
         if self.store_anew {
+            #[cfg(test)]
+            if self.shared.keeps_fail() {
+                return Err(io::Error::other("the keep fails, for a test"));
+            }
             if let Some(mut keeping) = self.keeping.take() {
                 keeping.stop();
             }
