@@ -7244,9 +7244,9 @@ fn sources_heard(peer: u32, send: impl FnOnce()) -> Vec<(Ipv4Addr, u8)> {
 }
 
 /// A net an apply carries for the first time is in the translation before
-/// the programs carry it: when the translation cannot be written, the
-/// programs are left as they were. Once written, the machine's first
-/// segment leaves translated.
+/// the programs carry it: when the translation cannot be written, the net is
+/// held back from the programs. Once written, the machine's first segment
+/// leaves translated.
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn a_new_net_is_in_the_translation_before_the_programs_carry_it() {
@@ -7270,9 +7270,13 @@ fn a_new_net_is_in_the_translation_before_the_programs_carry_it() {
         )
         .expect("runnable");
         crate::outside::NFT.with(|nft| *nft.borrow_mut() = Some(refusing.clone()));
+        carded
+            .network
+            .apply(&routes(&name))
+            .expect("the apply is made, the net its translation refused held back");
         assert!(
-            carded.network.apply(&routes(&name)).is_err(),
-            "the apply fails as its translation is refused"
+            !carried(&mut carded.network).contains(&machine),
+            "the programs do not carry the net yet"
         );
         crate::outside::NFT.with(|nft| *nft.borrow_mut() = None);
         let frame = tcp_frame((machine, 40000), (carded.far, 443), SYN);
@@ -7359,6 +7363,83 @@ fn a_held_nets_segments_are_translated_through_fifty_applies_that_change_other_n
         assert!(
             heard.iter().all(|(source, _)| *source != machine),
             "not one under the machine's own address: {heard:?}"
+        );
+    });
+}
+
+/// The addresses the programs carry: the keys of their map of nets.
+fn carried(network: &mut Network) -> BTreeSet<Ipv4Addr> {
+    let nets: Vec<(Address, maps::Net)> = ordered(network, names::NETS);
+    nets.into_iter()
+        .map(|(address, _)| Ipv4Addr::from(address))
+        .collect()
+}
+
+/// Something else on the host wipes the outside card's table, and before the
+/// worker's look an apply adds a net and takes one away: the apply is made
+/// all the same, but for the new net, held back from the programs while its
+/// translation cannot be written. The look puts the table back with the nets
+/// meant, and the next apply carries the new one.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_wiped_table_before_an_apply_that_adds_a_net_is_put_back() {
+    isolated("outside-wiped-add", |mut settings| {
+        let card = "vx-wadd".parse::<CardName>().expect("a card's name");
+        settings.outside = Some(Outside {
+            card: card.clone(),
+            source_ports: None,
+            public: Vec::new(),
+            public_ports: Vec::new(),
+            kept_for_boot: kept_for_boot(),
+        });
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-wadd-1");
+        let (here, gone, new) = (
+            Ipv4Addr::new(10, 1, 2, 3),
+            Ipv4Addr::new(10, 1, 2, 4),
+            Ipv4Addr::new(10, 1, 2, 9),
+        );
+        network
+            .tap(&first, crate::Scope::Cluster, here)
+            .expect("a tap");
+        let before = routes(&first);
+        network.apply(&before).expect("apply");
+        assert_eq!(carried(&mut network), [here, gone].into_iter().collect());
+        let wiped = std::process::Command::new("nft")
+            .args(["delete", "table", "ip", "virtax-net"])
+            .status()
+            .expect("nft runs");
+        assert!(
+            wiped.success(),
+            "something else on the host takes the table away"
+        );
+        let mut after = before.clone();
+        after.nets[1].address = new;
+        network
+            .apply(&after)
+            .expect("the apply is made, though the translation cannot take the new net");
+        assert_eq!(
+            carried(&mut network),
+            [here].into_iter().collect(),
+            "the net taken away is let go and the one kept carried; the new one held back"
+        );
+        let (seen_card, nets, unanswered) = network.outside_written().expect("known");
+        assert_eq!(seen_card, card);
+        assert!(
+            !crate::outside_holds(&card, &nets, unanswered).expect("nft runs"),
+            "the look finds the table not as meant"
+        );
+        network.outside_again().expect("written again");
+        assert!(
+            crate::outside_holds(&card, &[here, new].into_iter().collect(), unanswered)
+                .expect("nft runs"),
+            "back, with the nets meant"
+        );
+        network.apply(&after).expect("the next pass");
+        assert_eq!(
+            carried(&mut network),
+            [here, new].into_iter().collect(),
+            "the new net carried once it is translated"
         );
     });
 }
