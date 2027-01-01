@@ -2314,8 +2314,12 @@ impl Log {
     ///   dkd's run, copied to w12, a worker of its own; w12's claim of it
     ///   through the copy is refused; w1 gives its claim up and w12's is
     ///   taken; w1's word that it merged, with no claim of its own, is
-    ///   refused, and w1 gives back the place it held for it; w12 is found
-    ///   dead and leaves, and its claim goes.
+    ///   refused, and w1 gives back the place it held for it; w12 closes the
+    ///   copy, and the record ends its claim, no namer of the run open or
+    ///   held by it any more.
+    /// - dke: w1 claims its run, and the disk and its copy are removed while
+    ///   the merge is under way: no chain names the run, and the record ends
+    ///   the claim. w12 is then found dead and leaves.
     ///
     /// At the end of the log, and no dice are rolled.
     fn merges_kept_rows(&mut self) {
@@ -2448,7 +2452,43 @@ impl Log {
             }),
             None,
         );
+        // w12 closes the copy: no namer of the run is open or held by it
+        // any more, and the record ends its claim.
         self.stopped(&d.copy_machine, "w12");
+        self.push(C::RemoveMachine(proto::RemoveMachine {
+            machine: d.copy_machine.clone(),
+        }));
+        self.report(Reported::Dropped(proto::reported::Dropped {
+            node: String::from("w12"),
+            volumes: vec![d.copy.clone()],
+        }));
+        // dke: w1 claims its run, and the disk and its copy are removed
+        // while the merge is under way: no chain names the run, and the
+        // record ends the claim.
+        let e = self.read_by_a_copy("dke", on, "w12", false);
+        self.claimed(on, &e.run, "dke-merged");
+        self.stopped(&e.machine, on);
+        self.push(C::RemoveMachine(proto::RemoveMachine {
+            machine: e.machine.clone(),
+        }));
+        self.stopped(&e.copy_machine, "w12");
+        self.push(C::RemoveMachine(proto::RemoveMachine {
+            machine: e.copy_machine.clone(),
+        }));
+        self.report(Reported::Dropped(proto::reported::Dropped {
+            node: String::from(on),
+            volumes: vec![String::from("dke")],
+        }));
+        self.report(Reported::Dropped(proto::reported::Dropped {
+            node: String::from("w12"),
+            volumes: vec![e.copy.clone()],
+        }));
+        self.push(C::RemoveDisk(proto::RemoveDisk {
+            disk: e.copy.clone(),
+        }));
+        self.push(C::RemoveDisk(proto::RemoveDisk {
+            disk: String::from("dke"),
+        }));
         self.push(C::Health(proto::FoundHealth {
             node: String::from("w12"),
             found: proto::Found::Dead as i32,

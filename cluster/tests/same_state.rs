@@ -1152,7 +1152,7 @@ fn a_log_at_the_newest_rules_takes_its_merges_and_makes_an_older_image_anew() {
         );
         assert_eq!(
             seen.get("Reported::Merging"),
-            Some(&(8, 3)),
+            Some(&(9, 3)),
             "seed {seed}: every merge taken claimed first, and dkd's claimed by w1, then by w12 once w1 gave it up; refused: the claims over the live layer, of dkb's again while its row was kept, and w12's of dkd while w1's stood"
         );
         let point_chains: Vec<Vec<String>> = state
@@ -1241,6 +1241,7 @@ fn a_log_at_the_newest_rules_lets_every_row_a_merge_keeps_go_each_way() {
         let (mut again, mut taken, mut removed, mut left) = (Vec::new(), None, None, None);
         let mut kept_after_removal = None;
         let (mut dkd_claims, mut dkd_merged) = (Vec::new(), None);
+        let (mut claimed_after_drop, mut claimed_after_removal) = (None, None);
         for change in generator::generated(seed, steps(seed), rules) {
             let what = change.change.clone();
             let outcome = adapter::apply(&mut state, change);
@@ -1252,6 +1253,16 @@ fn a_log_at_the_newest_rules_lets_every_row_a_merge_keeps_go_each_way() {
                     }
                     Some(Reported::Merging(merging)) if merging.into == "dkd-copy-merged" => {
                         dkd_claims.push(done);
+                    }
+                    Some(Reported::Dropped(dropped))
+                        if dropped.volumes.iter().any(|volume| volume == "dkd-copy") =>
+                    {
+                        claimed_after_drop = Some(
+                            state
+                                .table::<virtax_cluster::state::Mergings>()
+                                .get(&String::from("dkd-copy-merged"))
+                                .is_some(),
+                        );
                     }
                     Some(Reported::Merged(merged)) if merged.into == "dkd-merged" => {
                         dkd_merged = Some(done);
@@ -1272,6 +1283,14 @@ fn a_log_at_the_newest_rules_lets_every_row_a_merge_keeps_go_each_way() {
                         .table::<virtax_cluster::state::Replacements>()
                         .get(&String::from("dka-merged"))
                         .map(|row| row.readers.clone());
+                }
+                Some(proto::change::Change::RemoveDisk(remove)) if remove.disk == "dke" => {
+                    claimed_after_removal = Some(
+                        state
+                            .table::<virtax_cluster::state::Mergings>()
+                            .get(&String::from("dke-merged"))
+                            .is_some(),
+                    );
                 }
                 Some(proto::change::Change::Leave(leave)) if leave.node == "w11" => {
                     left = Some(done);
@@ -1300,6 +1319,16 @@ fn a_log_at_the_newest_rules_lets_every_row_a_merge_keeps_go_each_way() {
             dkd_claims,
             [false, true],
             "seed {seed}: w12's claim of dkd's run is refused while w1's stands, taken once w1 gave it up"
+        );
+        assert_eq!(
+            claimed_after_drop,
+            Some(false),
+            "seed {seed}: the record ends w12's claim once w12 has no namer of the run open or held"
+        );
+        assert_eq!(
+            claimed_after_removal,
+            Some(false),
+            "seed {seed}: the record ends w1's claim of dke's run once no chain names it"
         );
         assert_eq!(
             dkd_merged,

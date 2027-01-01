@@ -630,7 +630,9 @@ const SETTLE: [(&str, Pass); 11] = [
     ("asked on", |state| forget_asked_on(state)),
     ("called off", |state| forget_called_off(state)),
     ("disks waiting", |state| forget_disks_waiting(state)),
-    ("claims", |state| merged::forget_unnamed_claims(state)),
+    ("claims", |state| {
+        merged::forget_claims_none_can_merge(state)
+    }),
     ("pool", |state| {
         pool::collect(state);
     }),

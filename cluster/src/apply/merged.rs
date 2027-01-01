@@ -154,7 +154,13 @@ struct Judged {
 /// to another worker; and `by` has a namer open or still holds one,
 /// whatever its machine's phase, so that a merge made while a hibernation
 /// is wanted is taken.
-fn judged(state: &State, run: &[String], into: &str, by: &str) -> Result<Judged, Refusal> {
+fn judged(
+    state: &State,
+    run: &[String],
+    into: &str,
+    by: &str,
+    refused: &dyn Fn(&str) -> Refusal,
+) -> Result<Judged, Refusal> {
     given(by, "the worker that merged")?;
     given(into, "the merged layer")?;
     if run.len() < 2 {
@@ -268,7 +274,7 @@ pub fn claimed(state: &mut State, merging: proto::Merging, by: &str) -> Applied 
             "a run no layer of which another claimed merge names",
         ));
     }
-    judged(state, &run, &into, by)?;
+    judged(state, &run, &into, by, &refused)?;
     if sealed_places(state, &run) < 2 {
         return Err(refused("a run that gives back at least two places"));
     }
@@ -299,7 +305,14 @@ pub fn said(state: &mut State, merged: proto::Merged, by: &str) -> Applied {
             "a merge the reporter claimed first, of the same run",
         ));
     }
-    let Judged { at, readers } = judged(state, &run, &into, by)?;
+    // Refused under a kept claim, the words say the claim is kept: its
+    // worker gives it up.
+    let refused = |why: &str| {
+        refused(&format!(
+            "{why}; the merge's claim is kept until its worker gives it up"
+        ))
+    };
+    let Judged { at, readers } = judged(state, &run, &into, by, &refused)?;
     let name = disk_layer(&into);
     let places = places.unwrap_or_default();
     if places.places.is_empty() {
@@ -384,28 +397,36 @@ pub fn let_go(state: &mut State, into: &str, by: &str) -> Applied {
     noted()
 }
 
-/// The claims whose run no chain names any more, as when the disk and every
-/// copy of it were removed while the merge was under way, taken out: none
-/// could ever be merged, and none may rest on a worker that can be down for
-/// good while still a member. A claim whose run some chain still names in
-/// part stands until its worker's word that it merged is refused and it
-/// gives the claim up.
-pub fn forget_unnamed_claims(state: &mut State) {
+/// The claims no one can ever merge, taken out at the change that made them
+/// so: one whose run no chain names any more (the disk and every copy of it
+/// removed while the merge was under way), and one whose worker has no
+/// volume naming its run open or held any more (its machine moved or its
+/// disk closed), whose word that it merged is refused from then on while its
+/// claim would refuse every other worker's. None may rest on a worker that
+/// can be down for good while still a member, or that forgot its merge.
+pub fn forget_claims_none_can_merge(state: &mut State) {
     if state.table::<Mergings>().is_empty() {
         return;
     }
-    let unnamed: Vec<String> = state
+    let ended: Vec<String> = state
         .table::<Mergings>()
         .in_order()
         .filter(|claim| {
-            claim
+            let namers: BTreeSet<String> = claim
                 .run
                 .iter()
-                .all(|layer| namers(state, layer).is_empty())
+                .flat_map(|layer| namers(state, layer))
+                .collect();
+            !namers.iter().any(|name| {
+                volume(state, name).is_some_and(|known| {
+                    known.open.as_deref() == Some(claim.by.as_str())
+                        || known.held.as_deref() == Some(claim.by.as_str())
+                })
+            })
         })
         .map(|claim| claim.into.clone())
         .collect();
-    for into in unnamed {
+    for into in ended {
         state.delete::<Mergings>(&into);
     }
 }

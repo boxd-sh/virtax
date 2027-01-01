@@ -1068,3 +1068,48 @@ fn a_claim_whose_run_no_chain_names_goes_and_a_let_go_of_nothing_is_noted() {
         "a let-go of a merged layer with no claim and no row is noted, changing nothing but the report's number"
     );
 }
+
+/// A claim whose worker no longer has any volume naming its run open or
+/// held (its disk moved to another worker, or closed) is taken out by the
+/// record at the change that left it so: its word that it merged would be
+/// refused for ever while the claim refused every other's. The run may then
+/// be claimed by the worker that has it.
+#[test]
+fn a_claim_whose_worker_has_no_namer_of_its_run_open_or_held_goes() {
+    let mut state = shared();
+    taken(claim(&mut state, "w1", &["a", "b"], "D.mab"));
+    state.update::<Volumes, _>(&String::from("D"), |volume| {
+        volume.open = Some(String::from("w2"));
+    });
+    noted_by(&mut state, "w2", Reported::LetGo(String::from("nothing")));
+    assert_eq!(claims(&state).len(), 1, "w1 still holds D");
+    state.update::<Volumes, _>(&String::from("D"), |volume| {
+        volume.held = Some(String::from("w2"));
+    });
+    noted_by(&mut state, "w2", Reported::LetGo(String::from("nothing")));
+    assert!(
+        claims(&state).is_empty(),
+        "the change that left w1 with no namer of the run open or held takes its claim out"
+    );
+    taken(claim(&mut state, "w2", &["a", "b"], "C.mab"));
+}
+
+/// A merge refused under its kept claim says the claim is kept until its
+/// worker gives it up.
+#[test]
+fn a_merge_refused_under_its_claim_says_the_claim_is_kept() {
+    let mut state = shared();
+    taken(claim(&mut state, "w1", &["a", "b"], "D.mab"));
+    let outcome = merged_in(&mut state, "w1", &["a", "b"], "D.mab", &[10, 11]);
+    let Outcome::Refused(refusal) = outcome else {
+        panic!("a merged layer in as many places as its run gives back is refused");
+    };
+    let words = proto::Malformed::decode(refusal.detail.as_slice())
+        .expect("the words")
+        .what;
+    assert!(
+        words.contains("the merge's claim is kept until its worker gives it up"),
+        "{words}"
+    );
+    assert_eq!(claims(&state).len(), 1, "the claim is kept");
+}
