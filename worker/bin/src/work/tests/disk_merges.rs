@@ -701,3 +701,40 @@ async fn an_unfinished_merge_whose_merged_is_on_its_way_is_forgotten_only_once_d
     .await;
     bench.end().await;
 }
+
+/// A reader the record waits for, of a merge whose merged layer no volume
+/// names any more (its disk removed before the swap here), lets the run go
+/// at once: the row waits for the other reader alone.
+#[tokio::test]
+async fn a_reader_of_a_merge_no_volume_names_lets_the_run_go_at_once() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        here.lock().unwrap().merges = true;
+    })
+    .await;
+    bench
+        .local
+        .change(|state| {
+            state.replaced.insert(
+                LayerName::from("gone.root.merged"),
+                crate::state::Replaced {
+                    run: vec![
+                        LayerName::from("gone.root.a"),
+                        LayerName::from("gone.root.b"),
+                    ],
+                    readers: BTreeSet::from(["worker-0".into(), "worker-1".into()]),
+                },
+            );
+        })
+        .unwrap();
+    eventually("the row waits for worker-1 alone", || {
+        bench.local.state().replaced[&LayerName::from("gone.root.merged")].readers
+            == BTreeSet::from(["worker-1".into()])
+    })
+    .await;
+    assert!(
+        bench.here.lock().unwrap().replaced.is_empty(),
+        "no swap is ordered: no volume names the merged layer"
+    );
+    bench.end().await;
+}
