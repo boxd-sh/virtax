@@ -622,17 +622,19 @@ enum Sent {
 /// sends) or the service stops reading; the answers end, whole, once both
 /// directions have. A caller's side cut short resets the connection and fails
 /// the answers.
-fn in_halves<C, R>(
+fn in_halves<C, R, S>(
     connection: C,
     reset: Reset,
     first: Option<Chunk>,
-    mut requests: Streaming<R>,
+    mut requests: S,
     sent: fn(R) -> Option<Chunk>,
 ) -> BoxStream<Chunk>
 where
     C: AsyncRead + AsyncWrite + Send + 'static,
     R: Send + 'static,
+    S: tokio_stream::Stream<Item = Result<R, Status>> + Send + Unpin + 'static,
 {
+    use tokio_stream::StreamExt;
     let (mut reading, mut writing) = tokio::io::split(connection);
     let mut writer = tokio::spawn(async move {
         if let Some(chunk) = first
@@ -641,8 +643,8 @@ where
             return Sent::Stopped;
         }
         loop {
-            match requests.message().await {
-                Ok(Some(request)) => match sent(request) {
+            match requests.next().await {
+                Some(Ok(request)) => match sent(request) {
                     // The caller's side was cut short: the service is reset,
                     // never told an end (a unix socket is closed: it has no
                     // reset).
@@ -663,11 +665,11 @@ where
                     }
                     Some(_) | None => {}
                 },
-                Ok(None) => {
+                None => {
                     let _ = writing.shutdown().await;
                     return Sent::Ended;
                 }
-                Err(status) => return Sent::Cut(status),
+                Some(Err(status)) => return Sent::Cut(status),
             }
         }
     });
@@ -712,7 +714,9 @@ where
                     }
                     Err(error) => {
                         writer.abort();
-                        let _ = (&mut writer).await;
+                        if ours.is_none() {
+                            let _ = (&mut writer).await;
+                        }
                         let _ = send
                             .send(Err(Status::unavailable(format!(
                                 "the connection broke: {error}"
@@ -1348,7 +1352,7 @@ mod ends {
     use tonic::Status;
     use virtax_init_proto::init::Chunk;
 
-    use super::whole;
+    use super::{Reset, in_halves, whole};
 
     /// How long a caller's first poll is held before it has nothing.
     const HOLD: Duration = Duration::from_millis(500);
@@ -1421,6 +1425,91 @@ mod ends {
             String::from_utf8_lossy(&heard),
             "",
             "nothing the caller sent once told the end reached the service"
+        );
+    }
+
+    /// A connection whose reading fails once it is told to, and which says
+    /// each read after it was ended from inside.
+    struct Breaks {
+        broken: tokio::sync::oneshot::Receiver<()>,
+        read_after_end: std::sync::Arc<tokio::sync::Notify>,
+        ended: bool,
+    }
+
+    impl tokio::io::AsyncRead for Breaks {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if Pin::new(&mut self.broken).poll(context).is_ready() {
+                return Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()));
+            }
+            if self.ended {
+                self.read_after_end.notify_one();
+            }
+            Poll::Pending
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Breaks {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.ended = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// With halves, a connection that breaks after the caller has ended its
+    /// half, while the service still sends, is told to the caller as broken:
+    /// not as an end.
+    #[tokio::test]
+    async fn in_halves_a_connection_that_breaks_after_the_caller_ended_its_half_is_told_broken() {
+        let (break_it, broken) = tokio::sync::oneshot::channel();
+        let read_after_end = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut answers = in_halves(
+            Breaks {
+                broken,
+                read_after_end: std::sync::Arc::clone(&read_after_end),
+                ended: false,
+            },
+            Reset::Unix,
+            None,
+            tokio_stream::empty::<Result<Vec<u8>, Status>>(),
+            |bytes| {
+                Some(Chunk {
+                    bytes,
+                    ended: false,
+                    cut: false,
+                })
+            },
+        );
+        read_after_end.notified().await;
+        break_it.send(()).expect("the connection is there to break");
+        let told = tokio::time::timeout(Duration::from_secs(10), answers.next())
+            .await
+            .expect("the caller is told");
+        let Some(Err(status)) = told else {
+            panic!("the caller is told the connection broke, not an end: {told:?}");
+        };
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+        assert!(
+            status.message().starts_with("the connection broke"),
+            "{status:?}"
         );
     }
 }
