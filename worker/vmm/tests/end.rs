@@ -100,7 +100,8 @@ impl StandIn {
     /// Hangs up the link it serves, as a storage server that is started
     /// again does: the vmm joins the block again on its next run.
     fn hang_up(&self) {
-        if let Some(link) = self.link.lock().expect("not poisoned").take() {
+        let link = self.link.lock().expect("not poisoned").take();
+        if let Some(link) = link {
             let _ = link.shutdown(std::net::Shutdown::Both);
         }
     }
