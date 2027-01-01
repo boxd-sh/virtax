@@ -13,6 +13,70 @@ use virtax_init_proto::init::{
     TunnelRequest, place,
 };
 
+/// A port held for one test: no other test, of this run or of another beside
+/// it, is given it while it is held. Its number is claimed by an abstract
+/// socket named for it, which one process alone can have, and is below the
+/// kernel's ephemeral range, so no bind to port 0 and no outgoing connection
+/// is given it either. It was free on 127.0.0.1 and on ::1 when claimed.
+struct Claimed {
+    port: u16,
+    _name: std::os::unix::net::UnixListener,
+}
+
+fn claimed() -> Claimed {
+    use std::os::linux::net::SocketAddrExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let ephemeral = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .expect("the kernel's ephemeral range");
+    let first: u16 = ephemeral
+        .split_whitespace()
+        .next()
+        .and_then(|port| port.parse().ok())
+        .expect("its first port");
+    let low = first / 2;
+    let span = u32::from(first - low);
+    let from = std::process::id();
+    for _ in 0..span {
+        let next = from.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % span;
+        let port = low + u16::try_from(next).expect("within the span");
+        let name = std::os::unix::net::SocketAddr::from_abstract_name(format!(
+            "virtax-init-tests-port-{port}"
+        ))
+        .expect("an abstract name");
+        let Ok(claim) = std::os::unix::net::UnixListener::bind_addr(&name) else {
+            continue;
+        };
+        if free_on(std::net::Ipv4Addr::LOCALHOST.into(), port)
+            && free_on(std::net::Ipv6Addr::LOCALHOST.into(), port)
+        {
+            return Claimed { port, _name: claim };
+        }
+    }
+    panic!("no port below the ephemeral range is free")
+}
+
+/// Whether a listen could take `port` on `address`: bound as init binds,
+/// with addresses reused, and never listened on, so a copy of it a fork
+/// beside it holds for a moment keeps nothing from the listen that follows.
+fn free_on(address: std::net::IpAddr, port: u16) -> bool {
+    use nix::sys::socket::{
+        AddressFamily, SockFlag, SockType, SockaddrStorage, bind, setsockopt, socket, sockopt,
+    };
+    let family = match address {
+        std::net::IpAddr::V4(_) => AddressFamily::Inet,
+        std::net::IpAddr::V6(_) => AddressFamily::Inet6,
+    };
+    let checked = socket(family, SockType::Stream, SockFlag::SOCK_CLOEXEC, None)
+        .expect("a socket to check the port with");
+    setsockopt(&checked, sockopt::ReuseAddr, &true).expect("addresses reused");
+    bind(
+        std::os::fd::AsRawFd::as_raw_fd(&checked),
+        &SockaddrStorage::from(std::net::SocketAddr::new(address, port)),
+    )
+    .is_ok()
+}
+
 fn to_port(port: u16) -> Place {
     Place {
         at: Some(place::At::Port(Port {
@@ -103,7 +167,8 @@ async fn shout<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(mut stre
 
 #[tokio::test]
 async fn a_tunnel_to_a_port_carries_bytes_both_ways_and_ends_when_the_peer_closes() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let claim = claimed();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", claim.port))
         .await
         .expect("a port to listen on");
     let port = listener.local_addr().expect("a bound port").port();
@@ -127,7 +192,8 @@ async fn a_tunnel_to_a_port_carries_bytes_both_ways_and_ends_when_the_peer_close
 #[tokio::test]
 async fn what_the_caller_sends_after_the_service_closed_its_sending_side_reaches_it() {
     const AFTER: usize = 1 << 20;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let claim = claimed();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", claim.port))
         .await
         .expect("a port to listen on");
     let port = listener.local_addr().expect("a bound port").port();
@@ -227,11 +293,8 @@ fn nothing_listens(status: &tonic::Status) {
 
 #[tokio::test]
 async fn a_tunnel_to_where_nothing_listens_is_nothing_listens() {
-    let free = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a port")
-        .local_addr()
-        .expect("a bound port")
-        .port();
+    let free_claim = claimed();
+    let free = free_claim.port;
     let directory = tempfile::tempdir().expect("a directory without a socket");
     let assets = assets();
     let (running, channel) = start(&assets).await;
@@ -320,11 +383,8 @@ async fn answer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 
 #[tokio::test]
 async fn a_listen_on_a_port_says_each_connection_and_accept_carries_it_both_ways() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a port")
-        .local_addr()
-        .expect("a bound port")
-        .port();
+    let claim = claimed();
+    let port = claim.port;
     let assets = assets();
     let (running, channel) = start(&assets).await;
     let mut said = InitClient::new(channel.clone())
@@ -409,7 +469,8 @@ async fn a_listen_on_a_socket_takes_connections_and_removes_the_socket_when_it_e
 
 #[tokio::test]
 async fn a_listen_where_something_listens_is_in_use() {
-    let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let claim = claimed();
+    let taken = std::net::TcpListener::bind(("127.0.0.1", claim.port)).expect("a port");
     let port = taken.local_addr().expect("a bound port").port();
     let assets = assets();
     let (running, channel) = start(&assets).await;
@@ -1140,11 +1201,8 @@ async fn a_socket_that_names_no_user_or_both_is_refused_and_nothing_is_made() {
             "{what}: nothing is made"
         );
     }
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a port")
-        .local_addr()
-        .expect("a bound port")
-        .port();
+    let claim = claimed();
+    let port = claim.port;
     InitClient::new(channel)
         .listen(ListenRequest {
             at: Some(to_port(port)),
@@ -1185,11 +1243,8 @@ async fn cuttable(assets: &common::Assets) -> (Channel, std::os::unix::net::Unix
 #[tokio::test]
 async fn what_the_caller_sends_after_an_accepted_peer_closed_its_sending_side_reaches_it() {
     const AFTER: usize = 1 << 20;
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a port")
-        .local_addr()
-        .expect("a bound port")
-        .port();
+    let claim = claimed();
+    let port = claim.port;
     let assets = assets();
     let (running, channel) = start(&assets).await;
     let mut said = InitClient::new(channel.clone())
@@ -1277,7 +1332,8 @@ async fn what_the_caller_sends_after_an_accepted_peer_closed_its_sending_side_re
 /// service has ended what it sends.
 #[tokio::test]
 async fn without_halves_a_tunnel_is_over_once_the_service_ends_what_it_sends() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let claim = claimed();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", claim.port))
         .await
         .expect("a port to listen on");
     let port = listener.local_addr().expect("a bound port").port();
@@ -1338,7 +1394,8 @@ async fn without_halves_a_tunnel_is_over_once_the_service_ends_what_it_sends() {
 /// connection reset, not closed cleanly.
 #[tokio::test]
 async fn a_tunnel_whose_caller_is_cut_resets_the_service_s_connection() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let claim = claimed();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", claim.port))
         .await
         .expect("a port to listen on");
     let port = listener.local_addr().expect("a bound port").port();
@@ -1381,7 +1438,8 @@ async fn a_tunnel_whose_caller_is_cut_resets_the_service_s_connection() {
 /// as well: the service sees its connection reset, never an end.
 #[tokio::test]
 async fn a_tunnel_whose_caller_says_a_cut_resets_the_service_s_connection() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let claim = claimed();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", claim.port))
         .await
         .expect("a port to listen on");
     let port = listener.local_addr().expect("a bound port").port();
@@ -1432,7 +1490,8 @@ async fn a_tunnel_whose_caller_says_a_cut_resets_the_service_s_connection() {
 /// fails, and the tunnel ends, whole) or ends its side.
 #[tokio::test]
 async fn a_tunnel_to_a_service_that_closed_whole_ends_once_the_caller_sends_again() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let claim = claimed();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", claim.port))
         .await
         .expect("a port to listen on");
     let port = listener.local_addr().expect("a bound port").port();
@@ -1494,7 +1553,8 @@ async fn a_tunnel_to_a_service_that_closed_whole_ends_once_the_caller_sends_agai
 /// the service before the service reads the end.
 #[tokio::test]
 async fn the_last_bytes_sent_with_a_callers_end_reach_the_service() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let claim = claimed();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", claim.port))
         .await
         .expect("a port to listen on");
     let port = listener.local_addr().expect("a bound port").port();
@@ -1555,11 +1615,8 @@ const WAITING_MOST: usize = 64;
 /// one more arriving waits outside init until one of them is taken.
 #[tokio::test]
 async fn a_listen_holds_its_most_connections_waiting_and_takes_one_more_once_one_is_taken() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a port")
-        .local_addr()
-        .expect("a bound port")
-        .port();
+    let claim = claimed();
+    let port = claim.port;
     let assets = assets();
     let (running, channel) = start(&assets).await;
     let mut said = InitClient::new(channel.clone())
@@ -1609,21 +1666,20 @@ const WAITING_IN_A_MACHINE: usize = 256;
 
 async fn listening_on(
     channel: &Channel,
-) -> (u16, tonic::Streaming<virtax_init_proto::init::ListenAnswer>) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a port")
-        .local_addr()
-        .expect("a bound port")
-        .port();
+) -> (
+    Claimed,
+    tonic::Streaming<virtax_init_proto::init::ListenAnswer>,
+) {
+    let claim = claimed();
     let said = InitClient::new(channel.clone())
         .listen(ListenRequest {
-            at: Some(to_port(port)),
+            at: Some(to_port(claim.port)),
             ..Default::default()
         })
         .await
         .expect("the listen works")
         .into_inner();
-    (port, said)
+    (claim, said)
 }
 
 /// All of a machine's listens hold no more connections waiting than the
@@ -1636,11 +1692,12 @@ async fn a_machine_s_listens_hold_its_most_connections_waiting_together() {
     let listens = WAITING_IN_A_MACHINE / WAITING_MOST;
     let mut clients = Vec::new();
     let mut arrived = Vec::new();
+    let mut claims = Vec::new();
     for _ in 0..listens {
-        let (port, mut said) = listening_on(&channel).await;
+        let (claim, mut said) = listening_on(&channel).await;
         for _ in 0..WAITING_MOST {
             clients.push(
-                tokio::net::TcpStream::connect(("127.0.0.1", port))
+                tokio::net::TcpStream::connect(("127.0.0.1", claim.port))
                     .await
                     .expect("the connection is queued"),
             );
@@ -1653,9 +1710,10 @@ async fn a_machine_s_listens_hold_its_most_connections_waiting_together() {
                     .expect("a connection"),
             );
         }
+        claims.push(claim);
     }
-    let (port, mut said) = listening_on(&channel).await;
-    let outside = tokio::net::TcpStream::connect(("127.0.0.1", port))
+    let (claim, mut said) = listening_on(&channel).await;
+    let outside = tokio::net::TcpStream::connect(("127.0.0.1", claim.port))
         .await
         .expect("the connection is queued");
     let more = tokio::time::timeout(std::time::Duration::from_millis(500), said.message()).await;
@@ -1674,7 +1732,7 @@ async fn a_machine_s_listens_hold_its_most_connections_waiting_together() {
         .await
         .expect("the listen says connections")
         .expect("the one that waited outside is said once one is taken");
-    drop((outside, clients, running));
+    drop((outside, clients, running, claims, claim));
 }
 
 /// With no address, the machine's own loopback is 127.0.0.1 and then ::1: a
@@ -1682,7 +1740,8 @@ async fn a_machine_s_listens_hold_its_most_connections_waiting_together() {
 /// reached as one on 127.0.0.1 is.
 #[tokio::test]
 async fn a_tunnel_with_no_address_reaches_what_listens_on_the_ipv6_loopback_alone() {
-    let listener = tokio::net::TcpListener::bind("[::1]:0")
+    let claim = claimed();
+    let listener = tokio::net::TcpListener::bind(("::1", claim.port))
         .await
         .expect("a port on ::1 to listen on");
     let port = listener.local_addr().expect("a bound port").port();
@@ -1697,11 +1756,8 @@ async fn a_tunnel_with_no_address_reaches_what_listens_on_the_ipv6_loopback_alon
         .expect("the tunnel reaches ::1");
     assert_eq!(came, b"HELLO");
     peer.await.expect("the peer ends");
-    let free = std::net::TcpListener::bind("[::1]:0")
-        .expect("a port")
-        .local_addr()
-        .expect("a bound port")
-        .port();
+    let free_claim = claimed();
+    let free = free_claim.port;
     nothing_listens(
         &tunnel(channel, to_port(free), &[])
             .await
