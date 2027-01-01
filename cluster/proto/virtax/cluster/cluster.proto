@@ -432,6 +432,10 @@ message State {
   // From rules 17: the frozen layers each merge replaced, by the merged
   // layer, while a worker may still read them.
   repeated Replaced replaced = 70;
+  // From rules 17: each merge a worker claimed and has not yet said merged
+  // or given up, by the merged layer: no other may merge a layer of its run
+  // meanwhile.
+  repeated Claimed mergings = 71;
 }
 
 // What a machine's workers said it waits for while it arrives, in the order
@@ -711,8 +715,14 @@ message Reported {
     // one. The record takes `into` in the run's place in every chain.
     Merged merged = 29;
     // From rules 17: the reporter reads no more the layers that the merge
-    // into the disk layer of this name replaced.
+    // into the disk layer of this name replaced; of a merge it claimed and
+    // never said merged, it gives the claim up.
     string let_go = 30;
+    // From rules 17: the reporter claims a merge of `run` into `into`, to be
+    // made by it alone: taken, no other worker merges a layer of the run
+    // until the reporter says it merged or gives it up, and only then does
+    // the reporter lend the merged layer any place.
+    Merging merging = 31;
   }
   string by = 100;
   uint64 incarnation = 101;

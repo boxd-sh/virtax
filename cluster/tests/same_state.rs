@@ -87,6 +87,7 @@ const NEVER_TAKEN_AT_FIVE: &[&str] = &[
     "virtax.cluster.Reported.reported=found",
     "virtax.cluster.Reported.reported=merged",
     "virtax.cluster.Reported.reported=let_go",
+    "virtax.cluster.Reported.reported=merging",
     "virtax.cluster.Change.change=bring_back",
     "virtax.cluster.Change.change=raise_rules",
     "virtax.cluster.Change.change=identify",
@@ -1128,7 +1129,10 @@ fn a_log_at_the_newest_rules_takes_its_merges_and_makes_an_older_image_anew() {
         for change in generator::generated(seed, steps(seed), rules) {
             let kind = kind(&change);
             let outcome = adapter::apply(&mut state, change);
-            if kind == "Reported::Merged" || kind == "Reported::LetGo" {
+            if kind == "Reported::Merged"
+                || kind == "Reported::LetGo"
+                || kind == "Reported::Merging"
+            {
                 let counted = seen.entry(kind).or_default();
                 match outcome {
                     Outcome::Done(_) => counted.0 += 1,
@@ -1138,13 +1142,18 @@ fn a_log_at_the_newest_rules_takes_its_merges_and_makes_an_older_image_anew() {
         }
         assert_eq!(
             seen.get("Reported::Merged"),
-            Some(&(6, 2)),
+            Some(&(6, 3)),
             "seed {seed}: the merge under a held capture and the one while a hibernation is wanted taken, the one over the live layer refused; of the rows kept, dka's, dkb's, dkb's again once its row went, and dkc's taken, dkb's again refused while its row was kept"
         );
         assert_eq!(
             seen.get("Reported::LetGo"),
-            Some(&(10, 0)),
-            "seed {seed}: both let-goes, the one that finds no row, and the seven of the rows kept"
+            Some(&(11, 0)),
+            "seed {seed}: both let-goes, the one that finds no row, the seven of the rows kept, and dkd's claim given up"
+        );
+        assert_eq!(
+            seen.get("Reported::Merging"),
+            Some(&(8, 3)),
+            "seed {seed}: every merge taken claimed first, and dkd's claimed by w1, then by w12 once w1 gave it up; refused: the claims over the live layer, of dkb's again while its row was kept, and w12's of dkd while w1's stood"
         );
         let point_chains: Vec<Vec<String>> = state
             .table::<virtax_cluster::state::Volumes>()
@@ -1231,6 +1240,7 @@ fn a_log_at_the_newest_rules_lets_every_row_a_merge_keeps_go_each_way() {
         let mut state = adapter::hold_whole(&generator::start(rules, seed));
         let (mut again, mut taken, mut removed, mut left) = (Vec::new(), None, None, None);
         let mut kept_after_removal = None;
+        let (mut dkd_claims, mut dkd_merged) = (Vec::new(), None);
         for change in generator::generated(seed, steps(seed), rules) {
             let what = change.change.clone();
             let outcome = adapter::apply(&mut state, change);
@@ -1239,6 +1249,12 @@ fn a_log_at_the_newest_rules_lets_every_row_a_merge_keeps_go_each_way() {
                 Some(proto::change::Change::Reported(reported)) => match reported.reported {
                     Some(Reported::Merged(merged)) if merged.into == "dkb-merged-again" => {
                         again.push(done);
+                    }
+                    Some(Reported::Merging(merging)) if merging.into == "dkd-copy-merged" => {
+                        dkd_claims.push(done);
+                    }
+                    Some(Reported::Merged(merged)) if merged.into == "dkd-merged" => {
+                        dkd_merged = Some(done);
                     }
                     Some(Reported::Taken(here))
                         if here.point.starts_with("m")
@@ -1280,6 +1296,32 @@ fn a_log_at_the_newest_rules_lets_every_row_a_merge_keeps_go_each_way() {
             "seed {seed}: dkb's run of its merged layer is refused while the row is kept, taken once it is gone"
         );
         assert_eq!(left, Some(true), "seed {seed}: w11 leaves");
+        assert_eq!(
+            dkd_claims,
+            [false, true],
+            "seed {seed}: w12's claim of dkd's run is refused while w1's stands, taken once w1 gave it up"
+        );
+        assert_eq!(
+            dkd_merged,
+            Some(false),
+            "seed {seed}: w1's word that it merged dkd's run, with no claim of its own, is refused"
+        );
+        assert_eq!(
+            state
+                .table::<virtax_cluster::state::Mergings>()
+                .in_order()
+                .count(),
+            0,
+            "seed {seed}: no claim is left once its worker gave it up, merged or left"
+        );
+        assert!(
+            state
+                .segments()
+                .on_layer(&disk_layer("dkd-merged"))
+                .next()
+                .is_none(),
+            "seed {seed}: the place w1 held for its merge never taken is free once it gave it back"
+        );
         for into in ["dka-merged", "dkb-merged", "dkb-merged-again", "dkc-merged"] {
             assert!(
                 state

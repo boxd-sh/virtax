@@ -36,6 +36,7 @@ virtax.cluster.CertificateOrdered
 virtax.cluster.CertifyHost
 virtax.cluster.ChainLayer
 virtax.cluster.Change
+virtax.cluster.Claimed
 virtax.cluster.CopyDisk
 virtax.cluster.Counter
 virtax.cluster.CreateCredential
@@ -110,6 +111,7 @@ virtax.cluster.Making
 virtax.cluster.Member
 virtax.cluster.MemoryRegion
 virtax.cluster.Merged
+virtax.cluster.Merging
 virtax.cluster.MoveMachine
 virtax.cluster.NewDevice
 virtax.cluster.NewNet

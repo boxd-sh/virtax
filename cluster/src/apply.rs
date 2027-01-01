@@ -5812,6 +5812,9 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         Some(Reported::Merged(merged)) if crate::rules::seventeenth(state) => {
             merged::said(state, merged, &by)
         }
+        Some(Reported::Merging(merging)) if crate::rules::seventeenth(state) => {
+            merged::claimed(state, merging, &by)
+        }
         Some(Reported::LetGo(into)) if crate::rules::seventeenth(state) => {
             merged::let_go(state, &into, &by)
         }
@@ -5821,7 +5824,8 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             | Reported::Lost(_)
             | Reported::Found(_)
             | Reported::Merged(_)
-            | Reported::LetGo(_),
+            | Reported::LetGo(_)
+            | Reported::Merging(_),
         )
         | None => Err(malformed("what was reported")),
     }

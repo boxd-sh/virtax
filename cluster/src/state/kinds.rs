@@ -22,7 +22,7 @@ use super::networks::{Gateways, Listeners, Networks, Ports, Ranges};
 use super::pins::PinsHeld;
 use super::places::PoolPlaces;
 use super::points::{Points, Taken};
-use super::replaced::Replacements;
+use super::replaced::{Mergings, Replacements};
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
 use super::taken::{Counters, Taken as TakenOf, Taking};
 use super::touched::{Rows, Touched};
@@ -292,7 +292,8 @@ held!(
     disks_taken: Table<TakenOf<Disks>>,
     pins_held: Table<PinsHeld>,
     waiting_said: Table<WaitingSaid>,
-    replaced: Table<Replacements>;
+    replaced: Table<Replacements>,
+    mergings: Table<Mergings>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,
     numbered: Positions<Numbered>,

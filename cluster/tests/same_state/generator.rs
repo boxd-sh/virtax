@@ -2253,10 +2253,12 @@ impl Log {
             }),
             machine: machine.clone(),
         }));
+        let over_the_live = vec![into.clone(), format!("{disk}-l3")];
+        self.claimed(on, &over_the_live, &format!("{disk}-merged-again"));
         self.stamped(
             on,
             Reported::Merged(proto::Merged {
-                run: vec![into.clone(), format!("{disk}-l3")],
+                run: over_the_live,
                 into: format!("{disk}-merged-again"),
                 places: Some(proto::Places::default()),
             }),
@@ -2308,6 +2310,12 @@ impl Log {
     ///   w10 has let go and the row is gone, and that merge let go by both.
     /// - dkc: w1 lets go, and w11, the other reader, is found dead and
     ///   leaves: the row waits for it no more and goes.
+    /// - dkd, the claims: every merge above is claimed first. w1 claims
+    ///   dkd's run, copied to w12, a worker of its own; w12's claim of it
+    ///   through the copy is refused; w1 gives its claim up and w12's is
+    ///   taken; w1's word that it merged, with no claim of its own, is
+    ///   refused, and w1 gives back the place it held for it; w12 is found
+    ///   dead and leaves, and its claim goes.
     ///
     /// At the end of the log, and no dice are rolled.
     fn merges_kept_rows(&mut self) {
@@ -2366,6 +2374,8 @@ impl Log {
         self.merged(on, b.i, b.run.clone(), &into, 5);
         self.stamped(on, Reported::LetGo(into.clone()), None);
         let again = String::from("dkb-merged-again");
+        let again_run = vec![into.clone(), b.shared.clone()];
+        self.claimed(on, &again_run, &again);
         let places = self.own_places(b.i, 6, 1);
         self.grant_these(disk_layer(&again), on, places.clone());
         let merged_again = Reported::Merged(proto::Merged {
@@ -2377,6 +2387,7 @@ impl Log {
         });
         self.stamped(on, merged_again.clone(), None);
         self.stamped("w10", Reported::LetGo(into), None);
+        self.claimed(on, &again_run, "dkb-merged-again");
         self.stamped(on, merged_again, None);
         for by in [on, "w10"] {
             self.stamped(by, Reported::LetGo(String::from("dkb-merged-again")), None);
@@ -2396,6 +2407,57 @@ impl Log {
         }));
         self.push(C::Leave(proto::LeaveNode {
             node: String::from("w11"),
+        }));
+
+        self.push(C::Join(proto::JoinNode {
+            name: String::from("w12"),
+            at: String::from("10.0.1.12"),
+            kind: proto::NodeKind::Worker as i32,
+            applies: Some(proto::Applies {
+                from: 1,
+                to: self.newest(),
+            }),
+            has: x86_64_has(self.rules),
+        }));
+        self.room_on("w12");
+        let d = self.read_by_a_copy("dkd", on, "w12", false);
+        self.claimed(on, &d.run, "dkd-merged");
+        self.claimed("w12", &d.run, "dkd-copy-merged");
+        self.stamped(on, Reported::LetGo(String::from("dkd-merged")), None);
+        self.claimed("w12", &d.run, "dkd-copy-merged");
+        let places = self.own_places(d.i, 5, 1);
+        self.grant_these(disk_layer("dkd-merged"), on, places.clone());
+        self.stamped(
+            on,
+            Reported::Merged(proto::Merged {
+                run: d.run.clone(),
+                into: String::from("dkd-merged"),
+                places: Some(proto::Places {
+                    places: places.iter().map(Log::at).collect(),
+                }),
+            }),
+            None,
+        );
+        self.stamped(
+            on,
+            Reported::GivenBack(proto::reported::GivenBack {
+                layer: Some(disk_layer("dkd-merged")),
+                segments: places.iter().map(Log::at).collect(),
+                node: String::from(on),
+                runs: Vec::new(),
+            }),
+            None,
+        );
+        self.stopped(&d.copy_machine, "w12");
+        self.push(C::Health(proto::FoundHealth {
+            node: String::from("w12"),
+            found: proto::Found::Dead as i32,
+        }));
+        self.push(C::Drain(proto::DrainNode {
+            node: String::from("w12"),
+        }));
+        self.push(C::Leave(proto::LeaveNode {
+            node: String::from("w12"),
         }));
     }
 
@@ -2517,9 +2579,23 @@ impl Log {
         }
     }
 
+    /// `on`'s claim of a merge of `run` into `into`, said before it lends
+    /// the merged layer any place.
+    fn claimed(&mut self, on: &str, run: &[String], into: &str) {
+        self.stamped(
+            on,
+            Reported::Merging(proto::Merging {
+                run: run.to_vec(),
+                into: String::from(into),
+            }),
+            None,
+        );
+    }
+
     /// `on`'s word that `run` of disk number `i` was merged into `into`,
     /// whole in the `from`th place of the disk's own.
     fn merged(&mut self, on: &str, i: u64, run: Vec<String>, into: &str, from: u64) {
+        self.claimed(on, &run, into);
         let places = self.own_places(i, from, 1);
         self.grant_these(disk_layer(into), on, places.clone());
         self.stamped(

@@ -1106,7 +1106,7 @@ const FROM_THE_FIFTH_RULES: &[&str] = &[
 /// seventeenth, which neither this test's cluster nor the raise to the fifth
 /// reaches: apply's pin tests, its arriving waiting tests, its merged tests
 /// and the keeper's tests write their rows.
-const FROM_THE_NINTH_RULES: &[&str] = &["pins_held", "waiting_said", "replaced"];
+const FROM_THE_NINTH_RULES: &[&str] = &["pins_held", "waiting_said", "replaced", "mergings"];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_every_held_kind() {
