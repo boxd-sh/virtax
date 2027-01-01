@@ -1865,12 +1865,13 @@ impl Vm {
         self.maker.leaving.clone()
     }
 
-    /// Has what the machine's devices say as it is let go said at debug:
-    /// a machine whose restart is only counted.
-    pub fn quiet(&self) {
+    /// Has what the machine's devices say as it is let go said at debug
+    /// where `counted`, this ending a restart only counted; and said as any
+    /// machine's is where not.
+    pub fn quiet(&self, counted: bool) {
         self.maker
             .quiet
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(counted, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn start(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
@@ -1910,7 +1911,15 @@ impl Vm {
                     arch::processor(&built.kvm, vcpu, u8::try_from(id)?, built.room.cpus, entry)?;
                 }
                 built.steps.mark("set");
-                built.finish(wanted, How::Booted)
+                let quieted = built.maker.quiet.clone();
+                let vm = built.finish(wanted, How::Booted)?;
+                // The boot of a counted restart is made and its blocks are
+                // joined: what the machine's devices say from now on (a
+                // block joined again hours later, what a tap left at a
+                // crash) is said as any machine's is, until an ending says
+                // otherwise (`quiet`).
+                quieted.store(false, std::sync::atomic::Ordering::Relaxed);
+                Ok(vm)
             }
             Beginning::Carry(state) => {
                 let shape = Shape::of_state(state)?;
