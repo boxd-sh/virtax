@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""The nightly's stage `connected`: networks of the cluster connected to routed networks of an EVPN fabric, as a
+design partner runs them, on staging's lab fabric (fabric/try/lab on NIGHTLY_LAB_HOST, ctl-0: two leaves, each
+with a VPC, a VRF with an L3 VNI and route targets of its own, and a host in it answering ping, and "question X"
+with "answer X" on UDP and TCP 7777). The lab is found on the host by its namespaces (lab<pid>-l1, -l2, -vpc1,
+-vpc2), each leaf's VNI and route target read from its FRR, each VPC host's address and gateway from its namespace.
+
+When there is no lab, or a leaf's EVPN sessions to every worker are not up, the stage makes nothing and exits 2:
+the runner says it could not run (BROKEN), never that the product failed. The lab lives in /run on its host, so a
+reboot of the host takes it; fabric/try/lab makes it again.
+
+For each VPC: a network connected to its routed network (--evpn-vni, --evpn-import and --evpn-export its route
+target, --range a /26 of the VPC's own addresses clear of its gateway and its host), and a machine on it on
+NIGHTLY_HOME (worker-1), known as cN.connected.test. Checked, for each:
+  - the machine reaches its own VPC's host: ping, a question over UDP and one over TCP answered;
+  - the VPC's host reaches the machine: ping;
+  - neither reaches the other VPC's host, nor it them (the routed networks kept apart).
+On the first machine, the names of its network answered by its worker, as on a connected network's device for
+names: NIGHTLY_CONNECTED_QUESTIONS (200) questions for its own name over UDP, each answered, and the machine's own
+kernel counting no datagram of a wrong checksum (Udp InCsumErrors unmoved); and a name of NIGHTLY_ZONE with a TXT
+record of about 6 KB, larger than the MTU, asked over TCP and read whole (the record set for the run, then unset).
+Then the first machine moved, live, to the other worker and back, while its VPC's host pings it every 0.1 s:
+each move done, the machine where it was sent, the ping answered after both, and the longest gap a figure.
+Figures: move_longest_gap_ms, move_pings_lost, moves. It never touches the lab, nor a machine labelled
+virtax.beside=yes.
+
+    connected --out DIR --budget SECONDS --run RUN
+    connected --cleanup --run RUN
+"""
+
+import ipaddress
+import os
+import re
+import shlex
+import sys
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import nightly  # noqa: E402
+
+LAB_HOST = os.environ.get("NIGHTLY_LAB_HOST", nightly.CONTROL)
+HOME = os.environ.get("NIGHTLY_HOME", "worker-1")
+ZONE = os.environ.get("NIGHTLY_ZONE", "staging.virtax.dev")
+QUESTIONS = int(os.environ.get("NIGHTLY_CONNECTED_QUESTIONS", "200"))
+GAP_MS = float(os.environ.get("NIGHTLY_CONNECTED_GAP_MS", "5000"))
+# net-paths' own image: ping, python3 and nc in it.
+IMAGE = os.environ.get("NET_IMAGE", "docker.io/nicolaka/netshoot@sha256:"
+                                    "7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a")
+TXT_COUNT, TXT_SIZE = 24, 250
+
+# Run on the lab's host: the lab, one line for each VPC, "vpc N VNI RT HOST GATEWAY UP", UP the number of the
+# leaf's EVPN sessions established; "nolab" when there is none.
+LOOK = r"""
+id=$(ip netns list | sed -n 's/^\(lab[0-9]*\)-l1\b.*/\1/p' | head -n 1)
+[ -n "$id" ] || { echo nolab; exit 0; }
+echo "lab $id"
+for n in 1 2; do
+    conf=$(sudo -n vtysh -N "$id-l$n" -c 'show running-config' 2>/dev/null)
+    vni=$(printf '%s\n' "$conf" | awk -v v="vrf vpc$n" '$0 == v { f = 1 } f && $1 == "vni" { print $2; exit }')
+    rt=$(printf '%s\n' "$conf" | awk '$1 == "route-target" && $2 == "import" { print $3; exit }')
+    host=$(sudo -n ip -n "$id-vpc$n" -br -4 addr show eth0 2>/dev/null | awk '{ print $3 }')
+    gateway=$(sudo -n ip -n "$id-vpc$n" route 2>/dev/null | awk '$1 == "default" { print $3 }')
+    up=$(sudo -n vtysh -N "$id-l$n" -c 'show bgp l2vpn evpn summary' 2>/dev/null |
+        awk '$1 ~ /^w[0-9]+$/ && $(NF - 2) ~ /^[0-9]+$/ { n++ } END { print n + 0 }')
+    echo "vpc $n ${vni:--} ${rt:--} ${host:--} ${gateway:--} $up"
+done
+"""
+
+# Run inside a machine, by python3 -c: udp-errors; asks SERVER NAME COUNT (over UDP, each waited 1 s: "answered N
+# of COUNT"); tcp-txt SERVER NAME COUNT SIZE (the TXT answer over TCP read whole: "whole yes" or "whole no");
+# question ADDRESS PORT udp|tcp WORD (the VPC host's "answer WORD": "answered yes" or "answered no").
+PROBE = r'''
+import random, socket, struct, sys
+
+def udp_errors():
+    lines = [line.split() for line in open("/proc/net/snmp") if line.startswith("Udp:")]
+    print(lines[1][lines[0].index("InCsumErrors")] if "InCsumErrors" in lines[0] else "-")
+
+def asked(name, kind, ident):
+    labels = b"".join(bytes([len(p)]) + p.encode() for p in name.rstrip(".").split(".")) + b"\0"
+    return struct.pack(">HHHHHH", ident, 0x0100, 1, 0, 0, 0) + labels + struct.pack(">HH", kind, 1)
+
+def asks(server, name, count):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(1)
+    answered = 0
+    for _ in range(int(count)):
+        ident = random.randrange(65536)
+        s.sendto(asked(name, 1, ident), (server, 53))
+        try:
+            while True:
+                reply, _ = s.recvfrom(4096)
+                if struct.unpack(">H", reply[:2])[0] == ident:
+                    answered += 1
+                    break
+        except OSError:
+            pass
+    print(f"answered {answered} of {count}")
+
+def values(count, size):
+    return [(f"{n:02d}-" + "abcdefghijklmnopqrstuvwxyz" * (int(size) // 26 + 1))[:int(size)] for n in range(int(count))]
+
+def tcp_txt(server, name, count, size):
+    want = sorted(values(count, size))
+    question = asked(name, 16, random.randrange(65536))
+    try:
+        s = socket.create_connection((server, 53), timeout=5)
+        s.sendall(struct.pack(">H", len(question)) + question)
+        head = b""
+        while len(head) < 2:
+            more = s.recv(2 - len(head))
+            if not more:
+                raise OSError("closed")
+            head += more
+        length = struct.unpack(">H", head)[0]
+        reply = b""
+        while len(reply) < length:
+            more = s.recv(length - len(reply))
+            if not more:
+                break
+            reply += more
+    except OSError as error:
+        print(f"whole no ({error})")
+        return
+    got, at = [], 12
+    try:
+        _, _, qd, an, _, _ = struct.unpack(">HHHHHH", reply[:12])
+        for _ in range(qd):
+            while reply[at]:
+                at += reply[at] + 1
+            at += 5
+        for _ in range(an):
+            if reply[at] & 0xC0 == 0xC0:
+                at += 2
+            else:
+                while reply[at]:
+                    at += reply[at] + 1
+                at += 1
+            kind, _, _, rdlength = struct.unpack(">HHIH", reply[at:at + 10])
+            at += 10
+            data = reply[at:at + rdlength]
+            at += rdlength
+            n = 0
+            while kind == 16 and n < len(data):
+                got.append(data[n + 1:n + 1 + data[n]].decode())
+                n += 1 + data[n]
+    except (struct.error, IndexError, UnicodeDecodeError):
+        pass
+    print(f"whole {'yes' if len(reply) == length and sorted(got) == want else 'no'} bytes {len(reply)}")
+
+def question(address, port, how, word):
+    said = b"question " + word.encode() + b"\n"
+    try:
+        if how == "udp":
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(2)
+            s.sendto(said, (address, int(port)))
+            reply, _ = s.recvfrom(256)
+        else:
+            s = socket.create_connection((address, int(port)), timeout=3)
+            s.sendall(said)
+            s.settimeout(3)
+            reply = s.recv(256)
+    except OSError:
+        reply = b""
+    print("answered " + ("yes" if reply.strip() == b"answer " + word.encode() else "no"))
+
+what, args = sys.argv[1], sys.argv[2:]
+{"udp-errors": udp_errors, "asks": asks, "tcp-txt": tcp_txt, "question": question}[what](*args)
+'''
+
+
+def looked(text):
+    """The lab as LOOK says it: {"id": ID, "vpcs": [{n, vni, rt, host, prefix, gateway, up}]}, or None."""
+    lines = text.split("\n")
+    lab = next((line.split()[1] for line in lines if line.startswith("lab ")), None)
+    if not lab:
+        return None
+    vpcs = []
+    for line in lines:
+        words = line.split()
+        if len(words) != 7 or words[0] != "vpc" or "-" in words[2:6]:
+            continue
+        host = ipaddress.ip_interface(words[4])
+        vpcs.append({"n": int(words[1]), "vni": int(words[2]), "rt": words[3], "host": str(host.ip),
+                     "prefix": str(host.network), "gateway": words[5], "up": int(words[6])})
+    return {"id": lab, "vpcs": vpcs}
+
+
+def range_in(prefix, host, gateway):
+    """A /26 of PREFIX that holds neither HOST nor GATEWAY, the highest such: the machines' addresses."""
+    net = ipaddress.ip_network(prefix)
+    taken = {ipaddress.ip_address(host), ipaddress.ip_address(gateway)}
+    for sub in reversed(list(net.subnets(new_prefix=26))):
+        if not any(address in sub for address in taken):
+            return str(sub)
+    raise nightly.Failed(f"no /26 of {prefix} is clear of {host} and {gateway}")
+
+
+def gaps(lines):
+    """From `ping -D` lines: (the longest gap between answers, ms; the pings lost), or (None, None) when none
+    was answered."""
+    answered = [float(m.group(1)) for m in (re.match(r"\[(\d+\.\d+)\] .*icmp_seq=", line) for line in lines) if m]
+    sent = max((int(m.group(1)) for m in (re.search(r"icmp_seq=(\d+)", line) for line in lines) if m), default=0)
+    lost = next((int(m.group(1)) - int(m.group(2)) for m in
+                 (re.search(r"(\d+) packets transmitted, (\d+) received", line) for line in lines) if m), None)
+    if len(answered) < 2:
+        return None, lost if lost is not None else sent
+    return max(b - a for a, b in zip(answered, answered[1:])) * 1000.0, lost
+
+
+def probe(stage, machine, *args, timeout=120):
+    words = " ".join(shlex.quote(str(arg)) for arg in args)
+    ok, out, err = stage.inside(machine, f"python3 -c {shlex.quote(PROBE)} {words}", timeout=timeout)
+    return out.strip() if ok else f"not run: {err.strip()[:200]}"
+
+
+def from_host(lab, n, command, timeout=60):
+    """COMMAND in the namespace of VPC N's host, on the lab's host: (status, output)."""
+    status, out, err = nightly.ssh(LAB_HOST, f"sudo -n ip netns exec {lab}-vpc{n} {command}", timeout=timeout)
+    return status, out + err
+
+
+def broken(stage, why):
+    """The lab is not there to judge anything by: said, and the stage ends as one that could not run."""
+    stage.notes.append(f"BROKEN, not judged: {why}.")
+    stage.check("the lab fabric is there to judge by", False, why)
+    stage.finish()
+    sys.exit(2)
+
+
+def body(stage):
+    status, out, err = nightly.ssh(LAB_HOST, f"bash -c {shlex.quote(LOOK)}", timeout=90)
+    stage.write("lab.txt", out + err)
+    lab = looked(out) if status == 0 else None
+    if lab is None:
+        broken(stage, f"no lab fabric on {LAB_HOST} ({(out + err).strip()[:200] or 'no answer'})")
+    vpcs = lab["vpcs"]
+    if len(vpcs) != 2:
+        broken(stage, f"the lab {lab['id']} does not show two VPCs: {out.strip()[:300]}")
+    down = [f"leaf {v['n']}: {v['up']} of {len(nightly.WORKERS)}" for v in vpcs if v["up"] < len(nightly.WORKERS)]
+    if down:
+        broken(stage, f"the lab {lab['id']}'s EVPN sessions are not all up ({'; '.join(down)})")
+    stage.say(f"the lab {lab['id']}: " + "; ".join(f"VPC {v['n']} VNI {v['vni']} {v['rt']} host {v['host']}"
+                                                    for v in vpcs))
+    image = stage.make("disk", "disk", "from-image", IMAGE, "--name", "nightly-connected-image", timeout=600)
+    stage.vx("disk", "wait", image, timeout=600, as_json=False)
+    machines = {}
+    for v in vpcs:
+        net = stage.make("network", "network", "create", "--name", f"nightly-connected-{v['n']}",
+                         "--evpn-vni", str(v["vni"]), "--evpn-import", v["rt"], "--evpn-export", v["rt"],
+                         "--range", range_in(v["prefix"], v["host"], v["gateway"]), timeout=120)
+        disk = stage.make("disk", "disk", "copy", "--name", f"nightly-connected-{v['n']}-boot", image, timeout=120)
+        stage.vx("disk", "wait", disk, timeout=300, as_json=False)
+        made = stage.make("machine", "machine", "create", "--name", f"nightly-connected-{v['n']}", "--on", HOME,
+                          "--cpus", "1", "--memory", "1G", "--net", f"eth0={net}",
+                          "--known-as", f"eth0=c{v['n']}.connected.test", "--command", "sleep", "--command",
+                          "infinity", disk, timeout=180)
+        machines[v["n"]] = made
+    addresses = {}
+    for n, machine in machines.items():
+        until = time.monotonic() + 300
+        while time.monotonic() < until:
+            ok, got, _ = stage.vx("machine", "get", machine, timeout=60)
+            net = next((d for d in (got.get("shape", {}).get("devices", []) if isinstance(got, dict) else [])
+                        if d.get("kind") == "net"), {})
+            if ok and got.get("phase") == "running" and got.get("on") == HOME and net.get("address"):
+                addresses[n] = net["address"]
+                break
+            time.sleep(3)
+        else:
+            raise nightly.Failed(f"machine {n} does not run on {HOME} within 300 s")
+    stage.say("machines: " + ", ".join(f"{n} at {a}" for n, a in addresses.items()))
+
+    for v in vpcs:
+        n, other = v["n"], next(w for w in vpcs if w["n"] != v["n"])
+        machine = machines[n]
+        ok, out, _ = stage.inside(machine, f"ping -c 3 -W 1 {v['host']}", timeout=60)
+        stage.check(f"machine {n} pings its VPC's host", ok and " 0% packet loss" in out, out.strip()[-160:])
+        for how in ("udp", "tcp"):
+            said = probe(stage, machine, "question", v["host"], 7777, how, f"c{n}-{how}")
+            stage.check(f"machine {n} is answered by its VPC's host over {how.upper()}", said == "answered yes", said)
+        status, out = from_host(lab["id"], n, f"ping -c 3 -W 1 {addresses[n]}")
+        stage.check(f"VPC {n}'s host pings machine {n}", status == 0 and " 0% packet loss" in out, out.strip()[-160:])
+        ok, out, _ = stage.inside(machine, f"ping -c 2 -W 1 {other['host']}", timeout=60)
+        stage.check(f"machine {n} does not reach the other VPC's host", " 100% packet loss" in out, out.strip()[-160:])
+        said = probe(stage, machine, "question", other["host"], 7777, "udp", f"c{n}-across")
+        stage.check(f"machine {n} is not answered by the other VPC's host", said == "answered no", said)
+        status, out = from_host(lab["id"], other["n"], f"ping -c 2 -W 1 {addresses[n]}")
+        stage.check(f"the other VPC's host does not reach machine {n}", " 100% packet loss" in out, out.strip()[-160:])
+
+    first = machines[vpcs[0]["n"]]
+    ok, conf, _ = stage.inside(first, "awk '/^nameserver/ { print $2; exit }' /etc/resolv.conf", timeout=30)
+    resolver = conf.strip()
+    before = probe(stage, first, "udp-errors")
+    said = probe(stage, first, "asks", resolver, f"c{vpcs[0]['n']}.connected.test", QUESTIONS, timeout=QUESTIONS + 60)
+    after = probe(stage, first, "udp-errors")
+    stage.check("a connected machine's own name is answered over UDP, every time",
+                said == f"answered {QUESTIONS} of {QUESTIONS}", said)
+    stage.check("the connected machine's kernel counts no answer of a wrong checksum",
+                before == after and before.isdigit(), f"Udp InCsumErrors {before} then {after}")
+    ok, listed, _ = stage.vx("zone", "list", timeout=60)
+    zones = listed.get("zones", []) if ok and isinstance(listed, dict) else []
+    zone = next((z.get("id") for z in zones if z.get("domain") == ZONE), None)
+    if zone:
+        big = f"nightly-{re.sub(r'[^a-z0-9-]+', '-', stage.run.lower())[:30]}-c.{ZONE}"
+        record = [(f"{n:02d}-" + "abcdefghijklmnopqrstuvwxyz" * (TXT_SIZE // 26 + 1))[:TXT_SIZE]
+                  for n in range(TXT_COUNT)]
+        set_ok, set_said, _ = stage.vx("zone", "set", zone, big, "txt", *record, timeout=120)
+        try:
+            said = probe(stage, first, "tcp-txt", resolver, big, TXT_COUNT, TXT_SIZE) if set_ok else f"not set: {set_said}"
+            stage.check("a connected machine reads a TXT answer larger than the MTU whole over TCP",
+                        said.startswith("whole yes"), said)
+        finally:
+            stage.vx("zone", "unset", zone, big, "txt", timeout=120)
+    else:
+        stage.check("a connected machine reads a TXT answer larger than the MTU whole over TCP", False,
+                    f"no zone {ZONE} to set a record in")
+
+    other_worker = next(w for w in nightly.WORKERS if w != HOME)
+    pinging = {}
+
+    seconds = 150
+
+    def ping_through():
+        _, out = from_host(lab["id"], vpcs[0]["n"], f"ping -D -i 0.1 -W 1 -w {seconds} {addresses[vpcs[0]['n']]}",
+                           timeout=seconds + 30)
+        pinging["out"] = out
+
+    watcher = threading.Thread(target=ping_through, daemon=True)
+    watcher.start()
+    time.sleep(3)
+    moved = 0
+    for to in (other_worker, HOME):
+        ok, got, seconds = stage.vx("machine", "move", first, "--to", to, "--wait", timeout=300)
+        there_ok, there, _ = stage.vx("machine", "get", first, timeout=60)
+        on = there.get("on") if isinstance(there, dict) else None
+        stage.check(f"machine 1 moves live to {to}", ok and on == to, f"on {on} after {seconds:.1f} s: {str(got)[:200]}")
+        moved += 1 if ok and on == to else 0
+        time.sleep(5)
+    stage.figure("moves", moved, "", "higher")
+    watcher.join(timeout=seconds + 60)
+    lines = pinging.get("out", "").splitlines()
+    stage.write("move-ping.txt", "\n".join(lines) + "\n")
+    gap, lost = gaps(lines)
+    stage.figure("move_longest_gap_ms", gap, "ms", "lower")
+    stage.figure("move_pings_lost", lost, "", "lower")
+    stage.check("VPC 1's host is answered through both moves, no gap over the most",
+                gap is not None and gap <= GAP_MS, f"longest gap {gap} ms (most {GAP_MS:.0f} ms), {lost} lost")
+    stage.notes.append(f"Lab {lab['id']}: two connected networks (VNI {vpcs[0]['vni']} and {vpcs[1]['vni']}), a "
+                       f"machine on each on {HOME}; machine 1 moved to {other_worker} and back.")
+    return None
+
+
+if __name__ == "__main__":
+    nightly.main("connected", 300, body)

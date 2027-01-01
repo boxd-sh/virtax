@@ -1,0 +1,113 @@
+#!/bin/bash
+# Tests worker/try/nightly/connected on this computer, against no host: its look at the lab run by a stand-in ssh
+# here against stand-ins of ip, sudo and vtysh that answer as staging's lab host answered (lab582373, 1 Jan 2027);
+# the lab read from it (two VPCs, their VNIs, route targets, hosts, gateways, sessions up); a lab with a leaf's
+# sessions down, and no lab at all, each ending the stage as one that could not run (exit 2, BROKEN in its notes,
+# nothing made); the machines' range a /26 clear of the VPC's gateway and host; and the ping's longest gap and
+# losses read from `ping -D`.
+#
+#   worker/try/nightly/connected-test
+set -uo pipefail
+stage=$(cd "$(dirname "$0")" && pwd)
+here=$(mktemp -d)
+trap '[ -n "${KEEP:-}" ] || rm -rf "$here"' EXIT
+mkdir -p "$here/bin" "$here/run"
+chmod 700 "$here/run"
+
+cat >"$here/bin/ssh" <<'SSH'
+#!/bin/bash
+for command; do :; done
+case "$command" in
+*virtax-control*) exit 0 ;;
+esac
+echo "$command" >>"$STAND/ssh.log"
+exec bash -c "$command"
+SSH
+cat >"$here/bin/sudo" <<'SUDO'
+#!/bin/bash
+[ "$1" = -n ] && shift
+exec "$@"
+SUDO
+cat >"$here/bin/ip" <<'IP'
+#!/bin/bash
+case "$*" in
+"netns list") [ -e "$STAND/mark-nolab" ] || printf 'lab582373-vpc2\nlab582373-vpc1\nlab582373-l2 (id: 6)\nlab582373-l1 (id: 5)\n' ;;
+"-n lab582373-vpc1 -br -4 addr show eth0") echo "eth0@if8         UP             10.80.1.10/24" ;;
+"-n lab582373-vpc2 -br -4 addr show eth0") echo "eth0@if8         UP             10.80.2.10/24" ;;
+"-n lab582373-vpc1 route") printf 'default via 10.80.1.1 dev eth0 \n10.80.1.0/24 dev eth0 proto kernel scope link src 10.80.1.10\n' ;;
+"-n lab582373-vpc2 route") printf 'default via 10.80.2.1 dev eth0 \n' ;;
+*) echo "the stand-in ip does not know: $*" >&2; exit 1 ;;
+esac
+IP
+cat >"$here/bin/vtysh" <<'VTYSH'
+#!/bin/bash
+leaf=$2 n=${2##*-l}
+case "$4" in
+"show running-config") printf 'vrf vpc%s\n vni 500%s\nexit-vrf\nrouter bgp 6520%s vrf vpc%s\n  route-target import 65100:500%s\n  route-target export 65100:500%s\n' "$n" "$n" "$n" "$n" "$n" "$n" ;;
+"show bgp l2vpn evpn summary")
+    echo "Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down State/PfxRcd   PfxSnt Desc"
+    echo "w0              4      65011    445143    445613        0    0    0 07:25:11            0        1 N/A"
+    if [ -e "$STAND/mark-down" ] && [ "$leaf" = lab582373-l2 ]; then
+        echo "w1              4      65012    446223    446707        0    0    0 00:00:12       Active        0 N/A"
+    else
+        echo "w1              4      65012    446223    446707        0    0    0 00:02:46            0        1 N/A"
+    fi
+    echo "Total number of neighbors 2" ;;
+esac
+VTYSH
+chmod +x "$here/bin"/*
+
+failed=0
+expect() { if [ "$2" = 0 ]; then echo "ok: $1"; else echo "FAILED: $1${3:+: $3}"; failed=1; fi; }
+holds() { if "$@" >/dev/null; then echo 0; else echo 1; fi; }
+none_of() { if grep -q "$1" "$2" 2>/dev/null; then echo 1; else echo 0; fi; }
+
+said=$(PATH="$here/bin:$PATH" STAND=$here XDG_RUNTIME_DIR=$here/run python3 - "$stage" <<'PY'
+import importlib.machinery, importlib.util, subprocess, sys
+loader = importlib.machinery.SourceFileLoader("connected", f"{sys.argv[1]}/connected")
+spec = importlib.util.spec_from_loader("connected", loader)
+c = importlib.util.module_from_spec(spec)
+loader.exec_module(c)
+out = subprocess.run(["bash", "-c", c.LOOK], capture_output=True, text=True).stdout
+lab = c.looked(out)
+print("lab", lab["id"], len(lab["vpcs"]))
+for v in lab["vpcs"]:
+    print("vpc", v["n"], v["vni"], v["rt"], v["host"], v["prefix"], v["gateway"], v["up"])
+print("range", c.range_in("10.80.1.0/24", "10.80.1.10", "10.80.1.1"), c.range_in("10.80.2.0/24", "10.80.2.250", "10.80.2.1"))
+lines = ["PING 10.80.1.70 (10.80.1.70) 56(84) bytes of data."] + [
+    f"[1767232800.{t:06d}] 64 bytes from 10.80.1.70: icmp_seq={s} ttl=63 time=0.5 ms"
+    for s, t in ((1, 0), (2, 100000), (3, 200000), (9, 900000))] + [
+    "9 packets transmitted, 4 received, 55% packet loss, time 900ms"]
+gap, lost = c.gaps(lines)
+print("gaps", round(gap), lost)
+print("none", c.gaps(["9 packets transmitted, 0 received, 100% packet loss"]))
+print("nolab", c.looked("nolab\n"))
+PY
+)
+expect "the lab's id and its two VPCs are read" "$(holds grep -qx 'lab lab582373 2' <<<"$said")" "$said"
+expect "VPC 1: its VNI, route target, host, block, gateway and sessions" "$(holds grep -qx 'vpc 1 5001 65100:5001 10.80.1.10 10.80.1.0/24 10.80.1.1 2' <<<"$said")" "$said"
+expect "VPC 2 the same" "$(holds grep -qx 'vpc 2 5002 65100:5002 10.80.2.10 10.80.2.0/24 10.80.2.1 2' <<<"$said")" "$said"
+expect "the machines' range is a /26 clear of the gateway and the host" "$(holds grep -qx 'range 10.80.1.192/26 10.80.2.128/26' <<<"$said")" "$said"
+expect "the longest gap and the pings lost are read from ping -D" "$(holds grep -qx 'gaps 700 5' <<<"$said")" "$said"
+expect "no answer at all: no gap, every ping lost" "$(holds grep -qx 'none (None, 9)' <<<"$said")" "$said"
+expect "no lab is read as none" "$(holds grep -qx 'nolab None' <<<"$said")" "$said"
+
+run_stage() { # NAME
+    rm -f "$here/ssh.log"
+    PATH="$here/bin:$PATH" STAND=$here XDG_RUNTIME_DIR=$here/run "$stage/connected" --out "$here/out-$1" --budget 600 --run "$1" >"$here/$1.log" 2>&1
+}
+touch "$here/mark-nolab"
+run_stage nolab
+status=$?
+expect "no lab: the stage says it could not run (exit 2)" "$(holds [ "$status" = 2 ])" "exit $status"
+expect "no lab: BROKEN in its notes, and its check says why" "$(holds jq -e '(.notes | test("BROKEN")) and (.checks[] | select(.name == "the lab fabric is there to judge by" and (.ok | not) and (.detail | test("no lab fabric"))))' "$here/out-nolab/result.json")" "$(cat "$here/out-nolab/result.json" 2>/dev/null)"
+expect "no lab: nothing is made (no vx call but the build's)" "$(none_of virtax-env "$here/ssh.log")" "$(cat "$here/ssh.log")"
+rm -f "$here/mark-nolab"
+touch "$here/mark-down"
+run_stage down
+status=$?
+expect "a leaf's session to a worker down: it could not run, saying which" "$(holds [ "$status" = 2 ])" "exit $status"
+expect "and its check names the leaf" "$(holds jq -e '.checks[] | select(.detail | test("leaf 2: 1 of 2"))' "$here/out-down/result.json")" "$(cat "$here/out-down/result.json" 2>/dev/null)"
+expect "and nothing is made" "$(none_of virtax-env "$here/ssh.log")" "$(cat "$here/ssh.log")"
+
+if [ $failed = 0 ]; then echo PASS; else echo FAIL; exit 1; fi
