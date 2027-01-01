@@ -4406,6 +4406,20 @@ enum Holding {
 /// Shows the blocks of machine `id` its vmm cannot get back from the storage
 /// server as the machine's trouble: an error when they change, and its
 /// waiting reason for as long as they are lost.
+/// What is said, by the rule for lines a machine can cause at will, of
+/// machine `id`'s `line` now: the count is kept per machine and per line,
+/// for as long as the worker runs.
+fn said_of(id: &MachineId, line: &'static str) -> virtax_program::restarts::Said {
+    static SAID: std::sync::Mutex<
+        BTreeMap<(MachineId, &'static str), virtax_program::restarts::Restarts>,
+    > = std::sync::Mutex::new(BTreeMap::new());
+    SAID.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry((id.clone(), line))
+        .or_default()
+        .seen(std::time::Instant::now(), 1)
+}
+
 fn say_lost(id: &MachineId, lost: &[String]) {
     if lost.is_empty() {
         waiting::over(id, waiting::Source::Lost);
@@ -4418,7 +4432,14 @@ fn say_lost(id: &MachineId, lost: &[String]) {
         if lost.len() == 1 { "it" } else { "them" },
     );
     if waiting::reason(id, waiting::Source::Lost).as_deref() != Some(why.as_str()) {
-        tracing::error!(%id, ?lost, "{why}");
+        use virtax_program::restarts::Said;
+        match said_of(id, "lost") {
+            Said::Each { untold } => tracing::error!(%id, ?lost, untold, "{why}"),
+            Said::Since { restarts, over } => {
+                tracing::error!(%id, ?lost, repeated = restarts, over_s = over.as_secs(), "{why}");
+            }
+            Said::Nothing => {}
+        }
     }
     waiting::says(id, waiting::Source::Lost, why);
 }
@@ -4464,7 +4485,14 @@ fn say_reset(id: &MachineId, reset: &[String]) {
         if reset.len() == 1 { "it" } else { "they" },
     );
     if waiting::reason(id, waiting::Source::Reset).as_deref() != Some(why.as_str()) {
-        tracing::warn!(%id, ?reset, "{why}");
+        use virtax_program::restarts::Said;
+        match said_of(id, "reset") {
+            Said::Each { untold } => tracing::warn!(%id, ?reset, untold, "{why}"),
+            Said::Since { restarts, over } => {
+                tracing::warn!(%id, ?reset, repeated = restarts, over_s = over.as_secs(), "{why}");
+            }
+            Said::Nothing => {}
+        }
     }
     waiting::says(id, waiting::Source::Reset, why);
 }

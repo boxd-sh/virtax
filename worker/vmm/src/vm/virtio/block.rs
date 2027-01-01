@@ -188,7 +188,7 @@ struct Serving {
 impl Serving {
     fn run(mut self) -> Queue {
         if let Err(error) = self.serve() {
-            tracing::warn!(%error, "a block queue failed");
+            virtax_program::sparingly!(warn, %error, "a block queue failed");
         }
         loop {
             let mut polled = [
@@ -217,7 +217,7 @@ impl Serving {
             if polled[0].revents != 0 {
                 let _ = self.active.kick.read();
                 if let Err(error) = self.serve() {
-                    tracing::warn!(%error, "a block queue failed");
+                    virtax_program::sparingly!(warn, %error, "a block queue failed");
                     break;
                 }
             }

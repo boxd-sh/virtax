@@ -640,7 +640,7 @@ impl Transport {
             if self.started_again {
                 return;
             }
-            tracing::warn!(device = %self.label.name, taken_back = format!("{taken_back:#x}"), "a driver takes back a status bit of a device it did not reset since it started it: the device needs a reset");
+            virtax_program::sparingly!(warn, device = %self.label.name, taken_back = format!("{taken_back:#x}"), "a driver takes back a status bit of a device it did not reset since it started it: the device needs a reset");
             self.started_again = true;
             self.unjoined = false;
             self.held = None;
@@ -662,7 +662,7 @@ impl Transport {
             // DRIVER_OK again without a reset is told the device needs one,
             // and what served it ends once the PCI root's lock is let go.
             // Nothing is started beside it: the reset starts it afresh.
-            tracing::warn!(device = %self.label.name, "a driver starts a device it did not reset since it last started it: the device needs a reset");
+            virtax_program::sparingly!(warn, device = %self.label.name, "a driver starts a device it did not reset since it last started it: the device needs a reset");
             self.status |= NEEDS_RESET;
             self.started_again = true;
             let ended = self.backend.reset();
@@ -674,7 +674,7 @@ impl Transport {
             // A driver that asked for what the device does not offer, or
             // never had FEATURES_OK, starts nothing: the device runs only
             // with what it offers.
-            tracing::warn!(device = %self.label.name, features = format!("{:#x}", self.driver_features & !self.backend.features()), "a driver starts a device whose features it did not settle: the device needs a reset");
+            virtax_program::sparingly!(warn, device = %self.label.name, features = format!("{:#x}", self.driver_features & !self.backend.features()), "a driver starts a device whose features it did not settle: the device needs a reset");
             self.begun = true;
             self.status |= NEEDS_RESET;
             self.config_changed();
@@ -683,12 +683,12 @@ impl Transport {
         match self.start(Activated::ByDriver, &[]) {
             Ok(()) => {}
             Err(Unstarted::Queues(error)) => {
-                tracing::warn!(error = format!("{error:#}"), device = %self.label.name, "a device cannot start on the queues its driver set");
+                virtax_program::sparingly!(warn, error = format!("{error:#}"), device = %self.label.name, "a device cannot start on the queues its driver set");
                 self.unusable = true;
                 self.status |= NEEDS_RESET;
             }
             Err(Unstarted::Backend(error)) => {
-                tracing::error!(error = format!("{error:#}"), device = %self.label.name, "the host cannot start a device");
+                virtax_program::sparingly!(error, error = format!("{error:#}"), device = %self.label.name, "the host cannot start a device");
                 self.status |= NEEDS_RESET;
                 // A block's storage server may be out of reach for a while,
                 // as while it starts again: the block is started as its
@@ -921,7 +921,7 @@ impl Transport {
                 tracing::info!(device = %self.label.name, "a block its driver could not start is started, its storage server back");
             }
             Err(Unstarted::Queues(error)) => {
-                tracing::warn!(error = format!("{error:#}"), device = %self.label.name, "a device cannot start on the queues its driver set");
+                virtax_program::sparingly!(warn, error = format!("{error:#}"), device = %self.label.name, "a device cannot start on the queues its driver set");
                 self.unjoined = false;
                 self.unusable = true;
                 self.status |= NEEDS_RESET;

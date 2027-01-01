@@ -308,7 +308,7 @@ impl Root {
             saved::Kind::Block => match self.boot.as_deref() {
                 Some(boot) => boot == label.name,
                 None => {
-                    tracing::warn!(slot, device = %label.shown(), "the PCI root was never told the machine's boot block: the block is taken for one that comes and goes");
+                    virtax_program::sparingly!(warn, slot, device = %label.shown(), "the PCI root was never told the machine's boot block: the block is taken for one that comes and goes");
                     false
                 }
             },
@@ -326,7 +326,7 @@ impl Root {
     /// one the machine never lets go of, when it stays.
     pub fn ejected(&mut self, slot: usize) -> Option<Box<dyn Function>> {
         if let Some(label) = self.kept(slot) {
-            tracing::warn!(
+            virtax_program::sparingly!(warn,
                 slot,
                 device = %label.shown(),
                 "the machine ejected a device it is never without: it stays"
@@ -337,7 +337,8 @@ impl Root {
             0 => self.remove(slot),
             _ => {
                 self.owed &= !slot_bit(slot);
-                tracing::info!(
+                virtax_program::sparingly!(
+                    info,
                     slot,
                     "the machine let go late of a device taken away: its slot is free again"
                 );
@@ -1050,6 +1051,58 @@ mod tests {
         before.restore_owing(&state.devices, &[]).unwrap();
         assert!(before.owed().is_empty());
         assert_eq!(before.free(), Some(1));
+    }
+
+    #[derive(Clone, Default)]
+    struct Kept(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Kept {
+        type Writer = Kept;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// A machine that ejects a device it is never without a thousand times
+    /// keeps it, and has it said a bounded number of times.
+    #[test]
+    fn a_thousand_ejects_of_a_device_the_machine_is_never_without_write_a_bounded_number_of_lines()
+    {
+        let kept = Kept::default();
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(kept.clone())
+                .finish(),
+        );
+        let _not_alone = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let mut root = Root::new();
+        assert!(root.place(2, Fake::boxed(saved::Kind::Vsock, "vsock")));
+        for _ in 0..1000 {
+            assert!(root.ejected(2).is_none(), "it stays");
+        }
+        let lines = String::from_utf8(kept.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("the machine ejected a device it is never without"))
+            .count();
+        assert!(
+            (1..=virtax_program::restarts::EACH as usize + 1).contains(&lines),
+            "written {lines} times for 1000"
+        );
     }
 
     #[test]

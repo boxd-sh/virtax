@@ -1726,3 +1726,98 @@ fn a_status_written_again_as_it_is_while_a_block_offers_nothing_takes_nothing_ba
     );
     assert!(device.running(), "it is served on");
 }
+
+/// What a test's logs write at info and above, kept to be read.
+#[derive(Clone, Default)]
+struct Kept(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Kept {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Kept {
+    type Writer = Kept;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+impl Kept {
+    fn lines_with(&self, said: &str) -> usize {
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(said))
+            .count()
+    }
+}
+
+/// A driver that resets its device and starts it wrong again and again, a
+/// thousand times each of four ways, has each line said a bounded number of times:
+/// ten, and then how many more at most once a minute.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_driver_starting_its_device_wrong_a_thousand_times_writes_a_bounded_number_of_lines() {
+    const TIMES: usize = 1000;
+    let kept = Kept::default();
+    let _logs = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(kept.clone())
+            .finish(),
+    );
+    let _not_alone = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let ok = u64::from(ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
+    let activated = Arc::new(AtomicUsize::new(0));
+    let failing = Arc::new(AtomicBool::new(false));
+    let label = Label {
+        kind: saved::Kind::Block,
+        name: String::from("root"),
+    };
+    let mut device = transport_of(label.clone(), &activated, &failing, memory());
+    for _ in 0..TIMES {
+        started(&mut device, 0x1000);
+        device.write_common(0x14, u64::from(ACKNOWLEDGE | DRIVER));
+        device.write_common(0x14, 0);
+    }
+    for _ in 0..TIMES {
+        device.write_common(0x14, u64::from(ACKNOWLEDGE | DRIVER));
+        device.write_common(0x08, 1);
+        device.write_common(0x0c, 0xffff_ffff);
+        device.write_common(0x14, u64::from(ACKNOWLEDGE | DRIVER | FEATURES_OK));
+        device.write_common(0x14, ok);
+        device.write_common(0x14, 0);
+    }
+    for _ in 0..TIMES {
+        started(&mut device, MEMORY * 4);
+        device.write_common(0x14, 0);
+    }
+    failing.store(true, Ordering::SeqCst);
+    for _ in 0..TIMES {
+        started(&mut device, 0x1000);
+        device.write_common(0x14, 0);
+    }
+    // "a driver starts a device it did not reset since it last started it"
+    // is met only by a device begun from a state, once a restore.
+    for said in [
+        "a driver takes back a status bit of a device it did not reset",
+        "a driver starts a device whose features it did not settle",
+        "a device cannot start on the queues its driver set",
+        "the host cannot start a device",
+    ] {
+        let lines = kept.lines_with(said);
+        assert!(
+            (1..=virtax_program::restarts::EACH as usize + 1).contains(&lines),
+            "{said:?} was written {lines} times for {TIMES}"
+        );
+    }
+}

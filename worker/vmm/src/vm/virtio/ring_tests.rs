@@ -2,7 +2,7 @@ use virtio_queue::QueueT;
 use virtio_queue::mock::MockSplitQueue;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
-use super::reachable;
+use super::{reachable, wrong};
 
 #[test]
 fn a_ring_that_says_more_requests_wait_than_it_holds_is_broken_until_set_up_again() {
@@ -175,4 +175,67 @@ fn a_pass_takes_at_most_its_queue_s_places_and_none_once_told_to_stop() {
         "a pass told to stop takes no more"
     );
     assert!(!pass.spent(), "a pass that stops has not spent its budget");
+}
+
+#[derive(Clone, Default)]
+struct Kept(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Kept {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Kept {
+    type Writer = Kept;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// A driver that breaks its queue's ring and sets the queue up again, a
+/// thousand times each way, has each line said a bounded number of times.
+#[test]
+fn a_ring_broken_and_set_up_again_a_thousand_times_writes_a_bounded_number_of_lines() {
+    let kept = Kept::default();
+    let _logs = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(kept.clone())
+            .finish(),
+    );
+    let _not_alone = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+    let mock = MockSplitQueue::new(&memory, 16);
+    let mut queue = mock.create_queue::<virtio_queue::Queue>().unwrap();
+    for _ in 0..1000 {
+        memory
+            .write_obj(16u16 + 7, GuestAddress(mock.avail_addr().0 + 2))
+            .unwrap();
+        assert!(!reachable(&mut queue, &memory));
+        queue.set_ready(true);
+        wrong(
+            &mut queue,
+            "a request links more parts than the queue has places",
+        );
+        queue.set_ready(true);
+    }
+    let logged = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+    for said in [
+        "a queue's ring says more requests wait than it holds",
+        "a queue's ring cannot be followed",
+    ] {
+        let lines = logged.lines().filter(|line| line.contains(said)).count();
+        assert!(
+            (1..=virtax_program::restarts::EACH as usize + 1).contains(&lines),
+            "{said:?} written {lines} times for 1000"
+        );
+    }
 }
