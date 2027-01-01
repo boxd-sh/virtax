@@ -373,6 +373,10 @@ impl Index {
             since.keys::<Makings>().is_whole(),
             since.keys::<Disks>().is_whole(),
             since.keys::<Members>().is_whole(),
+            since
+                .keys::<virtax_cluster::state::Replacements>()
+                .is_whole(),
+            since.keys::<virtax_cluster::state::Mergings>().is_whole(),
             !since.keys::<SecretStores>().is_empty(),
         ]
         .into_iter()

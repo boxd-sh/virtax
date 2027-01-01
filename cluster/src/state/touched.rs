@@ -110,6 +110,15 @@ impl Touched {
         touched
     }
 
+    /// `K` alone taken in whole, as a state that put `K`'s rows in place
+    /// of all it held would note it: for the tests of what follows a take.
+    #[cfg(any(test, feature = "from-rest"))]
+    pub fn taken_in_whole<K: Registered>() -> Self {
+        let mut touched = Self::default();
+        touched.whole::<K>();
+        touched
+    }
+
     pub(super) fn whole<K: Registered>(&mut self) {
         *K::touched_mut(self) = Some(Rows::Whole);
     }
