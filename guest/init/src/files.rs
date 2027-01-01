@@ -284,15 +284,26 @@ impl virtax_init_proto::files::files_server::Files for Files {
                 let held = std::sync::Arc::clone(&file);
                 let offset = piece.offset;
                 let length = usize::try_from(piece.length.min(MOST_PIECE)).unwrap_or(0);
-                let read =
-                    tokio::task::spawn_blocking(move || ops::piece_of(&held, offset, length)).await;
-                let answer = match read {
-                    Ok(Ok(bytes)) => Ok(Opened {
+                // On a thread of its own, as every other file operation is:
+                // a read of a file on a mount that hangs holds that thread
+                // alone, never one of the runtime's blocking threads, which
+                // the tunnels and the execs share (public 3266).
+                let (read, reading) = tokio::sync::oneshot::channel();
+                let spawned = std::thread::Builder::new()
+                    .name("virtax-files".to_owned())
+                    .spawn(move || {
+                        let _ = read.send(ops::piece_of(&held, offset, length));
+                    });
+                let read = match spawned {
+                    Ok(_) => reading
+                        .await
+                        .map_err(|_| std::io::Error::other("the read ended")),
+                    Err(error) => Err(error),
+                };
+                let answer = match read.and_then(|read| read) {
+                    Ok(bytes) => Ok(Opened {
                         opened: Some(opened::Opened::Piece(PieceRead { offset, bytes })),
                     }),
-                    Ok(Err(error)) => Err(Status::internal(format!(
-                        "the opened file cannot be read: {error}"
-                    ))),
                     Err(error) => Err(Status::internal(format!(
                         "the opened file cannot be read: {error}"
                     ))),

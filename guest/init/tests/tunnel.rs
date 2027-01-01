@@ -13,6 +13,70 @@ use virtax_init_proto::init::{
     TunnelRequest, place,
 };
 
+/// A port held for one test: no other test, of this run or of another beside
+/// it, is given it while it is held. Its number is claimed by an abstract
+/// socket named for it, which one process alone can have, and is below the
+/// kernel's ephemeral range, so no bind to port 0 and no outgoing connection
+/// is given it either. It was free on 127.0.0.1 and on ::1 when claimed.
+struct Claimed {
+    port: u16,
+    _name: std::os::unix::net::UnixListener,
+}
+
+fn claimed() -> Claimed {
+    use std::os::linux::net::SocketAddrExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let ephemeral = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .expect("the kernel's ephemeral range");
+    let first: u16 = ephemeral
+        .split_whitespace()
+        .next()
+        .and_then(|port| port.parse().ok())
+        .expect("its first port");
+    let low = first / 2;
+    let span = u32::from(first - low);
+    let from = std::process::id();
+    for _ in 0..span {
+        let next = from.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % span;
+        let port = low + u16::try_from(next).expect("within the span");
+        let name = std::os::unix::net::SocketAddr::from_abstract_name(format!(
+            "virtax-init-tests-port-{port}"
+        ))
+        .expect("an abstract name");
+        let Ok(claim) = std::os::unix::net::UnixListener::bind_addr(&name) else {
+            continue;
+        };
+        if free_on(std::net::Ipv4Addr::LOCALHOST.into(), port)
+            && free_on(std::net::Ipv6Addr::LOCALHOST.into(), port)
+        {
+            return Claimed { port, _name: claim };
+        }
+    }
+    panic!("no port below the ephemeral range is free")
+}
+
+/// Whether a listen could take `port` on `address`: bound as init binds,
+/// with addresses reused, and never listened on, so a copy of it a fork
+/// beside it holds for a moment keeps nothing from the listen that follows.
+fn free_on(address: std::net::IpAddr, port: u16) -> bool {
+    use nix::sys::socket::{
+        AddressFamily, SockFlag, SockType, SockaddrStorage, bind, setsockopt, socket, sockopt,
+    };
+    let family = match address {
+        std::net::IpAddr::V4(_) => AddressFamily::Inet,
+        std::net::IpAddr::V6(_) => AddressFamily::Inet6,
+    };
+    let checked = socket(family, SockType::Stream, SockFlag::SOCK_CLOEXEC, None)
+        .expect("a socket to check the port with");
+    setsockopt(&checked, sockopt::ReuseAddr, &true).expect("addresses reused");
+    bind(
+        std::os::fd::AsRawFd::as_raw_fd(&checked),
+        &SockaddrStorage::from(std::net::SocketAddr::new(address, port)),
+    )
+    .is_ok()
+}
+
 fn to_port(port: u16) -> Place {
     Place {
         at: Some(place::At::Port(Port {
@@ -103,7 +167,8 @@ async fn shout<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(mut stre
 
 #[tokio::test]
 async fn a_tunnel_to_a_port_carries_bytes_both_ways_and_ends_when_the_peer_closes() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let claim = claimed();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", claim.port))
         .await
         .expect("a port to listen on");
     let port = listener.local_addr().expect("a bound port").port();
@@ -127,7 +192,8 @@ async fn a_tunnel_to_a_port_carries_bytes_both_ways_and_ends_when_the_peer_close
 #[tokio::test]
 async fn what_the_caller_sends_after_the_service_closed_its_sending_side_reaches_it() {
     const AFTER: usize = 1 << 20;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let claim = claimed();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", claim.port))
         .await
         .expect("a port to listen on");
     let port = listener.local_addr().expect("a bound port").port();
@@ -227,11 +293,8 @@ fn nothing_listens(status: &tonic::Status) {
 
 #[tokio::test]
 async fn a_tunnel_to_where_nothing_listens_is_nothing_listens() {
-    let free = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a port")
-        .local_addr()
-        .expect("a bound port")
-        .port();
+    let free_claim = claimed();
+    let free = free_claim.port;
     let directory = tempfile::tempdir().expect("a directory without a socket");
     let assets = assets();
     let (running, channel) = start(&assets).await;
@@ -294,13 +357,23 @@ async fn accept(
     Ok(came)
 }
 
-async fn answer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(mut stream: S) -> Vec<u8> {
+/// A client taken by an accept without halves: it reads what the caller
+/// sends before it ends its half, since the end of what it sends ends the
+/// tunnel and nothing of the caller's is carried after.
+async fn answer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut stream: S,
+    caller_sends: &'static [u8],
+) -> Vec<u8> {
     stream
         .write_all(b"from inside")
         .await
         .expect("the client writes");
+    let mut heard = vec![0; caller_sends.len()];
+    stream
+        .read_exact(&mut heard)
+        .await
+        .expect("the client hears the caller");
     stream.shutdown().await.expect("the client ends its half");
-    let mut heard = Vec::new();
     stream
         .read_to_end(&mut heard)
         .await
@@ -310,11 +383,8 @@ async fn answer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(mut str
 
 #[tokio::test]
 async fn a_listen_on_a_port_says_each_connection_and_accept_carries_it_both_ways() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a port")
-        .local_addr()
-        .expect("a bound port")
-        .port();
+    let claim = claimed();
+    let port = claim.port;
     let assets = assets();
     let (running, channel) = start(&assets).await;
     let mut said = InitClient::new(channel.clone())
@@ -329,7 +399,7 @@ async fn a_listen_on_a_port_says_each_connection_and_accept_carries_it_both_ways
         .await
         .expect("the listen takes connections");
     let from = client.local_addr().expect("a local address").to_string();
-    let client = tokio::spawn(answer(client));
+    let client = tokio::spawn(answer(client, b"from outside"));
     let arrived = said
         .message()
         .await
@@ -374,7 +444,7 @@ async fn a_listen_on_a_socket_takes_connections_and_removes_the_socket_when_it_e
     let client = tokio::net::UnixStream::connect(&path)
         .await
         .expect("the socket takes connections");
-    let client = tokio::spawn(answer(client));
+    let client = tokio::spawn(answer(client, b"hi"));
     let arrived = said
         .message()
         .await
@@ -399,7 +469,8 @@ async fn a_listen_on_a_socket_takes_connections_and_removes_the_socket_when_it_e
 
 #[tokio::test]
 async fn a_listen_where_something_listens_is_in_use() {
-    let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let claim = claimed();
+    let taken = std::net::TcpListener::bind(("127.0.0.1", claim.port)).expect("a port");
     let port = taken.local_addr().expect("a bound port").port();
     let assets = assets();
     let (running, channel) = start(&assets).await;
@@ -474,7 +545,7 @@ async fn a_socket_for_a_user_is_in_a_directory_made_for_it_that_is_theirs_alone_
     let client = tokio::net::UnixStream::connect(&path)
         .await
         .expect("the user reaches the socket");
-    let client = tokio::spawn(answer(client));
+    let client = tokio::spawn(answer(client, b"hi"));
     let arrived = said
         .message()
         .await
@@ -1130,11 +1201,8 @@ async fn a_socket_that_names_no_user_or_both_is_refused_and_nothing_is_made() {
             "{what}: nothing is made"
         );
     }
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a port")
-        .local_addr()
-        .expect("a bound port")
-        .port();
+    let claim = claimed();
+    let port = claim.port;
     InitClient::new(channel)
         .listen(ListenRequest {
             at: Some(to_port(port)),
@@ -1175,11 +1243,8 @@ async fn cuttable(assets: &common::Assets) -> (Channel, std::os::unix::net::Unix
 #[tokio::test]
 async fn what_the_caller_sends_after_an_accepted_peer_closed_its_sending_side_reaches_it() {
     const AFTER: usize = 1 << 20;
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a port")
-        .local_addr()
-        .expect("a bound port")
-        .port();
+    let claim = claimed();
+    let port = claim.port;
     let assets = assets();
     let (running, channel) = start(&assets).await;
     let mut said = InitClient::new(channel.clone())
@@ -1267,7 +1332,8 @@ async fn what_the_caller_sends_after_an_accepted_peer_closed_its_sending_side_re
 /// service has ended what it sends.
 #[tokio::test]
 async fn without_halves_a_tunnel_is_over_once_the_service_ends_what_it_sends() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let claim = claimed();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", claim.port))
         .await
         .expect("a port to listen on");
     let port = listener.local_addr().expect("a bound port").port();
@@ -1328,7 +1394,8 @@ async fn without_halves_a_tunnel_is_over_once_the_service_ends_what_it_sends() {
 /// connection reset, not closed cleanly.
 #[tokio::test]
 async fn a_tunnel_whose_caller_is_cut_resets_the_service_s_connection() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let claim = claimed();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", claim.port))
         .await
         .expect("a port to listen on");
     let port = listener.local_addr().expect("a bound port").port();
@@ -1371,7 +1438,8 @@ async fn a_tunnel_whose_caller_is_cut_resets_the_service_s_connection() {
 /// as well: the service sees its connection reset, never an end.
 #[tokio::test]
 async fn a_tunnel_whose_caller_says_a_cut_resets_the_service_s_connection() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let claim = claimed();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", claim.port))
         .await
         .expect("a port to listen on");
     let port = listener.local_addr().expect("a bound port").port();
@@ -1422,7 +1490,8 @@ async fn a_tunnel_whose_caller_says_a_cut_resets_the_service_s_connection() {
 /// fails, and the tunnel ends, whole) or ends its side.
 #[tokio::test]
 async fn a_tunnel_to_a_service_that_closed_whole_ends_once_the_caller_sends_again() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let claim = claimed();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", claim.port))
         .await
         .expect("a port to listen on");
     let port = listener.local_addr().expect("a bound port").port();
@@ -1484,7 +1553,8 @@ async fn a_tunnel_to_a_service_that_closed_whole_ends_once_the_caller_sends_agai
 /// the service before the service reads the end.
 #[tokio::test]
 async fn the_last_bytes_sent_with_a_callers_end_reach_the_service() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let claim = claimed();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", claim.port))
         .await
         .expect("a port to listen on");
     let port = listener.local_addr().expect("a bound port").port();
@@ -1545,11 +1615,8 @@ const WAITING_MOST: usize = 64;
 /// one more arriving waits outside init until one of them is taken.
 #[tokio::test]
 async fn a_listen_holds_its_most_connections_waiting_and_takes_one_more_once_one_is_taken() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a port")
-        .local_addr()
-        .expect("a bound port")
-        .port();
+    let claim = claimed();
+    let port = claim.port;
     let assets = assets();
     let (running, channel) = start(&assets).await;
     let mut said = InitClient::new(channel.clone())
@@ -1580,7 +1647,7 @@ async fn a_listen_holds_its_most_connections_waiting_and_takes_one_more_once_one
     let more = tokio::time::timeout(std::time::Duration::from_millis(500), said.message()).await;
     assert!(more.is_err(), "one more than the most is said: {more:?}");
     let taken = arrived.remove(0);
-    let client = tokio::spawn(answer(clients.remove(0)));
+    let client = tokio::spawn(answer(clients.remove(0), b"x"));
     let came = accept(channel.clone(), taken.connection, &[b"x"])
         .await
         .expect("the accept works");
@@ -1599,21 +1666,20 @@ const WAITING_IN_A_MACHINE: usize = 256;
 
 async fn listening_on(
     channel: &Channel,
-) -> (u16, tonic::Streaming<virtax_init_proto::init::ListenAnswer>) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a port")
-        .local_addr()
-        .expect("a bound port")
-        .port();
+) -> (
+    Claimed,
+    tonic::Streaming<virtax_init_proto::init::ListenAnswer>,
+) {
+    let claim = claimed();
     let said = InitClient::new(channel.clone())
         .listen(ListenRequest {
-            at: Some(to_port(port)),
+            at: Some(to_port(claim.port)),
             ..Default::default()
         })
         .await
         .expect("the listen works")
         .into_inner();
-    (port, said)
+    (claim, said)
 }
 
 /// All of a machine's listens hold no more connections waiting than the
@@ -1626,11 +1692,12 @@ async fn a_machine_s_listens_hold_its_most_connections_waiting_together() {
     let listens = WAITING_IN_A_MACHINE / WAITING_MOST;
     let mut clients = Vec::new();
     let mut arrived = Vec::new();
+    let mut claims = Vec::new();
     for _ in 0..listens {
-        let (port, mut said) = listening_on(&channel).await;
+        let (claim, mut said) = listening_on(&channel).await;
         for _ in 0..WAITING_MOST {
             clients.push(
-                tokio::net::TcpStream::connect(("127.0.0.1", port))
+                tokio::net::TcpStream::connect(("127.0.0.1", claim.port))
                     .await
                     .expect("the connection is queued"),
             );
@@ -1643,9 +1710,10 @@ async fn a_machine_s_listens_hold_its_most_connections_waiting_together() {
                     .expect("a connection"),
             );
         }
+        claims.push(claim);
     }
-    let (port, mut said) = listening_on(&channel).await;
-    let outside = tokio::net::TcpStream::connect(("127.0.0.1", port))
+    let (claim, mut said) = listening_on(&channel).await;
+    let outside = tokio::net::TcpStream::connect(("127.0.0.1", claim.port))
         .await
         .expect("the connection is queued");
     let more = tokio::time::timeout(std::time::Duration::from_millis(500), said.message()).await;
@@ -1654,7 +1722,7 @@ async fn a_machine_s_listens_hold_its_most_connections_waiting_together() {
         "one more than the machine's most is said: {more:?}"
     );
     let taken = arrived.remove(0);
-    let client = tokio::spawn(answer(clients.remove(0)));
+    let client = tokio::spawn(answer(clients.remove(0), b"x"));
     let came = accept(channel.clone(), taken.connection, &[b"x"])
         .await
         .expect("the accept works");
@@ -1664,7 +1732,7 @@ async fn a_machine_s_listens_hold_its_most_connections_waiting_together() {
         .await
         .expect("the listen says connections")
         .expect("the one that waited outside is said once one is taken");
-    drop((outside, clients, running));
+    drop((outside, clients, running, claims, claim));
 }
 
 /// With no address, the machine's own loopback is 127.0.0.1 and then ::1: a
@@ -1672,7 +1740,8 @@ async fn a_machine_s_listens_hold_its_most_connections_waiting_together() {
 /// reached as one on 127.0.0.1 is.
 #[tokio::test]
 async fn a_tunnel_with_no_address_reaches_what_listens_on_the_ipv6_loopback_alone() {
-    let listener = tokio::net::TcpListener::bind("[::1]:0")
+    let claim = claimed();
+    let listener = tokio::net::TcpListener::bind(("::1", claim.port))
         .await
         .expect("a port on ::1 to listen on");
     let port = listener.local_addr().expect("a bound port").port();
@@ -1687,15 +1756,448 @@ async fn a_tunnel_with_no_address_reaches_what_listens_on_the_ipv6_loopback_alon
         .expect("the tunnel reaches ::1");
     assert_eq!(came, b"HELLO");
     peer.await.expect("the peer ends");
-    let free = std::net::TcpListener::bind("[::1]:0")
-        .expect("a port")
-        .local_addr()
-        .expect("a bound port")
-        .port();
+    let free_claim = claimed();
+    let free = free_claim.port;
     nothing_listens(
         &tunnel(channel, to_port(free), &[])
             .await
             .expect_err("nothing listens on either"),
     );
+    drop(running);
+}
+
+/// A mount that never answers, let go when dropped, a test's panic too: its
+/// /dev/fuse closed (what waits on it fails) and the mount detached.
+struct Hung(Option<std::os::fd::OwnedFd>, std::path::PathBuf);
+
+impl Drop for Hung {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        let _ = nix::mount::umount2(&self.1, nix::mount::MntFlags::MNT_DETACH);
+    }
+}
+
+/// A mount at `at` that never answers: a FUSE file system whose /dev/fuse
+/// nobody reads, so that every lookup on it waits.
+fn hung_mount(at: &std::path::Path) -> Hung {
+    use std::os::fd::AsRawFd;
+    let fuse = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/fuse")
+        .expect("/dev/fuse");
+    let options = format!(
+        "fd={},rootmode=40000,user_id=0,group_id=0",
+        fuse.as_raw_fd()
+    );
+    nix::mount::mount(
+        Some("virtax-hung"),
+        at,
+        Some("fuse"),
+        nix::mount::MsFlags::empty(),
+        Some(options.as_str()),
+    )
+    .expect("the hung mount is made");
+    Hung(Some(fuse.into()), at.to_owned())
+}
+
+/// An exec whose command is looked for on a mount that never answers, and a
+/// listen whose place is on it, hold no thread init needs: an exec beside 32
+/// of the one and 4 of the other starts at once, and each of them is answered
+/// within the patience a tunnel has (public 3266).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_mount_that_never_answers_holds_no_exec_and_no_listen() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let hung = directory.path().join("hung");
+    std::fs::create_dir(&hung).expect("a place for the mount");
+    let fuse = hung_mount(&hung);
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let asked = std::time::Instant::now();
+    let execs: Vec<_> = (0..32)
+        .map(|_| {
+            let channel = channel.clone();
+            let path = hung.display().to_string();
+            tokio::spawn(async move {
+                let (send, receive) = mpsc::channel(1);
+                send.send(virtax_init_proto::init::ExecRequest {
+                    command: vec!["true".to_owned()],
+                    env: [("PATH".to_owned(), path)].into(),
+                    user: Some("0".to_owned()),
+                    ..Default::default()
+                })
+                .await
+                .expect("the exec takes its request");
+                let answered = InitClient::new(channel)
+                    .exec(ReceiverStream::new(receive))
+                    .await
+                    .map(|_| ());
+                drop(send);
+                answered
+            })
+        })
+        .collect();
+    let listens: Vec<_> = (0..4)
+        .map(|at| {
+            let channel = channel.clone();
+            let path = hung.join(format!("own-{at}")).join("agent.sock");
+            tokio::spawn(async move {
+                InitClient::new(channel)
+                    .listen(listen_for(&path, "0"))
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let (send, receive) = mpsc::channel(1);
+    send.send(virtax_init_proto::init::ExecRequest {
+        command: vec!["true".to_owned()],
+        user: Some("0".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .expect("the exec takes its request");
+    let started = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        InitClient::new(channel.clone())
+            .exec(ReceiverStream::new(receive))
+            .await
+            .expect("the exec starts")
+            .into_inner()
+            .message()
+            .await
+    })
+    .await
+    .expect("an exec beside the hung ones starts at once");
+    assert!(started.is_ok(), "{started:?}");
+    drop(send);
+    for one in execs.into_iter().chain(listens) {
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(15), one)
+            .await
+            .expect("each is answered within the patience")
+            .expect("its task");
+        let refused = answered.expect_err("nothing on the hung mount answers");
+        assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+        assert!(
+            refused
+                .message()
+                .starts_with("no answer from the machine's files"),
+            "{refused:?}"
+        );
+    }
+    assert!(asked.elapsed() < std::time::Duration::from_secs(15));
+    drop(fuse);
+    drop(running);
+}
+
+/// An exec of `true` as root, with `path` as its PATH if given: its answer,
+/// or its first message once it starts.
+async fn exec_true(
+    channel: Channel,
+    path: Option<String>,
+) -> Result<Option<virtax_init_proto::init::Written>, tonic::Status> {
+    let (send, receive) = mpsc::channel(1);
+    send.send(virtax_init_proto::init::ExecRequest {
+        command: vec!["true".to_owned()],
+        env: path
+            .map(|path| [("PATH".to_owned(), path)].into())
+            .unwrap_or_default(),
+        user: Some("0".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .expect("the exec takes its request");
+    let mut said = InitClient::new(channel)
+        .exec(ReceiverStream::new(receive))
+        .await?
+        .into_inner();
+    let first = said.message().await;
+    drop(send);
+    first
+}
+
+/// The threads init has made for lookups in the machine's files.
+fn lookup_threads(init: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{init}/task")).map_or(0, |tasks| {
+        tasks
+            .filter_map(Result::ok)
+            .filter(|task| {
+                std::fs::read_to_string(task.path().join("comm"))
+                    .is_ok_and(|comm| comm.trim_end() == "virtax-lookup")
+            })
+            .count()
+    })
+}
+
+async fn until(within: std::time::Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + within;
+    while !done() {
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    true
+}
+
+fn too_many(status: &tonic::Status) {
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    assert!(
+        status
+            .message()
+            .starts_with("too many lookups of the machine's files have not ended"),
+        "{status:?}"
+    );
+}
+
+/// The machine's lookups in its files that have not ended are at most 256,
+/// counted until their threads end: with 255 execs and a listen held by a
+/// mount that never answers, an exec or a listen more is refused at once and
+/// makes no thread, still once their callers have been answered; once the
+/// mount is let go they end, and an exec is served (public 3266).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_lookups_that_have_not_ended_are_at_most_256_until_their_threads_end() {
+    const MOST: usize = 256;
+    let directory = tempfile::tempdir().expect("a directory");
+    let hung = directory.path().join("hung");
+    std::fs::create_dir(&hung).expect("a place for the mount");
+    let fuse = hung_mount(&hung);
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let init = running.id().expect("init runs");
+    let held: Vec<_> = (1..MOST)
+        .map(|_| tokio::spawn(exec_true(channel.clone(), Some(hung.display().to_string()))))
+        .collect();
+    let listen = {
+        let channel = channel.clone();
+        let at = to_socket(&hung.join("agent.sock"));
+        tokio::spawn(async move {
+            InitClient::new(channel)
+                .listen(listen_as(at, "0"))
+                .await
+                .map(|_| ())
+        })
+    };
+    assert!(
+        until(std::time::Duration::from_secs(5), || lookup_threads(init)
+            == MOST + 1)
+        .await,
+        "255 execs hold a thread each and the listen two: {}",
+        lookup_threads(init)
+    );
+    let refused = |channel: Channel| async move {
+        let asked = std::time::Instant::now();
+        too_many(
+            &exec_true(channel.clone(), None)
+                .await
+                .expect_err("an exec more is refused"),
+        );
+        too_many(
+            &InitClient::new(channel)
+                .listen(listen_as(
+                    to_socket(&std::env::temp_dir().join("none.sock")),
+                    "0",
+                ))
+                .await
+                .expect_err("a listen more is refused"),
+        );
+        assert!(
+            asked.elapsed() < std::time::Duration::from_secs(1),
+            "refused at once"
+        );
+    };
+    refused(channel.clone()).await;
+    assert_eq!(
+        lookup_threads(init),
+        MOST + 1,
+        "no thread is made for one refused"
+    );
+    for one in held {
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(15), one)
+            .await
+            .expect("each is answered within the patience")
+            .expect("its task");
+        assert!(
+            answered
+                .expect_err("nothing on the hung mount answers")
+                .message()
+                .starts_with("no answer from the machine's files")
+        );
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(15), listen)
+        .await
+        .expect("the listen is answered within the patience")
+        .expect("its task")
+        .expect_err("nothing on the hung mount answers");
+    refused(channel.clone()).await;
+    drop(fuse);
+    assert!(
+        until(std::time::Duration::from_secs(5), || lookup_threads(init)
+            == 0)
+        .await,
+        "once the mount is let go its lookups end: {}",
+        lookup_threads(init)
+    );
+    exec_true(channel, None)
+        .await
+        .expect("an exec is served once the lookups have ended")
+        .expect("it starts");
+    drop(running);
+}
+
+/// A unix socket whose listener takes nothing and whose queue is full: one
+/// more connection would wait for it for ever. The connections that fill it
+/// are kept with it.
+fn full_socket(path: &std::path::Path) -> (std::os::fd::OwnedFd, Vec<std::os::fd::OwnedFd>) {
+    use nix::sys::socket::{
+        AddressFamily, Backlog, SockFlag, SockType, UnixAddr, bind, connect, listen, socket,
+    };
+    use std::os::fd::AsRawFd;
+    let listener = socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::SOCK_CLOEXEC,
+        None,
+    )
+    .expect("a socket");
+    let at = UnixAddr::new(path).expect("a socket's path");
+    bind(listener.as_raw_fd(), &at).expect("bound");
+    listen(&listener, Backlog::new(1).expect("a backlog")).expect("listening");
+    let mut queued = Vec::new();
+    loop {
+        let one = socket(
+            AddressFamily::Unix,
+            SockType::Stream,
+            SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+            None,
+        )
+        .expect("a socket");
+        match connect(one.as_raw_fd(), &at) {
+            Ok(()) => queued.push(one),
+            Err(nix::errno::Errno::EAGAIN) => return (listener, queued),
+            Err(error) => panic!("the queue does not fill: {error}"),
+        }
+        assert!(queued.len() < 64, "the queue never fills");
+    }
+}
+
+/// A port whose listener takes nothing and whose queue is full: one more
+/// connection is never answered.
+fn full_port() -> (std::net::TcpListener, Vec<std::net::TcpStream>, u16) {
+    use nix::sys::socket::{Backlog, listen};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    listen(&listener, Backlog::new(0).expect("a backlog")).expect("listening");
+    let address = listener.local_addr().expect("its address");
+    let mut queued = Vec::new();
+    while let Ok(one) =
+        std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(300))
+    {
+        queued.push(one);
+        assert!(queued.len() < 64, "the queue never fills");
+    }
+    (listener, queued, address.port())
+}
+
+/// A socket and a port whose listeners take nothing, their queues full, are
+/// each answered within the patience a port has, ten seconds, and said to be
+/// silent (public 3266).
+#[tokio::test]
+async fn a_socket_and_a_port_whose_queue_is_full_are_answered_within_the_patience() {
+    let directory = tempfile::tempdir().expect("a directory for the socket");
+    let path = directory.path().join("full.sock");
+    let _socket = full_socket(&path);
+    let _port = full_port();
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    for (to, what) in [
+        (to_socket(&path), "the socket"),
+        (to_port(_port.2), "the port"),
+    ] {
+        let asked = std::time::Instant::now();
+        let silent = tokio::time::timeout(
+            std::time::Duration::from_secs(13),
+            tunnel(channel.clone(), to, &[]),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{what} is not answered within the patience"))
+        .expect_err("nothing takes the connection");
+        assert_eq!(silent.code(), Code::Unavailable, "{what}: {silent:?}");
+        assert!(
+            silent.message().starts_with("no answer from "),
+            "{what}: {silent:?}"
+        );
+        assert!(
+            asked.elapsed() >= std::time::Duration::from_secs(9),
+            "{what} is given up before the patience: {:?}",
+            asked.elapsed()
+        );
+    }
+    drop(running);
+}
+
+/// Tunnels given up while their connection to a full socket was still being
+/// made hold nothing of init: after 600 of them, more than the runtime has
+/// blocking threads, a tunnel to another socket is answered at once, and an
+/// exec starts at once (public 3266).
+#[tokio::test]
+async fn tunnels_given_up_on_a_full_socket_keep_no_other_call_from_being_served() {
+    let directory = tempfile::tempdir().expect("a directory for the sockets");
+    let full = directory.path().join("full.sock");
+    let _socket = full_socket(&full);
+    let healthy = directory.path().join("healthy.sock");
+    let listener = tokio::net::UnixListener::bind(&healthy).expect("a socket to listen on");
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("a connection");
+        shout(stream).await;
+    });
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let given_up: Vec<_> = (0..600)
+        .map(|_| {
+            let (channel, to) = (channel.clone(), to_socket(&full));
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    tunnel(channel, to, &[]),
+                )
+                .await;
+            })
+        })
+        .collect();
+    for one in given_up {
+        one.await.expect("given up");
+    }
+    let came = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tunnel(channel.clone(), to_socket(&healthy), &[b"still here"]),
+    )
+    .await
+    .expect("a tunnel to another socket is answered at once")
+    .expect("the tunnel works");
+    assert_eq!(came, b"STILL HERE");
+    peer.await.expect("the peer ends");
+
+    let (send, receive) = mpsc::channel(1);
+    send.send(virtax_init_proto::init::ExecRequest {
+        command: vec!["true".to_owned()],
+        user: Some(nix::unistd::getuid().to_string()),
+        ..Default::default()
+    })
+    .await
+    .expect("the exec takes its request");
+    let started = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut answers = InitClient::new(channel)
+            .exec(ReceiverStream::new(receive))
+            .await
+            .expect("the exec starts")
+            .into_inner();
+        answers.message().await
+    })
+    .await
+    .expect("an exec starts at once");
+    assert!(started.is_ok(), "{started:?}");
+    drop(send);
     drop(running);
 }
