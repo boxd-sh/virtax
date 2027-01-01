@@ -368,7 +368,17 @@ impl<B: Block> Device<B> {
         let kick = kick.try_clone().map_err(Error::ReqHandlerError)?;
         if !self.landed {
             if !self.mapped.wait_landed(&self.volume) {
-                tracing::warn!(volume = %self.volume, "the session ended while it waited for the writes of the one before to reach the disk: its rings are not started");
+                // A machine that restarts itself while its disk's writes wait
+                // for room meets this at every restart: it is said as the
+                // session's other lines are.
+                match self.mapped.quiet() {
+                    true => {
+                        tracing::debug!(volume = %self.volume, "the session ended while it waited for the writes of the one before to reach the disk: its rings are not started")
+                    }
+                    false => {
+                        tracing::warn!(volume = %self.volume, "the session ended while it waited for the writes of the one before to reach the disk: its rings are not started")
+                    }
+                }
                 return Err(Error::InvalidOperation(
                     "the session ended before the volume's earlier writes reached its disk",
                 ));
