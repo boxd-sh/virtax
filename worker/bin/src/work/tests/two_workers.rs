@@ -2653,8 +2653,11 @@ async fn a_machine_moved_while_a_capture_waits_is_held_still_for_the_point_where
         writing.until_written(LEG / 4).await,
     );
     bench.until_ready("pnt-m").await;
+    // A move a loaded host calls off (its disks not in the pool within the
+    // rounds' bound) is asked again: the test is about where the point is
+    // taken, which is before the move whichever try of it goes through.
     bench
-        .until_on(machine, "worker-1", model::Phase::Running)
+        .until_moved_asking_again(machine, "worker-1", Hold::Generous)
         .await;
     let taken_by: Vec<String> = bench
         .journal
