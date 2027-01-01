@@ -401,6 +401,46 @@ fn the_probe_serves_both_kinds_of_store_and_says_their_tags() {
     );
 }
 
+/// A HEAD the store answers SlowDown twice, on both kinds: asked again
+/// within its deadline, it says what the object is.
+#[test]
+fn a_head_the_store_slows_down_is_asked_again_within_its_deadline() {
+    for directory in [false, true] {
+        let rig = rig(directory);
+        rig.store.insert("h/x", Bytes::from(pattern(7, 4096)));
+        rig.store.slow_next_heads(2);
+        let head = wait(|done| {
+            rig.objects
+                .head("h/x", Instant::now() + Duration::from_secs(30), done)
+        });
+        assert!(
+            matches!(head, Ok(Some((4096, _)))),
+            "directory {directory}: {head:?}"
+        );
+    }
+}
+
+/// A new pool's first open on a store that answers its next two listings
+/// SlowDown, on both kinds: the listing is asked again within its deadline,
+/// and the pool is marked, not refused as unreachable.
+#[test]
+fn a_new_pool_is_marked_though_the_store_slows_its_first_listings_down() {
+    for directory in [false, true] {
+        let rig = rig(directory);
+        rig.store.slow_next_listings(2);
+        assert_eq!(
+            virtax_bucket::layout(rig.objects.as_ref(), "p"),
+            Ok(virtax_bucket::Found::Written),
+            "directory {directory}"
+        );
+        assert_eq!(
+            virtax_bucket::layout(rig.objects.as_ref(), "p"),
+            Ok(virtax_bucket::Found::Marked),
+            "directory {directory}"
+        );
+    }
+}
+
 /// The layout through the store, on both kinds: a new pool marked at its
 /// first open and found at the next, and a pool of pieces with no marker (an
 /// earlier build's) refused in words, found by the store's own listing.
