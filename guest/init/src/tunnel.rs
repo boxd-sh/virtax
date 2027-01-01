@@ -712,6 +712,7 @@ where
                     }
                     Err(error) => {
                         writer.abort();
+                        let _ = (&mut writer).await;
                         let _ = send
                             .send(Err(Status::unavailable(format!(
                                 "the connection broke: {error}"
@@ -746,17 +747,22 @@ where
 
 /// Carries a connection both ways for a caller that did not say halves, as
 /// tunnels always did: the end of what the service sends ends the tunnel, and
-/// what the caller sends after it is not carried.
-fn whole<C, R>(
+/// what the caller sends after it is not carried. The end, or the failure, is
+/// said only once the writer has stopped: an abort takes effect between two of
+/// its polls, and one under way would still carry what the caller sends once
+/// told.
+fn whole<C, R, S>(
     connection: C,
     first: Option<Chunk>,
-    mut requests: Streaming<R>,
+    mut requests: S,
     sent: fn(R) -> Option<Chunk>,
 ) -> BoxStream<Chunk>
 where
     C: AsyncRead + AsyncWrite + Send + 'static,
     R: Send + 'static,
+    S: tokio_stream::Stream<Item = Result<R, Status>> + Send + Unpin + 'static,
 {
+    use tokio_stream::StreamExt;
     let (mut reading, mut writing) = tokio::io::split(connection);
     let writer = tokio::spawn(async move {
         if let Some(chunk) = first
@@ -765,32 +771,32 @@ where
             return;
         }
         loop {
-            match requests.message().await {
-                Ok(Some(request)) => {
+            match requests.next().await {
+                Some(Ok(request)) => {
                     if let Some(chunk) = sent(request)
                         && writing.write_all(&chunk.bytes).await.is_err()
                     {
                         return;
                     }
                 }
-                Ok(None) => {
+                None => {
                     let _ = writing.shutdown().await;
                     std::future::pending::<()>().await;
                 }
-                Err(_) => return,
+                Some(Err(_)) => return,
             }
         }
     });
     let (send, receive) = mpsc::channel(16);
     tokio::spawn(async move {
         let mut buffer = vec![0; CHUNK];
-        loop {
+        let broke = loop {
             let read = tokio::select! {
                 read = reading.read(&mut buffer) => read,
-                () = send.closed() => break,
+                () = send.closed() => break None,
             };
             match read {
-                Ok(0) => break,
+                Ok(0) => break None,
                 Ok(read) => {
                     let chunk = Chunk {
                         bytes: buffer[..read].to_vec(),
@@ -798,20 +804,21 @@ where
                         cut: false,
                     };
                     if send.send(Ok(chunk)).await.is_err() {
-                        break;
+                        break None;
                     }
                 }
                 Err(error) => {
-                    let _ = send
-                        .send(Err(Status::unavailable(format!(
-                            "the connection broke: {error}"
-                        ))))
-                        .await;
-                    break;
+                    break Some(Status::unavailable(format!(
+                        "the connection broke: {error}"
+                    )));
                 }
             }
-        }
+        };
         writer.abort();
+        let _ = writer.await;
+        if let Some(status) = broke {
+            let _ = send.send(Err(status)).await;
+        }
     });
     Box::pin(ReceiverStream::new(receive))
 }
@@ -1325,6 +1332,95 @@ mod no_ipv6 {
         assert_eq!(
             refused.message(),
             "nothing listens there inside the machine"
+        );
+    }
+}
+
+#[cfg(test)]
+mod ends {
+    use std::pin::Pin;
+    use std::sync::mpsc as held;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_stream::StreamExt;
+    use tonic::Status;
+    use virtax_init_proto::init::Chunk;
+
+    use super::whole;
+
+    /// How long a caller's first poll is held before it has nothing.
+    const HOLD: Duration = Duration::from_millis(500);
+
+    /// What a caller sends, its first poll held on its thread: it says it is
+    /// held, then gives what the caller sent once told the tunnel's end, or,
+    /// after [`HOLD`], nothing yet.
+    struct Held {
+        held: Option<held::Sender<()>>,
+        late: held::Receiver<Vec<u8>>,
+    }
+
+    impl tokio_stream::Stream for Held {
+        type Item = Result<Vec<u8>, Status>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let late = match self.held.take() {
+                Some(held) => {
+                    let _ = held.send(());
+                    self.late.recv_timeout(HOLD).ok()
+                }
+                None => self.late.try_recv().ok(),
+            };
+            late.map_or(Poll::Pending, |bytes| Poll::Ready(Some(Ok(bytes))))
+        }
+    }
+
+    /// Without halves, a writer that is in a poll when the service ends what
+    /// it sends carries nothing the caller sends once told the tunnel is over:
+    /// the end is told only once the writer has stopped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_halves_nothing_the_caller_sends_once_told_the_end_reaches_the_service() {
+        let (inside, mut service) = tokio::io::duplex(1024);
+        let (says_held, is_held) = held::channel();
+        let (send_late, late) = held::channel();
+        let mut answers = whole(
+            inside,
+            None,
+            Held {
+                held: Some(says_held),
+                late,
+            },
+            |bytes| {
+                Some(Chunk {
+                    bytes,
+                    ended: false,
+                    cut: false,
+                })
+            },
+        );
+        tokio::task::spawn_blocking(move || is_held.recv())
+            .await
+            .expect("the wait")
+            .expect("the writer is held in its poll");
+        service
+            .shutdown()
+            .await
+            .expect("the service ends what it sends");
+        let told = tokio::time::timeout(Duration::from_secs(10), answers.next())
+            .await
+            .expect("the caller is told");
+        assert!(told.is_none(), "the tunnel is over: {told:?}");
+        let _ = send_late.send(b"late".to_vec());
+        let mut heard = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), service.read_to_end(&mut heard))
+            .await
+            .expect("the connection is closed")
+            .expect("the service reads");
+        assert_eq!(
+            String::from_utf8_lossy(&heard),
+            "",
+            "nothing the caller sent once told the end reached the service"
         );
     }
 }
