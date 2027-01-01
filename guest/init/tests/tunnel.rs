@@ -1980,3 +1980,158 @@ async fn as_root_lookups_that_have_not_ended_are_at_most_256_until_their_threads
         .expect("it starts");
     drop(running);
 }
+
+/// A unix socket whose listener takes nothing and whose queue is full: one
+/// more connection would wait for it for ever. The connections that fill it
+/// are kept with it.
+fn full_socket(path: &std::path::Path) -> (std::os::fd::OwnedFd, Vec<std::os::fd::OwnedFd>) {
+    use nix::sys::socket::{
+        AddressFamily, Backlog, SockFlag, SockType, UnixAddr, bind, connect, listen, socket,
+    };
+    use std::os::fd::AsRawFd;
+    let listener = socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::SOCK_CLOEXEC,
+        None,
+    )
+    .expect("a socket");
+    let at = UnixAddr::new(path).expect("a socket's path");
+    bind(listener.as_raw_fd(), &at).expect("bound");
+    listen(&listener, Backlog::new(1).expect("a backlog")).expect("listening");
+    let mut queued = Vec::new();
+    loop {
+        let one = socket(
+            AddressFamily::Unix,
+            SockType::Stream,
+            SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+            None,
+        )
+        .expect("a socket");
+        match connect(one.as_raw_fd(), &at) {
+            Ok(()) => queued.push(one),
+            Err(nix::errno::Errno::EAGAIN) => return (listener, queued),
+            Err(error) => panic!("the queue does not fill: {error}"),
+        }
+        assert!(queued.len() < 64, "the queue never fills");
+    }
+}
+
+/// A port whose listener takes nothing and whose queue is full: one more
+/// connection is never answered.
+fn full_port() -> (std::net::TcpListener, Vec<std::net::TcpStream>, u16) {
+    use nix::sys::socket::{Backlog, listen};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    listen(&listener, Backlog::new(0).expect("a backlog")).expect("listening");
+    let address = listener.local_addr().expect("its address");
+    let mut queued = Vec::new();
+    while let Ok(one) =
+        std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(300))
+    {
+        queued.push(one);
+        assert!(queued.len() < 64, "the queue never fills");
+    }
+    (listener, queued, address.port())
+}
+
+/// A socket and a port whose listeners take nothing, their queues full, are
+/// each answered within the patience a port has, ten seconds, and said to be
+/// silent (public 3266).
+#[tokio::test]
+async fn a_socket_and_a_port_whose_queue_is_full_are_answered_within_the_patience() {
+    let directory = tempfile::tempdir().expect("a directory for the socket");
+    let path = directory.path().join("full.sock");
+    let _socket = full_socket(&path);
+    let _port = full_port();
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    for (to, what) in [
+        (to_socket(&path), "the socket"),
+        (to_port(_port.2), "the port"),
+    ] {
+        let asked = std::time::Instant::now();
+        let silent = tokio::time::timeout(
+            std::time::Duration::from_secs(13),
+            tunnel(channel.clone(), to, &[]),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{what} is not answered within the patience"))
+        .expect_err("nothing takes the connection");
+        assert_eq!(silent.code(), Code::Unavailable, "{what}: {silent:?}");
+        assert!(
+            silent.message().starts_with("no answer from "),
+            "{what}: {silent:?}"
+        );
+        assert!(
+            asked.elapsed() >= std::time::Duration::from_secs(9),
+            "{what} is given up before the patience: {:?}",
+            asked.elapsed()
+        );
+    }
+    drop(running);
+}
+
+/// Tunnels given up while their connection to a full socket was still being
+/// made hold nothing of init: after 600 of them, more than the runtime has
+/// blocking threads, a tunnel to another socket is answered at once, and an
+/// exec starts at once (public 3266).
+#[tokio::test]
+async fn tunnels_given_up_on_a_full_socket_keep_no_other_call_from_being_served() {
+    let directory = tempfile::tempdir().expect("a directory for the sockets");
+    let full = directory.path().join("full.sock");
+    let _socket = full_socket(&full);
+    let healthy = directory.path().join("healthy.sock");
+    let listener = tokio::net::UnixListener::bind(&healthy).expect("a socket to listen on");
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("a connection");
+        shout(stream).await;
+    });
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let given_up: Vec<_> = (0..600)
+        .map(|_| {
+            let (channel, to) = (channel.clone(), to_socket(&full));
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    tunnel(channel, to, &[]),
+                )
+                .await;
+            })
+        })
+        .collect();
+    for one in given_up {
+        one.await.expect("given up");
+    }
+    let came = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tunnel(channel.clone(), to_socket(&healthy), &[b"still here"]),
+    )
+    .await
+    .expect("a tunnel to another socket is answered at once")
+    .expect("the tunnel works");
+    assert_eq!(came, b"STILL HERE");
+    peer.await.expect("the peer ends");
+
+    let (send, receive) = mpsc::channel(1);
+    send.send(virtax_init_proto::init::ExecRequest {
+        command: vec!["true".to_owned()],
+        user: Some(nix::unistd::getuid().to_string()),
+        ..Default::default()
+    })
+    .await
+    .expect("the exec takes its request");
+    let started = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut answers = InitClient::new(channel)
+            .exec(ReceiverStream::new(receive))
+            .await
+            .expect("the exec starts")
+            .into_inner();
+        answers.message().await
+    })
+    .await
+    .expect("an exec starts at once");
+    assert!(started.is_ok(), "{started:?}");
+    drop(send);
+    drop(running);
+}
