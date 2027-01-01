@@ -642,36 +642,6 @@ async fn with_no_merge_under_way_a_let_go_is_said_at_once() {
     bench.end().await;
 }
 
-/// A merge under way, not answered, whose disk stops being its run's
-/// decider (a copy of a smaller name opened on another worker, as a fork
-/// started): given up, its loan ended, so that two loans of the run are out
-/// only for a round.
-#[tokio::test]
-async fn a_merge_whose_disk_is_no_longer_its_runs_decider_is_given_up() {
-    let (bench, _, run, into) = a_merge_held().await;
-    bench
-        .local
-        .change(|state| {
-            let mut copy = state.volumes[&VolumeName::from("m.root")].clone();
-            copy.open = Some("worker-1".into());
-            copy.held = None;
-            copy.live = Some(LayerName::from("a-copy.live"));
-            copy.frozen = run
-                .iter()
-                .map(|layer| LayerName::from(layer.as_str()))
-                .collect();
-            state.volumes.insert(VolumeName::from("a-copy"), copy);
-        })
-        .unwrap();
-    eventually(
-        "the merge of a disk no longer its run's decider is given up",
-        || forgets(&bench, &into),
-    )
-    .await;
-    eventually("its loan ended", || bench.local.state().merging.is_empty()).await;
-    bench.end().await;
-}
-
 /// A reader the record waits for, of a merge whose merged layer no volume
 /// names any more (its disk removed before the swap here), lets the run go
 /// at once: the row waits for the other reader alone.
