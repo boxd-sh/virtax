@@ -462,3 +462,68 @@ async fn a_worker_started_again_while_a_stops_let_go_waits_for_a_merge_lets_a_st
     let _ = writing.end();
     bench.down().await;
 }
+
+/// A worker started again inside a let-go held for a merge, with no wake
+/// asked anywhere: the disk of its machine hibernated here is let go of all
+/// the same, at its first pass, so that nothing later waits on a word the
+/// worker that held it no longer has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_started_again_inside_a_held_let_go_lets_its_hibernated_disk_go_unasked() {
+    let mut bench = Bench::up(24, None).await;
+    bench.machine(MACHINE, "worker-0").await;
+    let serves = bench.serves();
+    let writing = Writing::start(MACHINE, DISK, &serves);
+    bench.ok("the first writes", writing.until_written(LEG / 4).await);
+    bench
+        .hibernated_and_woken_on(&writing, MACHINE, "worker-0")
+        .await;
+    let held = Arc::new(merge_held::hold(DISK));
+    let mut rounds = 0;
+    loop {
+        bench.ok(
+            "the writes on worker-0",
+            writing.until_written(LEG / 4).await,
+        );
+        let reached = {
+            let held = Arc::clone(&held);
+            blocking(move || held.reached(Duration::from_secs(2))).await
+        };
+        if reached {
+            break;
+        }
+        rounds += 1;
+        assert!(
+            rounds < 20,
+            "a merge of {DISK} is ordered and held: {:?}",
+            bench.layers_of(DISK)
+        );
+        bench
+            .hibernated_and_woken_on(&writing, MACHINE, "worker-0")
+            .await;
+    }
+    writing.moving(true);
+    bench.hibernate(MACHINE).await;
+    bench.until_hibernated(MACHINE).await;
+    bench.restart_worker(0).await;
+    let held_by = || {
+        bench
+            .agreed()
+            .table::<virtax_cluster::state::Volumes>()
+            .get(&String::from(DISK))
+            .and_then(|volume| volume.held.clone())
+    };
+    let let_go = tokio::time::timeout(PATIENCE, async {
+        while held_by().is_some() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        let_go.is_ok(),
+        "the hibernated machine's disk is still held by {:?}",
+        held_by()
+    );
+    held.go();
+    let _ = writing.end();
+    bench.down().await;
+}

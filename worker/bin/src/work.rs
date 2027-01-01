@@ -6823,13 +6823,21 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         // The blocks of this worker's machines: those on it, arriving or
         // moving to it. A stopped machine elsewhere is served nowhere, and a
         // plug onto another worker's machine is refused while this one holds
-        // the volume.
+        // the volume. A machine hibernated here is served by none: its disk,
+        // still held here (as by a worker started again while its let-go
+        // waited for a merge, that word gone with it), is let go too, or a
+        // wake elsewhere would wait on it for good.
         let mine = Some(node.clone());
+        let hibernated = |machine: &Machine| {
+            machine.phase == Phase::Hibernated && machine.wanted == Phase::Hibernated
+        };
         let blocks: BTreeSet<&VolumeName> = state
             .machines
             .values()
             .filter(|machine| {
-                machine.on == mine || machine.arriving == mine || machine.moving == mine
+                (machine.on == mine && !hibernated(machine))
+                    || machine.arriving == mine
+                    || machine.moving == mine
             })
             .flat_map(|machine| machine.disks.iter().map(|disk| &disk.volume))
             .collect();
