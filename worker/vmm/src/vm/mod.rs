@@ -140,6 +140,8 @@ pub enum Unresizable {
 }
 
 pub struct Vm {
+    /// What gives the machine's memory back.
+    giver: Arc<memory::Giver>,
     processors: Processors,
     root: Arc<Mutex<pci::Root>>,
     serial: Arc<Mutex<serial::Port>>,
@@ -1174,7 +1176,10 @@ impl Built {
     fn cleared(&mut self) {
         let whole = self.shape.size + self.room.memory;
         let began = std::time::Instant::now();
-        let given = self.giver.give_back(0, whole);
+        let given = self
+            .giver
+            .give_back_whole(whole, || false)
+            .unwrap_or_default();
         tracing::debug!(
             given_mib = given >> 20,
             took_us = began.elapsed().as_micros(),
@@ -1686,6 +1691,7 @@ impl Built {
         steps.mark("told");
         steps.log(how.said());
         Ok(Vm {
+            giver: Arc::clone(&giver),
             paused_us: std::sync::atomic::AtomicU64::new(0),
             still: Mutex::new(still),
             paused,
@@ -1806,6 +1812,13 @@ impl Vm {
     /// server let go of its memory in time.
     pub fn leaving(&self) -> Arc<virtio::vhost_user::Leaving> {
         self.maker.leaving.clone()
+    }
+
+    /// What gives the machine's memory back, and how many bytes it has: kept
+    /// past the machine, so that a machine that restarted itself has its
+    /// memory given back once it is let go, and before it boots again.
+    pub fn memory(&self) -> (Arc<memory::Giver>, u64) {
+        (Arc::clone(&self.giver), self.size + self.room.memory)
     }
 
     pub fn start(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {

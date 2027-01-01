@@ -1119,7 +1119,20 @@ impl Shared {
         if !matches!(ending, Ending::Reset) {
             vm.going();
         }
+        let memory = matches!(ending, Ending::Reset).then(|| vm.memory());
         self.let_go(run, vm);
+        // A machine that restarts itself boots over memory that reads as
+        // zeros: its memory is given back here, with no lock held, once its
+        // disks let go of it. A stop given meanwhile ends it between two GiB.
+        if let Some((giver, whole)) = memory {
+            let began = std::time::Instant::now();
+            let given = giver.give_back_whole(whole, || leaving.is_gone());
+            tracing::debug!(
+                given_mib = given.map(|given| given >> 20),
+                took_ms = began.elapsed().as_millis(),
+                "the memory of a machine that restarted itself is given back"
+            );
+        }
         let mut holding = lock(&self.holding);
         let Holding::Busy(held) = &mut *holding else {
             self.ended.notify_all();

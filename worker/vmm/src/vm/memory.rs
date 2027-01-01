@@ -67,6 +67,24 @@ impl Giver {
         Ok(())
     }
 
+    /// Gives back the whole of `whole` bytes from the start, a GiB at a time:
+    /// between two, `stop` is asked, and a stop leaves the rest as it is.
+    /// How many bytes were given back, or none when it was stopped.
+    pub fn give_back_whole(&self, whole: u64, stop: impl Fn() -> bool) -> Option<u64> {
+        const CHUNK: u64 = 1 << 30;
+        let mut given = 0;
+        let mut offset = 0;
+        while offset < whole {
+            if stop() {
+                return None;
+            }
+            let length = CHUNK.min(whole - offset);
+            given += self.give_back(offset, length);
+            offset += length;
+        }
+        Some(given)
+    }
+
     /// Gives back the whole pages within `length` bytes at `offset`, rounded
     /// inward: a page the range covers only in part keeps its bytes. How
     /// many bytes were given back.
@@ -248,4 +266,40 @@ pub fn shared(memory: &GuestMemoryMmap) -> Vec<VhostUserMemoryRegionInfo> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod give_back_tests {
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+
+    /// A give-back of the whole memory goes a GiB at a time, and a stop
+    /// asked between two leaves the rest of it as it was.
+    #[test]
+    fn a_stop_between_two_gib_leaves_the_rest_of_the_memory_as_it_was() {
+        const GIB: u64 = 1 << 30;
+        let file = Arc::new(plain(3 * GIB).unwrap());
+        for at in [GIB / 2, GIB + GIB / 2, 2 * GIB + GIB / 2] {
+            file.write_all_at(&[2], at).unwrap();
+        }
+        let giver = Giver::Punch(file.clone());
+        let asked = AtomicU32::new(0);
+        let given = giver.give_back_whole(3 * GIB, || asked.fetch_add(1, Ordering::Relaxed) == 1);
+        assert_eq!(given, None, "a stop asked before the second GiB ends it");
+        let byte = |at: u64| {
+            let mut byte = [9_u8];
+            file.read_exact_at(&mut byte, at).unwrap();
+            byte[0]
+        };
+        assert_eq!(byte(GIB / 2), 0, "the first GiB is given back");
+        assert_eq!(byte(GIB + GIB / 2), 2, "the rest is as it was");
+        assert_eq!(
+            giver.give_back_whole(3 * GIB, || false),
+            Some(3 * GIB),
+            "with no stop, the whole"
+        );
+        assert_eq!([byte(GIB + GIB / 2), byte(2 * GIB + GIB / 2)], [0, 0]);
+    }
 }
