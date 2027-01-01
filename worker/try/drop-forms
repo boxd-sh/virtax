@@ -24,8 +24,9 @@
 # OUT/summary.tsv. Nothing is judged: it measures.
 #
 # It refuses to start unless the worker's table has the chain `out` alone (no chain of either form, no counter
-# `untranslated`), and it ends, whatever happens, with every chain and counter of the forms taken out and the table's
-# chains read back as it found them (OUT/table-before.txt, OUT/table-after.txt).
+# `untranslated`). A form's take-out that fails after its run stops it: no second form is put on a first. It ends,
+# whatever happens, with every chain and counter of the forms taken out and the table's chains read back
+# (OUT/table-before.txt, OUT/table-after.txt); a table not as it was found ends it with status 3.
 #
 # usage: drop-forms WORKER OUT
 # needs: vx (or VX=...), jq, ssh with sudo -n to WORKER and FORMS_OUTSIDE_SSH (JUDGE_SSH="NAME=user@host ..."),
@@ -53,7 +54,8 @@ omit=${FORMS_OMIT:-1}
 forms=(none old new)
 mkdir -p "$out" || exit 2
 state=$(mktemp -d /tmp/drop-forms.XXXXXX)
-outside_dir=/tmp/drop-forms-$$
+outside_dir=
+table_wrong=0
 
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$out/run.log" >&2; }
 json() { "$vx" --json "$@"; }
@@ -128,10 +130,11 @@ cleanup() {
         if [ -s "$out/table-before.txt" ] && cmp -s "$out/table-before.txt" "$out/table-after.txt"; then
             say "the worker's table is as it was found: $(paste -sd' ' "$out/table-after.txt")"
         else
+            table_wrong=1
             say "THE WORKER'S TABLE IS NOT AS IT WAS FOUND: see $out/table-before.txt and $out/table-after.txt"
         fi
     fi
-    if [ -s "$state/outside.pid" ]; then
+    if [ -s "$state/outside.pid" ] && [ -n "$outside_dir" ]; then
         on_host "$outside_ssh" "kill $(cat "$state/outside.pid") 2>/dev/null; rm -rf $outside_dir"
         say "the outside server is ended and $outside_dir removed"
     fi
@@ -150,7 +153,15 @@ cleanup() {
     say "removed what it made: $(wc -l <"$state/made") things"
 }
 
-trap 'cleanup; rm -rf "$state"' EXIT
+# Whatever ends it, the forms are taken out and the table read back; a table not as found ends it with 3.
+on_exit() {
+    local status=$?
+    cleanup
+    rm -rf "$state"
+    [ "$table_wrong" = 1 ] && exit 3
+    exit "$status"
+}
+trap on_exit EXIT
 trap 'exit 143' TERM INT
 . "$here/alone.sh"
 alone_or_refuse drop-forms --mine "$label" "$vx" --json machine list
@@ -166,7 +177,9 @@ card=$(on_host "$worker" "sudo -n nft list chain ip virtax-net out" | sed -n 's/
 [ "$(grep -c . <<<"$card")" = 1 ] || { say "not one card in the translation: '$card'"; card=; exit 2; }
 say "drop-forms: $worker, card $card; outside $outside:$port on $outside_ssh; $turns turns of ${forms[*]}; $flows flows for $seconds s"
 
-on_host "$outside_ssh" "mkdir -p $outside_dir" || { say "cannot make $outside_dir on $outside_ssh"; exit 2; }
+# A directory of the run's own on the outside host, made there by mktemp: none another user made first.
+outside_dir=$(on_host "$outside_ssh" 'mktemp -d /tmp/drop-forms.XXXXXX')
+case $outside_dir in /tmp/drop-forms.*) ;; *) say "cannot make a directory on $outside_ssh: '$outside_dir'"; outside_dir=; exit 2 ;; esac
 scp -q -o BatchMode=yes "$iperf" "$(ssh_to "$outside_ssh"):$outside_dir/iperf3" || { say "cannot copy iperf3 to $outside_ssh"; exit 2; }
 on_host "$outside_ssh" "cd $outside_dir && (setsid ./iperf3 -s -p $port >iperf.log 2>&1 & echo \$!)" >"$state/outside.pid" ||
     { say "the outside server does not start"; exit 2; }
@@ -203,14 +216,21 @@ for turn in $(seq 1 "$turns"); do
         line=$("$vx" machine exec --no-terminal --timeout "$((seconds + 60))s" "$machine" -- \
             iperf3 -c "$outside" -p "$port" -R -P "$flows" -t "$seconds" -O "$omit" -J 2>/dev/null)
         c1=$(counters)
-        take_forms 2>>"$out/nft.err"
         mbps=$(jq -r '.end.sum_received.bits_per_second // empty' <<<"$line" 2>/dev/null)
         retrans=$(jq -r '.end.sum_sent.retransmits // 0' <<<"$line" 2>/dev/null)
-        [ -n "$mbps" ] || { say "turn $turn $form: iperf3 gave no figure"; printf '%s\t%s\t-\n' "$turn" "$form" >>"$out/runs.tsv"; continue; }
-        awk -v t="$turn" -v f="$form" -v m="$mbps" -v r="$retrans" -v a="$c0" -v b="$c1" 'BEGIN {
-            split(a, x, " "); split(b, y, " ")
-            printf "%s\t%s\t%.0f\t%d\t%d\t%d\t%d\n", t, f, m / 1e6, r, y[1] - x[1], y[2] - x[2], y[3] - x[3] }' >>"$out/runs.tsv"
-        say "turn $turn $form: $(tail -1 "$out/runs.tsv" | cut -f3-)"
+        if [ -z "$mbps" ]; then
+            say "turn $turn $form: iperf3 gave no figure"
+            printf '%s\t%s\t-\n' "$turn" "$form" >>"$out/runs.tsv"
+        else
+            awk -v t="$turn" -v f="$form" -v m="$mbps" -v r="$retrans" -v a="$c0" -v b="$c1" 'BEGIN {
+                split(a, x, " "); split(b, y, " ")
+                printf "%s\t%s\t%.0f\t%d\t%d\t%d\t%d\n", t, f, m / 1e6, r, y[1] - x[1], y[2] - x[2], y[3] - x[3] }' >>"$out/runs.tsv"
+            say "turn $turn $form: $(tail -1 "$out/runs.tsv" | cut -f3-)"
+        fi
+        if ! take_forms 2>>"$out/nft.err"; then
+            say "the form $form is not taken out: $(tail -1 "$out/nft.err"): nothing more is run"
+            exit 1
+        fi
     done
 done
 
