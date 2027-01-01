@@ -255,8 +255,9 @@ async fn start_asks(metadata: SocketAddr) -> Result<Held, NoGoogleToken> {
 /// end.
 async fn renew(shared: Weak<Shared>) {
     let mut floor = FLOOR;
-    // Whether the last ask failed: a failure is said once while it lasts.
-    let mut refused = false;
+    // What the last ask failed as, while failures last: said once, and
+    // again when it changes.
+    let mut refused: Option<(std::mem::Discriminant<NoGoogleToken>, u16)> = None;
     loop {
         let Some(strong) = shared.upgrade() else {
             return;
@@ -283,7 +284,7 @@ async fn renew(shared: Weak<Shared>) {
         }
         match asked {
             Ok(held) => {
-                if std::mem::take(&mut refused) {
+                if refused.take().is_some() {
                     tracing::info!("the VM's token is renewed again");
                 }
                 let same = strong
@@ -304,8 +305,16 @@ async fn renew(shared: Weak<Shared>) {
                 }
             }
             Err(error) => {
-                if !std::mem::replace(&mut refused, true) {
+                let kind = (
+                    std::mem::discriminant(&error),
+                    match &error {
+                        NoGoogleToken::Status { status, .. } => *status,
+                        _ => 0,
+                    },
+                );
+                if refused != Some(kind) {
                     tracing::warn!(%error, "the VM's token was not renewed; the last is used while it lasts, and asked for again until it is");
+                    refused = Some(kind);
                 }
                 drop(strong);
                 tokio::time::sleep(AGAIN).await;

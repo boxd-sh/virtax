@@ -160,8 +160,9 @@ pub(crate) async fn refreshing(host: Weak<HostCredentials>, mut expires: Timesta
         return;
     };
     let mut asked = tokio::time::Instant::now();
-    // Whether the last ask failed: a failure is said once while it lasts.
-    let mut refused = false;
+    // What the last ask failed as, while failures last: said once, and
+    // again when it changes.
+    let mut refused: Option<(std::mem::Discriminant<NoHostKey>, u16)> = None;
     loop {
         let left = Timestamp::now().duration_until(expires);
         let left = match left.is_negative() {
@@ -184,13 +185,21 @@ pub(crate) async fn refreshing(host: Weak<HostCredentials>, mut expires: Timesta
         match host.refresh().await {
             Ok(until) => {
                 expires = until;
-                if std::mem::take(&mut refused) {
+                if refused.take().is_some() {
                     tracing::info!("the host's credentials are renewed again");
                 }
             }
             Err(error) => {
-                if !std::mem::replace(&mut refused, true) {
+                let kind = (
+                    std::mem::discriminant(&error),
+                    match &error {
+                        NoHostKey::Status { status, .. } => *status,
+                        _ => 0,
+                    },
+                );
+                if refused != Some(kind) {
                     tracing::warn!(%error, "the host's credentials were not renewed; the last are used while they last, and asked for again until they are");
+                    refused = Some(kind);
                 }
                 tokio::time::sleep(AGAIN).await;
             }
