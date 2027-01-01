@@ -657,23 +657,6 @@ impl Running {
     }
 }
 
-/// A thread of a machine that runs already, spawned by `builder` to run
-/// `work`; one that cannot be spawned is said (`then`, what is lost) and the
-/// machine runs on without it.
-fn spawned_or_said<T: Send + 'static>(
-    builder: std::thread::Builder,
-    then: &str,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Option<std::thread::JoinHandle<T>> {
-    match builder.spawn(work) {
-        Ok(spawned) => Some(spawned),
-        Err(error) => {
-            tracing::error!(%error, "a thread of the running machine cannot be made: {then}");
-            None
-        }
-    }
-}
-
 /// Plugs the net the machine was saved with in again under its new address,
 /// once the machine runs: the new device goes in the moment the guest lets
 /// the old one go, or the vmm takes it away, under the one lock, so that no
@@ -1720,11 +1703,9 @@ impl Built {
             )
             .context("cannot tell the machine it was carried on")?;
         }
-        let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
-        steps.mark("started");
-        // From here the machine runs: nothing below ends the start with an
-        // error, which would leave the memory it wrote taken for new by the
-        // next start in this vmm. What cannot be done is said.
+        // What is done beside the machine's processors is set going before
+        // they start: nothing after their start ends the start with an
+        // error, which would leave the memory they wrote taken for new.
         if how != How::Booted {
             let mut changed: Vec<usize> = lock(&root)
                 .stale()
@@ -1741,18 +1722,16 @@ impl Built {
             }
             if !changed.is_empty() {
                 let root = root.clone();
-                spawned_or_said(
-                    std::thread::Builder::new().name("virtax-grown".into()),
-                    "its devices that changed while it was away cannot be told so",
-                    move || {
+                std::thread::Builder::new()
+                    .name("virtax-grown".into())
+                    .spawn(move || {
                         for _ in 0..5 {
                             for slot in &changed {
                                 lock(&root).config_changed(*slot);
                             }
                             std::thread::sleep(std::time::Duration::from_millis(200));
                         }
-                    },
-                );
+                    })?;
             }
             let stale = match fittings.boot {
                 crate::fitting::Boot::Firmware { .. } => lock(&root)
@@ -1780,19 +1759,21 @@ impl Built {
                     net.clone(),
                     tap.clone(),
                 );
-                replugs.extend(spawned_or_said(
-                    std::thread::Builder::new().name("virtax-replug".into()),
-                    "a net of it cannot be plugged in again",
-                    move || {
-                        if let Err(error) =
-                            replace_stale(&maker, &hotplug, &running, slot, &net, &tap)
-                        {
-                            tracing::error!(net = %net.name, error = format!("{error:#}"), "cannot plug the net in again");
-                        }
-                    },
-                ));
+                replugs.push(
+                    std::thread::Builder::new()
+                        .name("virtax-replug".into())
+                        .spawn(move || {
+                            if let Err(error) =
+                                replace_stale(&maker, &hotplug, &running, slot, &net, &tap)
+                            {
+                                tracing::error!(net = %net.name, error = format!("{error:#}"), "cannot plug the net in again");
+                            }
+                        })?,
+                );
             }
         }
+        let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
+        steps.mark("started");
         steps.mark("told");
         steps.log(how.said());
         Ok(Vm {
@@ -2544,25 +2525,5 @@ pub mod save_testing {
         {
             between(vm);
         }
-    }
-}
-
-#[cfg(test)]
-mod spawned_tests {
-    /// A thread of a running machine that cannot be made (here, asked for
-    /// more stack than any host has) is said and left out: the start it is
-    /// part of does not fail after the processors ran, and one that can be
-    /// made runs.
-    #[test]
-    fn a_thread_that_cannot_be_made_once_the_machine_runs_is_said_and_left_out() {
-        let never = super::spawned_or_said(
-            std::thread::Builder::new().stack_size(usize::MAX),
-            "nothing",
-            || 1,
-        );
-        assert!(never.is_none());
-        let made = super::spawned_or_said(std::thread::Builder::new(), "nothing", || 2)
-            .expect("an ordinary thread is made");
-        assert_eq!(made.join().unwrap(), 2);
     }
 }
