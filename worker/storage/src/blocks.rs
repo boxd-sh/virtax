@@ -348,7 +348,8 @@ impl Inner {
     /// Says the attaches of `volume` by `pid` counted and not yet said, as
     /// the vmm is gone.
     fn untold(&self, volume: &VolumeName, pid: Pid) {
-        if let Some(mut attaches) = locked(&self.restarts).remove(&(volume.clone(), pid)) {
+        let attaches = locked(&self.restarts).remove(&(volume.clone(), pid));
+        if let Some(mut attaches) = attaches {
             said_untold(volume, pid, attaches.restarts.untold());
         }
     }
