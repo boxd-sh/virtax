@@ -1,0 +1,121 @@
+#!/bin/bash
+# worker/try/drop-forms whole, against stand-ins made here, so that nothing reaches a cluster or a host: vx answers
+# as a cluster's vx does, a machine's command runs here (iperf3 a stand-in giving iperf3's JSON), scp copies nothing,
+# and ssh answers the worker's taps, its table and its counters from the case's files, keeping every nft write.
+#
+# Cases, each with what drop-forms must end with:
+#   pass     the worker's table as the worker writes it: every turn of the three forms has its line, each form put
+#            and taken out, the table read back as found, the outside server ended, everything removed
+#   earlier  a chain of a form already on the worker: it does nothing at all (no machine, no nft write, no server)
+#
+# usage: drop-forms-test [CASE...]       prints one line per case, then PASS or FAIL
+set -uo pipefail
+tool=$(cd "$(dirname "$0")" && pwd)
+here=$(mktemp -d)
+trap '[ "${FORMS_TEST_KEEP:-0}" = 1 ] && echo "kept: $here" || rm -rf "$here"' EXIT
+bin=$here/bin
+mkdir -p "$bin"
+
+cat >"$bin/vx" <<'EOF'
+#!/bin/bash
+[ "$1" = --json ] && shift
+log() { echo "$*" >>"$STAND/vx.log"; }
+case "$1 $2" in
+"machine list") echo '{"machines":[]}' ;;
+"network create") log "made network net_1"; echo '{"id":"net_1"}' ;;
+"disk from-image") log "made disk dsk_base"; echo '{"id":"dsk_base"}' ;;
+"disk wait") ;;
+"disk copy") log "made disk dsk_m"; echo '{"id":"dsk_m"}' ;;
+"machine create") log "made machine mch_m"; echo vxfr0 >>"$STAND/taps"; echo '{"id":"mch_m"}' ;;
+"machine exec")
+    shift 2
+    while [ "$1" != -- ]; do shift; done
+    shift
+    exec "$@" ;;
+"machine stop") ;;
+"machine remove") log "removed machine $3" ;;
+"disk remove") log "removed disk $3" ;;
+"network remove") log "removed network $3" ;;
+*) echo "the stand-in vx does not know: $*" >&2; exit 1 ;;
+esac
+EOF
+
+cat >"$bin/ssh" <<'EOF'
+#!/bin/bash
+while [ "$1" = -o ]; do shift 2; done
+host=$1
+shift
+command="$*"
+case "$command" in
+*"sudo -n true"*) exit 0 ;;
+*"sudo -n nft -f -"*)
+    written=$(cat)
+    echo "$written" | head -3 | tr '\n' ' ' >>"$STAND/nft.log"; echo >>"$STAND/nft.log"
+    case "$written" in
+    *"chain leaving { type filter hook forward"*) echo "chain out" >"$STAND/shape"; printf 'counter untranslated\nchain leaving\nchain untranslating\n' >>"$STAND/shape" ;;
+    *"chain outward { type filter hook postrouting"*) echo "chain out" >"$STAND/shape"; printf 'counter untranslated\nchain outward\n' >>"$STAND/shape" ;;
+    *"delete chain ip virtax-net outward"*) echo "chain out" >"$STAND/shape" ;;
+    esac
+    exit 0 ;;
+*"list table ip virtax-net"*) sed 's/^/\t/; s/$/ {/' "$STAND/shape" ;;
+*"list chain ip virtax-net out"*) printf '\t\toifname "eno9" ip saddr @nets masquerade\n' ;;
+*tun_flags*) cat "$STAND/taps" 2>/dev/null; exit 0 ;;
+*tx_dropped*) echo "$((RANDOM % 50)) 0 0" ;;
+*"mkdir -p"*) exit 0 ;;
+*"setsid ./iperf3"*) echo 4242 ;;
+*"kill 4242"*) echo killed >"$STAND/server"; exit 0 ;;
+*) echo "the stand-in ssh does not know: $command" >&2; exit 1 ;;
+esac
+EOF
+
+cat >"$bin/scp" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+cat >"$bin/iperf3" <<'EOF'
+#!/bin/bash
+echo '{"end":{"sum_received":{"bits_per_second":9300000000},"sum_sent":{"retransmits":3}}}'
+EOF
+chmod +x "$bin"/*
+
+failed=0
+run_case() {
+    local case=$1 stand=$here/$1 status made removed
+    mkdir -p "$stand"
+    echo "chain out" >"$stand/shape"
+    [ "$case" = earlier ] && echo "chain outward" >>"$stand/shape"
+    PATH=$bin:$PATH STAND=$stand FORMS_IMAGE=stand-in FORMS_IPERF3=/bin/true FORMS_OUTSIDE_SSH=out FORMS_OUTSIDE=192.0.2.9 \
+        FORMS_TURNS=2 FORMS_SECONDS=1 "$tool/drop-forms" w1 "$stand/out" >"$stand/said" 2>&1
+    status=$?
+    made=$(grep -c '^made' "$stand/vx.log" 2>/dev/null)
+    removed=$(grep -c '^removed' "$stand/vx.log" 2>/dev/null)
+    case $case in
+    pass)
+        local runs olds news back
+        runs=$(awk -F '\t' 'NR > 1 && $3 == 9300' "$stand/out/runs.tsv" 2>/dev/null | wc -l)
+        olds=$(grep -c 'chain leaving { type filter hook forward' "$stand/nft.log" 2>/dev/null)
+        news=$(grep -c 'chain outward { type filter hook postrouting' "$stand/nft.log" 2>/dev/null)
+        back=$(grep -c "the worker's table is as it was found" "$stand/said")
+        if [ $status = 0 ] && [ "$runs" = 6 ] && [ "$olds" = 2 ] && [ "$news" = 2 ] && [ "$back" = 1 ] &&
+            [ -e "$stand/server" ] && [ "$made" = 4 ] && [ "$removed" = 4 ] && [ "$(grep -c . "$stand/out/summary.tsv")" = 4 ]; then
+            echo "pass: ok (6 runs, each form twice, the table as found, the server ended, 4 made and removed)"
+        else
+            echo "pass: FAILED: status $status, runs $runs, olds $olds, news $news, back $back, made $made, removed $removed; $(tail -3 "$stand/said" | tr '\n' ' ')"
+            failed=1
+        fi ;;
+    earlier)
+        if [ $status = 2 ] && grep -q "is not as the worker writes it" "$stand/said" && [ ! -s "$stand/nft.log" ] &&
+            [ ! -s "$stand/vx.log" ] && [ ! -e "$stand/server" ]; then
+            echo "earlier: ok (refused, nothing written, nothing made)"
+        else
+            echo "earlier: FAILED: status $status, nft $(wc -l <"$stand/nft.log" 2>/dev/null), made $made; $(tail -3 "$stand/said" | tr '\n' ' ')"
+            failed=1
+        fi ;;
+    esac
+}
+
+for case in "${@:-pass earlier}"; do
+    for one in $case; do run_case "$one"; done
+done
+[ $failed = 0 ] && echo PASS || echo FAIL
+[ $failed = 0 ]

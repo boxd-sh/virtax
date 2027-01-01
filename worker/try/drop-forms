@@ -1,0 +1,223 @@
+#!/bin/bash
+# What the forms of the drop of untranslated segments cost the one figure they were seen to move: what a machine's
+# tap drops while the outside sends to it. Run it from a host outside the cluster, as a caller (vx), with ssh and
+# sudo -n to the worker and to the outside host. On the worker it changes the outside card's table by hand, one form
+# at a time, taking each out after its turn; it touches nothing else there.
+#
+# A machine of its own (labelled FORMS_LABEL, image FORMS_IMAGE with iperf3, FORMS_CPUS (2) vCPUs) on WORKER, on a
+# network of its own; its tap is found as the tap new on the worker once it runs. An iperf3 server on FORMS_OUTSIDE_SSH
+# (FORMS_IPERF3, a static iperf3 copied there for the run), reached at FORMS_OUTSIDE:FORMS_PORT.
+#
+# FORMS_TURNS (10) turns, each the three forms in an order turned by one each turn:
+#   none  the table as the worker writes it (the translation alone);
+#   old   a base chain `leaving` on the forward hook: `ct state invalid jump untranslating`, and in `untranslating`
+#         `oifname CARD ip saddr @nets counter name untranslated drop`;
+#   new   a base chain `outward` on postrouting at srcnat + 1: `oifname CARD ip saddr @nets counter name untranslated
+#         drop`, the card tested first.
+# In each form one run: the machine asks the outside's server to send (iperf3 -R) over FORMS_FLOWS (64) connections for
+# FORMS_SECONDS (10), its first FORMS_OMIT (1) left out. Around each run: the machine's tap's tx_dropped (what waited
+# for the vmm and was dropped), the worker's backlogs' drops (softnet_stat), and the counter `untranslated` (none
+# when the form has none). The worker's card is read from the translation's rule.
+#
+# One line a run in OUT/runs.tsv: turn form mbit_s retrans tap_drops softnet untranslated; and per form the median of
+# the turns with the spread (max - min against the median) of the throughput and of the tap's drops, in
+# OUT/summary.tsv. Nothing is judged: it measures.
+#
+# It refuses to start unless the worker's table has the chain `out` alone (no chain of either form, no counter
+# `untranslated`), and it ends, whatever happens, with every chain and counter of the forms taken out and the table's
+# chains read back as it found them (OUT/table-before.txt, OUT/table-after.txt).
+#
+# usage: drop-forms WORKER OUT
+# needs: vx (or VX=...), jq, ssh with sudo -n to WORKER and FORMS_OUTSIDE_SSH (JUDGE_SSH="NAME=user@host ..."),
+# FORMS_IMAGE, FORMS_IPERF3, FORMS_OUTSIDE_SSH and FORMS_OUTSIDE (all required); FORMS_PORT (17301), FORMS_LABEL
+# (virtax.test=drop-forms), FORMS_CPUS, FORMS_TURNS, FORMS_FLOWS, FORMS_SECONDS, FORMS_OMIT, FORMS_KEEP=1 keeps the
+# machine. It refuses to start beside machines it did not make (alone.sh); what is labelled virtax.beside=yes is not
+# counted, and never touched.
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+[ $# -eq 2 ] || { echo "usage: drop-forms WORKER OUT" >&2; exit 2; }
+worker=$1 out=$2
+vx=${VX:-vx}
+image=${FORMS_IMAGE:?FORMS_IMAGE names an image with iperf3}
+iperf=${FORMS_IPERF3:?FORMS_IPERF3 names a static iperf3 that runs on the outside host}
+outside_ssh=${FORMS_OUTSIDE_SSH:?FORMS_OUTSIDE_SSH names the outside host to run the server on}
+outside=${FORMS_OUTSIDE:?FORMS_OUTSIDE is the address the outside host serves at}
+port=${FORMS_PORT:-17301}
+label=${FORMS_LABEL:-virtax.test=drop-forms}
+cpus=${FORMS_CPUS:-2}
+turns=${FORMS_TURNS:-10}
+flows=${FORMS_FLOWS:-64}
+seconds=${FORMS_SECONDS:-10}
+omit=${FORMS_OMIT:-1}
+forms=(none old new)
+mkdir -p "$out" || exit 2
+state=$(mktemp -d /tmp/drop-forms.XXXXXX)
+outside_dir=/tmp/drop-forms-$$
+
+say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$out/run.log" >&2; }
+json() { "$vx" --json "$@"; }
+ssh_to() {
+    local pair
+    for pair in ${JUDGE_SSH:-}; do
+        [ "${pair%%=*}" = "$1" ] && { echo "${pair#*=}"; return; }
+    done
+    echo "$1"
+}
+on_host() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "$2" </dev/null; }
+on_worker_nft() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$worker")" 'sudo -n nft -f -'; }
+made() { echo "$1 $2" >>"$state/made"; }
+taps_of() { on_host "$1" 'for f in /sys/class/net/*/tun_flags; do f=${f%/tun_flags}; echo "${f##*/}"; done' 2>/dev/null | sort; }
+# The chains and counters of the worker's outside table, one a line: what is compared before and after.
+table_shape() { on_host "$worker" "sudo -n nft list table ip virtax-net" | grep -E '^\s*(chain|counter) ' | sed 's/ {$//; s/^\s*//'; }
+
+# Takes every chain and counter of both forms out, there or not, in one write.
+take_forms() {
+    on_worker_nft <<'EOF'
+add chain ip virtax-net leaving
+add chain ip virtax-net untranslating
+add chain ip virtax-net outward
+flush chain ip virtax-net leaving
+flush chain ip virtax-net untranslating
+flush chain ip virtax-net outward
+delete chain ip virtax-net leaving
+delete chain ip virtax-net untranslating
+delete chain ip virtax-net outward
+add counter ip virtax-net untranslated
+delete counter ip virtax-net untranslated
+EOF
+}
+
+put_form() { # FORM
+    case $1 in
+    none) return 0 ;;
+    old) on_worker_nft <<EOF
+table ip virtax-net {
+	counter untranslated { }
+	chain leaving { type filter hook forward priority filter; policy accept; }
+	chain untranslating { }
+}
+add rule ip virtax-net leaving ct state invalid jump untranslating
+add rule ip virtax-net untranslating oifname "$card" ip saddr @nets counter name untranslated drop
+EOF
+        ;;
+    new) on_worker_nft <<EOF
+table ip virtax-net {
+	counter untranslated { }
+	chain outward { type filter hook postrouting priority srcnat + 1; policy accept; }
+}
+add rule ip virtax-net outward oifname "$card" ip saddr @nets counter name untranslated drop
+EOF
+        ;;
+    esac
+}
+
+# The tap's tx_dropped, the backlogs' drops and the counter: "tap softnet untranslated".
+counters() {
+    on_host "$worker" "t=\$(cat /sys/class/net/$tap/statistics/tx_dropped)
+        n=0; while read -r _ d _; do n=\$((n + 0x\$d)); done </proc/net/softnet_stat
+        c=\$(sudo -n nft list counter ip virtax-net untranslated 2>/dev/null | sed -n 's/.*packets \([0-9]*\).*/\1/p')
+        echo \$t \$n \${c:-0}"
+}
+
+cleanup() {
+    local kind id
+    if [ -n "${card:-}" ]; then
+        take_forms 2>>"$out/nft.err"
+        table_shape >"$out/table-after.txt" 2>>"$out/nft.err"
+        if [ -s "$out/table-before.txt" ] && cmp -s "$out/table-before.txt" "$out/table-after.txt"; then
+            say "the worker's table is as it was found: $(paste -sd' ' "$out/table-after.txt")"
+        else
+            say "THE WORKER'S TABLE IS NOT AS IT WAS FOUND: see $out/table-before.txt and $out/table-after.txt"
+        fi
+    fi
+    if [ -s "$state/outside.pid" ]; then
+        on_host "$outside_ssh" "kill $(cat "$state/outside.pid") 2>/dev/null; rm -rf $outside_dir"
+        say "the outside server is ended and $outside_dir removed"
+    fi
+    if [ "${FORMS_KEEP:-0}" = 1 ]; then
+        say "kept: $(tr '\n' ' ' <"$state/made" 2>/dev/null)"
+        return
+    fi
+    [ -s "$state/made" ] || return 0
+    while read -r kind id <&3; do
+        case $kind in
+        machine) "$vx" machine stop "$id" --force --wait >/dev/null 2>&1; "$vx" machine remove "$id" >/dev/null 2>&1 ;;
+        disk) sleep 2; "$vx" disk remove "$id" >/dev/null 2>&1 ;;
+        network) for _ in 1 2 3 4 5 6; do "$vx" network remove "$id" >/dev/null 2>&1 && break; sleep 5; done ;;
+        esac
+    done 3< <(tac "$state/made")
+    say "removed what it made: $(wc -l <"$state/made") things"
+}
+
+trap 'cleanup; rm -rf "$state"' EXIT
+trap 'exit 143' TERM INT
+. "$here/alone.sh"
+alone_or_refuse drop-forms --mine "$label" "$vx" --json machine list
+for host in "$worker" "$outside_ssh"; do
+    on_host "$host" 'sudo -n true' 2>/dev/null || { say "ssh $(ssh_to "$host") with sudo -n does not work (JUDGE_SSH)"; exit 2; }
+done
+table_shape >"$out/table-before.txt" 2>>"$out/nft.err"
+if [ "$(cat "$out/table-before.txt")" != "chain out" ]; then
+    say "the worker's table is not as the worker writes it (chain out alone): $(paste -sd' ' "$out/table-before.txt"): nothing is done"
+    exit 2
+fi
+card=$(on_host "$worker" "sudo -n nft list chain ip virtax-net out" | sed -n 's/.*oifname "\([^"]*\)" ip saddr @nets.*masquerade.*/\1/p' | sort -u)
+[ "$(grep -c . <<<"$card")" = 1 ] || { say "not one card in the translation: '$card'"; card=; exit 2; }
+say "drop-forms: $worker, card $card; outside $outside:$port on $outside_ssh; $turns turns of ${forms[*]}; $flows flows for $seconds s"
+
+on_host "$outside_ssh" "mkdir -p $outside_dir" || { say "cannot make $outside_dir on $outside_ssh"; exit 2; }
+scp -q -o BatchMode=yes "$iperf" "$(ssh_to "$outside_ssh"):$outside_dir/iperf3" || { say "cannot copy iperf3 to $outside_ssh"; exit 2; }
+on_host "$outside_ssh" "cd $outside_dir && (setsid ./iperf3 -s -p $port >iperf.log 2>&1 & echo \$!)" >"$state/outside.pid" ||
+    { say "the outside server does not start"; exit 2; }
+
+net=$(json network create --name fr-net --label "$label" | jq -r '.id // empty')
+[ -n "$net" ] && made network "$net"
+base=$(json disk from-image "$image" --name fr-image --label "$label" | jq -r '.id // empty')
+[ -n "$base" ] && made disk "$base"
+[ -n "$net" ] && [ -n "$base" ] && "$vx" disk wait "$base" >/dev/null || { say "the network or the image disk is not made"; exit 1; }
+before=$(taps_of "$worker")
+disk=$(json disk copy --name fr-m-disk --label "$label" "$base" | jq -r '.id // empty')
+[ -n "$disk" ] && made disk "$disk"
+"$vx" disk wait "$disk" >/dev/null || { say "the machine's disk is not ready"; exit 1; }
+answer=$(json machine create --name fr-m --label "$label" --on "$worker" --cpus "$cpus" --memory 2G \
+    --net "eth0=$net" --command sleep --command infinity "$disk" 2>&1)
+machine=$(jq -r '.id // empty' <<<"$answer" 2>/dev/null)
+[ -n "$machine" ] || { say "the machine is not made: $(tr '\n' ' ' <<<"$answer" | cut -c1-300)"; exit 1; }
+made machine "$machine"
+until=$((SECONDS + 600))
+until "$vx" machine exec --no-terminal --timeout 10s "$machine" -- true >/dev/null 2>&1; do
+    [ $SECONDS -lt $until ] || { say "the machine does not answer"; exit 1; }
+    sleep 3
+done
+tap=$(comm -13 <(echo "$before") <(taps_of "$worker"))
+[ "$(grep -c . <<<"$tap")" = 1 ] || { say "not one new tap on $worker: '$(tr '\n' ' ' <<<"$tap")'"; exit 1; }
+say "fr-m on $worker: tap $tap"
+
+printf 'turn\tform\tmbit_s\tretrans\ttap_drops\tsoftnet\tuntranslated\n' >"$out/runs.tsv"
+for turn in $(seq 1 "$turns"); do
+    for k in 0 1 2; do
+        form=${forms[$(((k + turn - 1) % 3))]}
+        put_form "$form" 2>>"$out/nft.err" || { say "the form $form is refused: $(tail -1 "$out/nft.err")"; exit 1; }
+        c0=$(counters)
+        line=$("$vx" machine exec --no-terminal --timeout "$((seconds + 60))s" "$machine" -- \
+            iperf3 -c "$outside" -p "$port" -R -P "$flows" -t "$seconds" -O "$omit" -J 2>/dev/null)
+        c1=$(counters)
+        take_forms 2>>"$out/nft.err"
+        mbps=$(jq -r '.end.sum_received.bits_per_second // empty' <<<"$line" 2>/dev/null)
+        retrans=$(jq -r '.end.sum_sent.retransmits // 0' <<<"$line" 2>/dev/null)
+        [ -n "$mbps" ] || { say "turn $turn $form: iperf3 gave no figure"; printf '%s\t%s\t-\n' "$turn" "$form" >>"$out/runs.tsv"; continue; }
+        awk -v t="$turn" -v f="$form" -v m="$mbps" -v r="$retrans" -v a="$c0" -v b="$c1" 'BEGIN {
+            split(a, x, " "); split(b, y, " ")
+            printf "%s\t%s\t%.0f\t%d\t%d\t%d\t%d\n", t, f, m / 1e6, r, y[1] - x[1], y[2] - x[2], y[3] - x[3] }' >>"$out/runs.tsv"
+        say "turn $turn $form: $(tail -1 "$out/runs.tsv" | cut -f3-)"
+    done
+done
+
+awk -F '\t' 'NR > 1 && $3 != "-" { m[$2] = m[$2] " " $3; d[$2] = d[$2] " " $5 }
+    function med(s,   x, n, i, j, t) { n = split(s, x, " "); for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (x[j] + 0 < x[i] + 0) { t = x[i]; x[i] = x[j]; x[j] = t }
+        lo = x[1]; hi = x[n]; return n % 2 ? x[(n + 1) / 2] : (x[n / 2] + x[n / 2 + 1]) / 2 }
+    END { for (f in m) { a = med(m[f]); sa = a > 0 ? 100 * (hi - lo) / a : 0; b = med(d[f]); sb = b > 0 ? 100 * (hi - lo) / b : 0
+        printf "%s\t%.0f\t%.1f\t%.0f\t%.1f\n", f, a, sa, b, sb } }' "$out/runs.tsv" | sort >"$state/summary"
+{ printf 'form\tmbit_s\tspread_pct\ttap_drops\tspread_pct\n'; cat "$state/summary"; } >"$out/summary.tsv"
+say "done: $out/runs.tsv, $out/summary.tsv"
