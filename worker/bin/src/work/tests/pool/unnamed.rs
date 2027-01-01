@@ -475,3 +475,57 @@ async fn a_merged_on_its_way_is_an_own_report_pending_of_its_layer() {
         .await;
     pool.down().await;
 }
+
+fn told_merged(into: &LayerName) -> wire::told::Told {
+    wire::told::Told::Merged(wire::TellMerged {
+        volume: String::from("dsk-u"),
+        run: vec![String::from(LIVE)],
+        into: into.0.clone(),
+        places: Some(wire::Places { places: Vec::new() }),
+    })
+}
+
+/// A Merged told, and reported, before this worker judges whether to give
+/// its merge up holds the give-up back: the merge is judged on its way, and
+/// not kept as forgotten.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merged_reported_before_its_merge_is_judged_holds_the_give_up_back() {
+    let (pool, writer) = up(27).await;
+    let heard = crate::link::Hearing::default();
+    let into = LayerName::from("dsk-u.merged");
+    writer.hold_reports_back(true);
+    crate::link::heard_for_test(&*writer, &heard, told_merged(&into)).await;
+    assert_eq!(
+        heard.give_up_merge_unless(&*writer, &into),
+        crate::cluster::MergedFate::Pending,
+        "a Merged reported first holds the give-up back"
+    );
+    assert!(!heard.is_merge_forgotten(&into), "not kept as forgotten");
+    writer.hold_reports_back(false);
+    pool.down().await;
+}
+
+/// A Merged told after this worker gave its merge up is never reported: a
+/// worker that ordered a merge forgotten never reports it merged, whatever
+/// the server says after, so the record never names a layer the server let
+/// go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merged_told_after_its_merge_is_given_up_is_never_reported() {
+    let (pool, writer) = up(28).await;
+    let heard = crate::link::Hearing::default();
+    let into = LayerName::from("dsk-u.merged");
+    let merged = crate::state::AnyLayer::Disk(into.clone());
+    assert_eq!(
+        heard.give_up_merge_unless(&*writer, &into),
+        crate::cluster::MergedFate::Neither,
+        "nothing of the merge in the record: given up"
+    );
+    writer.hold_reports_back(true);
+    crate::link::heard_for_test(&*writer, &heard, told_merged(&into)).await;
+    assert!(
+        !writer.own_report_pending(&merged),
+        "the Merged told after the give-up is not reported"
+    );
+    writer.hold_reports_back(false);
+    pool.down().await;
+}

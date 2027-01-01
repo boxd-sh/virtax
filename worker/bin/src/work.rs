@@ -7581,7 +7581,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             // Taken, pending and neither judged from one read: a Merged of it
             // agreed between two reads would be in neither, and a Forget then
             // would leave the chains naming a layer the server let go.
-            match self.parts.cluster.merged_fate(&into) {
+            match self
+                .parts
+                .link
+                .heard
+                .give_up_merge_unless(&*self.parts.cluster, &into)
+            {
                 crate::cluster::MergedFate::Taken => continue,
                 crate::cluster::MergedFate::Pending => {
                     later.push((volume, run, into));
@@ -7673,6 +7678,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     fn give_up_merge(&self, volume: &VolumeName, into: &LayerName) {
         tracing::info!(%volume, %into, "a merge of a disk's frozen layers the record never took is given up");
         self.parts.cluster.merge_over(into);
+        self.parts.link.heard.merge_forgotten(into);
         self.parts
             .link
             .order(Order::Forget(vec![LocalLayer::Disk(into.clone())]));
@@ -11321,7 +11327,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             if under_way.get(&volume) == Some(&(run.clone(), into.clone())) {
                 continue;
             }
+            // One this worker ordered forgotten is never asked again: its
+            // Merged would not be reported.
             let lent = wanted
+                && !self.parts.link.heard.is_merge_forgotten(&into)
                 && !under_way.contains_key(&volume)
                 && self.parts.cluster.merging(&into, &run).is_ok();
             match lent {
@@ -11332,7 +11341,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
                 false => {
                     drop(under_way);
-                    self.give_up_merge(&volume, &into);
+                    // Judged again under the lock a told Merged is reported
+                    // under: one reported since the read above holds it back.
+                    match self
+                        .parts
+                        .link
+                        .heard
+                        .give_up_merge_unless(&*self.parts.cluster, &into)
+                    {
+                        crate::cluster::MergedFate::Taken => {}
+                        crate::cluster::MergedFate::Pending => later.push((volume, run, into)),
+                        crate::cluster::MergedFate::Neither => self.give_up_merge(&volume, &into),
+                    }
                 }
             }
         }
@@ -11366,6 +11386,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     lock(&self.disk_merges_wait).remove(&volume);
                     tracing::info!(%id, %volume, first = %merge.run[0], last = %merge.run[merge.run.len() - 1], layers = merge.run.len(), places = merge.places, %into, rule = ?merge.rule, "a disk's frozen layers are merged");
                     under_way.insert(volume.clone(), (merge.run.clone(), into.clone()));
+                    self.parts.link.heard.merge_asked(&into);
                     self.parts.link.order(Order::Merge {
                         volume,
                         run: merge.run,

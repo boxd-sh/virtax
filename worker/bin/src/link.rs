@@ -678,6 +678,11 @@ pub struct Hearing {
     /// From rules 17: the disks whose let-go word waits for a merge of them
     /// under way, and since when.
     held_lets_go: Mutex<BTreeMap<VolumeName, Instant>>,
+    /// From rules 17: the merged layers of merges this worker has ordered
+    /// forgotten, until it orders a merge into one again. A Merged of one,
+    /// told after, is never reported: the server that was told to forget it
+    /// lets it go.
+    forgotten_merges: Mutex<BTreeSet<LayerName>>,
     changed: watch::Sender<u64>,
     unanswered: Mutex<Vec<Order>>,
     last_heard: Mutex<Instant>,
@@ -737,6 +742,7 @@ impl Default for Hearing {
         Self {
             heard: Mutex::default(),
             held_lets_go: Mutex::default(),
+            forgotten_merges: Mutex::default(),
             changed: watch::Sender::default(),
             unanswered: Mutex::default(),
             last_heard: Mutex::new(Instant::now()),
@@ -1187,6 +1193,53 @@ impl Hearing {
         }
         let mut heard = self.heard.lock().expect("what was heard is not poisoned");
         heard.unfinished_merges.extend(merges);
+    }
+
+    /// From rules 17: whether this worker's merge into `into` is given up,
+    /// judged from one read of the record ([`Cluster::merged_fate`]) under
+    /// the lock a told Merged is reported under: given up only when the
+    /// record neither took it nor has its Merged on its way, and then kept
+    /// as forgotten, so that a Merged of it told after is never reported.
+    pub fn give_up_merge_unless<C: Cluster>(
+        &self,
+        cluster: &C,
+        into: &LayerName,
+    ) -> crate::cluster::MergedFate {
+        let mut forgotten = self
+            .forgotten_merges
+            .lock()
+            .expect("the forgotten merges are not poisoned");
+        let fate = cluster.merged_fate(into);
+        if fate == crate::cluster::MergedFate::Neither {
+            forgotten.insert(into.clone());
+        }
+        fate
+    }
+
+    /// From rules 17: keeps the merge into `into` as forgotten here, given
+    /// up whatever the record has of it.
+    pub fn merge_forgotten(&self, into: &LayerName) {
+        self.forgotten_merges
+            .lock()
+            .expect("the forgotten merges are not poisoned")
+            .insert(into.clone());
+    }
+
+    /// From rules 17: a merge into `into` is ordered again: its Merged is
+    /// reported.
+    pub fn merge_asked(&self, into: &LayerName) {
+        self.forgotten_merges
+            .lock()
+            .expect("the forgotten merges are not poisoned")
+            .remove(into);
+    }
+
+    /// Whether this worker has ordered the merge into `into` forgotten.
+    pub fn is_merge_forgotten(&self, into: &LayerName) -> bool {
+        self.forgotten_merges
+            .lock()
+            .expect("the forgotten merges are not poisoned")
+            .contains(into)
     }
 
     /// Whether a merge of `volume` ordered here waits for its answer.
@@ -2533,8 +2586,25 @@ async fn hear<C: Cluster>(
                             *segments = only;
                         }
                         let nothing = matches!(&change, Change::GivenBack { segments, .. } if segments.is_empty());
-                        if !nothing {
-                            register_unless_known(cluster, heard, change);
+                        match &change {
+                            _ if nothing => {}
+                            // Under the lock its give-up is judged under: a
+                            // Merged of a merge ordered forgotten is never
+                            // reported, and one reported first holds the
+                            // give-up back.
+                            Change::Merged { into, .. } => {
+                                let forgotten = heard
+                                    .forgotten_merges
+                                    .lock()
+                                    .expect("the forgotten merges are not poisoned");
+                                match forgotten.contains(into) {
+                                    true => {
+                                        tracing::info!(%into, "told merged of a merge this worker ordered forgotten: not reported")
+                                    }
+                                    false => register_unless_known(cluster, heard, change.clone()),
+                                }
+                            }
+                            _ => register_unless_known(cluster, heard, change),
                         }
                         // A merge's own word is the record's first: only
                         // then is a let-go held for it said.
