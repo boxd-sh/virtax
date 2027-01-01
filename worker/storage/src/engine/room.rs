@@ -152,7 +152,7 @@ struct BackingOff {
     freed: u64,
 }
 
-fn allocated(path: &Path) -> u64 {
+pub(super) fn allocated(path: &Path) -> u64 {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => fs::read_dir(path)
             .map(|entries| {
@@ -302,6 +302,22 @@ impl Engine {
                 0
             }
         }
+    }
+
+    /// What [`Engine::make_room`] could free now, were it asked for all of
+    /// it: nothing is let go of to find it.
+    pub(super) fn could_free(&self) -> u64 {
+        let mut could = self.unclaimed_bytes();
+        could += super::store::set_aside_bytes(&self.shared.layers_root);
+        for (_, _, path) in self.closed_and_whole() {
+            could += allocated(&path);
+        }
+        for layer in self.open_layers() {
+            if !self.is_pinned(&layer.name) {
+                could += layer.droppable_bytes();
+            }
+        }
+        could
     }
 
     /// Lets go of local copies of what is in the pool until `want` bytes are
@@ -565,6 +581,22 @@ impl Engine {
     /// reserve and a margin of 1/64 of the disk, room is made for twice the
     /// margin above the reserve; and until there is that much free, what a
     /// read fetches from the pool is not kept.
+    /// This worker's disk as the watcher last looked at it, if it has.
+    pub(super) fn local_room(&self) -> Option<LocalRoom> {
+        let seen = self
+            .kept_room
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        seen.map(|seen| LocalRoom {
+            free: seen.free,
+            reserve: seen.reserve,
+            total: seen.total,
+            look: seen.look,
+            fresh: seen.at.elapsed() <= FRESH,
+        })
+    }
+
     pub fn room_seen(&self, free: u64, reserve: u64, total: u64) {
         let margin = total / 64;
         let enough = reserve.saturating_add(2 * margin);
@@ -636,4 +668,16 @@ mod tests {
         );
         assert_eq!(BACK_OFF_MOST, Duration::from_secs(30));
     }
+}
+
+/// This worker's disk as last looked at: its free bytes, the reserve the
+/// guests' writes keep, its size, and which look it was.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LocalRoom {
+    pub(super) free: u64,
+    pub(super) reserve: u64,
+    pub(super) total: u64,
+    pub(super) look: u64,
+    /// Whether the look is fresh enough to act on (see `FRESH`).
+    pub(super) fresh: bool,
 }
