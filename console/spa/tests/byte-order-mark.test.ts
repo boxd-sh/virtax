@@ -26,3 +26,14 @@ test("two names that differ by a mark are shown as two", () => {
 test("the console's fake keeps a mark where it decodes a path", () => {
   expect(decode(new Uint8Array([...mark, ...utf8("/a.txt")]))).toBe("﻿/a.txt");
 });
+
+test("the console's fake reads a given certificate as control does: a mark before -----BEGIN begins no block", async () => {
+  const { fakeApi } = await import("../src/api/fake");
+  const fake = fakeApi(() => "rows");
+  const pem = "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUQ3Z0bW9yZXRo\n-----END CERTIFICATE-----\n";
+  const store = await fake.secret.createStore({ secrets: { plain: new Uint8Array(utf8(pem)), marked: new Uint8Array([...mark, ...utf8(pem)]), k: new Uint8Array(utf8("key")) } });
+  if (!("id" in store)) throw new Error("a store");
+  const given = (name: string) => fake.certificate.given({ certificate: { store: store.id, name }, key: { store: store.id, name: "k" } });
+  expect(await given("plain")).not.toHaveProperty("failure");
+  expect(await given("marked")).toMatchObject({ failure: "invalid" });
+});

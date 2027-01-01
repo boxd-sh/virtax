@@ -116,7 +116,8 @@ function limited(described: W | null | undefined): void {
 }
 
 function pems(bytes: Uint8Array): { label: string; der: Buffer }[] | undefined {
-  const lines = new TextDecoder().decode(bytes).split(/\r?\n/);
+  // As its bytes say, a byte-order mark kept: as control reads a PEM, a line that begins with one begins no block.
+  const lines = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes).split(/\r?\n/);
   const found: { label: string; der: Buffer }[] = [];
   for (let at = 0; at < lines.length; at += 1) {
     if (!lines[at]!.startsWith("-----BEGIN ")) continue;
