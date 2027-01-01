@@ -211,7 +211,6 @@ fn detach(runtime: &tokio::runtime::Handle, blocks: &Path, volume: &str, attachm
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "#3053: its disk holds level, but by round 200 to 280 a write the guest makes as a merged layer is swapped in is never answered, in the storage server"]
 async fn a_machine_hibernated_and_woken_four_hundred_times_writing_a_little_between_holds_a_level_number_of_places()
  {
     virtax_storage::reserve_for_tests(1 << 30);
