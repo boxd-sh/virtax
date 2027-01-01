@@ -1,6 +1,5 @@
 //! A place freed below where a worker's grants have come, within one agreed
-//! state, is granted again: a grant never skips a free place, nor says the
-//! pool is full while the worker's share has one.
+//! state, is granted again: a grant takes the lowest free place of its share.
 
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 
@@ -55,7 +54,7 @@ async fn a_place_whose_delete_ends_while_a_grant_waits_is_granted_next() {
         async move { writer.grant(&memory("next")).await }
     })
     .await
-    .expect("the grant does not panic")
+    .expect("the grant ends")
     .expect("a place");
     assert_eq!(
         (next.on.clone(), next.at),
@@ -65,7 +64,7 @@ async fn a_place_whose_delete_ends_while_a_grant_waits_is_granted_next() {
     gate.notify_one();
     let waited = waiting
         .await
-        .expect("the waiting grant does not panic")
+        .expect("the waiting grant ends")
         .expect("a place");
     assert_ne!((waited.on, waited.at), freed);
     pool.down().await;
@@ -134,7 +133,7 @@ async fn a_place_whose_give_back_leaves_its_way_while_a_grant_waits_is_granted_n
         async move { writer.grant(&memory("next")).await }
     })
     .await
-    .expect("the grant does not panic")
+    .expect("the grant ends")
     .expect("a place");
     assert_eq!(
         (next.on.clone(), next.at),
@@ -144,7 +143,7 @@ async fn a_place_whose_give_back_leaves_its_way_while_a_grant_waits_is_granted_n
     gate.notify_one();
     let waited = waiting
         .await
-        .expect("the waiting grant does not panic")
+        .expect("the waiting grant ends")
         .expect("a place");
     assert_ne!((waited.on, waited.at), freed);
     writer.hold_reports_back(false);
