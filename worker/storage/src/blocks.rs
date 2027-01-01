@@ -163,14 +163,44 @@ pub mod removal_held {
 
     static HELD: Mutex<Vec<(String, Arc<Held>)>> = Mutex::new(Vec::new());
 
+    /// The test's side of a hold: dropped, as a test that fails half way
+    /// drops it, it lets the session go on, and holds no later one.
+    pub struct Hold {
+        held: Arc<Held>,
+    }
+
+    impl Hold {
+        /// The hold itself, to wait on from another thread.
+        pub fn held(&self) -> Arc<Held> {
+            Arc::clone(&self.held)
+        }
+    }
+
+    impl std::ops::Deref for Hold {
+        type Target = Held;
+
+        fn deref(&self) -> &Held {
+            &self.held
+        }
+    }
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            HELD.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(_, held)| !Arc::ptr_eq(held, &self.held));
+            self.held.go();
+        }
+    }
+
     /// The next session of `volume` to end waits before it removes its
-    /// socket.
-    pub fn before_removal(volume: &str) -> Arc<Held> {
+    /// socket, until the hold answered lets it go on or is dropped.
+    pub fn before_removal(volume: &str) -> Hold {
         let held = Arc::new(Held::default());
         HELD.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((volume.to_owned(), Arc::clone(&held)));
-        held
+        Hold { held }
     }
 
     /// Waits, for a session of `volume` held here, until the test lets it

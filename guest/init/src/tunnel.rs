@@ -130,10 +130,10 @@ impl Socket {
         })
     }
 
-    fn connect(&self) -> io::Result<UnixStream> {
-        let stream = self.within(|name| std::os::unix::net::UnixStream::connect(name))?;
-        stream.set_nonblocking(true)?;
-        UnixStream::from_std(stream)
+    /// Connects without waiting: a listener whose queue is full answers
+    /// [`io::ErrorKind::WouldBlock`], and is tried again ([`patiently`]).
+    fn connect_now(&self) -> io::Result<UnixStream> {
+        UnixStream::from_std(self.within(unix_now)?)
     }
 
     /// Binds the socket with its mode, and gives it to `owner` through a
@@ -323,61 +323,71 @@ async fn connect_as(
     spot: Spot,
     also: Option<SocketAddr>,
 ) -> Result<Connection, Status> {
-    enum Made {
-        Tcp(std::net::TcpStream),
-        Unix(std::os::unix::net::UnixStream),
-    }
-    let root = match &spot {
-        Spot::Socket(_) => Some(world_root(world).map_err(|error| unreachable(&error))?),
-        Spot::Port(_) => None,
+    let failed = |error: io::Error| match refused_to_the_user(&error) {
+        true => nothing_listens(),
+        false => unreachable(&error),
     };
-    let made = tokio::task::spawn_blocking(move || {
-        as_user(&user, root.as_ref(), || match (spot, root.as_ref()) {
-            (Spot::Port(address), _) => {
-                let deadline = std::time::Instant::now() + PATIENCE;
-                match std::net::TcpStream::connect_timeout(&address, PATIENCE) {
-                    // The second place within what is left of the patience;
-                    // whatever keeps it from answering, the first refusal is
-                    // the answer: nothing listens there.
-                    Err(first) if refused(&first) && also.is_some() => {
-                        let left = deadline.saturating_duration_since(std::time::Instant::now());
-                        match also.filter(|_| !left.is_zero()) {
-                            Some(also) => {
-                                std::net::TcpStream::connect_timeout(&also, left).map_err(|_| first)
-                            }
-                            None => Err(first),
-                        }
-                    }
-                    made => made,
+    let user = Arc::new(user);
+    match spot {
+        // Begun as the user, whose socket it is, and waited for on the
+        // runtime: a caller that goes ends the wait, and no thread is held.
+        Spot::Port(address) => {
+            let deadline = tokio::time::Instant::now() + PATIENCE;
+            let begin = |address: SocketAddr| {
+                let user = Arc::clone(&user);
+                async move {
+                    tokio::task::spawn_blocking(move || as_user(&user, None, || tcp_begun(address)))
+                        .await
+                        .unwrap_or_else(|error| Err(io::Error::other(error)))
                 }
-                .map(Made::Tcp)
+            };
+            let first = match begin(address).await {
+                Ok(begun) => tcp_made(begun, deadline).await,
+                Err(error) => Some(Err(error)),
+            };
+            let made = match first {
+                // The second place within what is left of the patience;
+                // whatever keeps it from answering, the first refusal is the
+                // answer: nothing listens there.
+                Some(Err(first)) if refused(&first) && also.is_some() => {
+                    let also = also.expect("a second place");
+                    match begin(also).await {
+                        Ok(begun) => match tcp_made(begun, deadline).await {
+                            Some(Ok(stream)) => Some(Ok(stream)),
+                            Some(Err(_)) | None => Some(Err(first)),
+                        },
+                        Err(_) => Some(Err(first)),
+                    }
+                }
+                made => made,
+            };
+            match made {
+                Some(Ok(stream)) => Ok(Connection::Tcp(stream)),
+                Some(Err(error)) => Err(failed(error)),
+                None => Err(Status::unavailable(format!(
+                    "no answer from {address} within {} seconds",
+                    PATIENCE.as_secs()
+                ))),
             }
-            (Spot::Socket(path), Some(root)) => {
-                let (_, name) = entered(root, &path)?;
-                std::os::unix::net::UnixStream::connect(Path::new(OsStr::from_bytes(&name)))
-                    .map(Made::Unix)
-            }
-            (Spot::Socket(_), None) => Err(io::Error::from_raw_os_error(libc::ENOENT)),
-        })
-    })
-    .await
-    .map_err(|error| Status::internal(error.to_string()))?;
-    let made = match made {
-        Ok(made) => made,
-        Err(error) if refused_to_the_user(&error) => return Err(nothing_listens()),
-        Err(error) => return Err(unreachable(&error)),
-    };
-    let connection = match made {
-        Made::Tcp(stream) => stream
-            .set_nonblocking(true)
-            .and_then(|()| TcpStream::from_std(stream))
-            .map(Connection::Tcp),
-        Made::Unix(stream) => stream
-            .set_nonblocking(true)
-            .and_then(|()| UnixStream::from_std(stream))
-            .map(Connection::Unix),
-    };
-    connection.map_err(|error| unreachable(&error))
+        }
+        Spot::Socket(path) => {
+            let root = Arc::new(world_root(world).map_err(|error| unreachable(&error))?);
+            let stream = patiently(move || {
+                as_user(&user, Some(&root), || {
+                    let (_, name) = entered(&root, &path)?;
+                    unix_now(Path::new(OsStr::from_bytes(&name)))
+                })
+            })
+            .await
+            .map_err(|unmade| match unmade {
+                Unmade::Failed(error) => failed(error),
+                Unmade::NoAnswer => no_answer_from_the_socket(),
+            })?;
+            UnixStream::from_std(stream)
+                .map(Connection::Unix)
+                .map_err(|error| unreachable(&error))
+        }
+    }
 }
 
 /// A socket that names neither the user it is for nor the user it is
@@ -480,6 +490,112 @@ fn ipv6_loopback(to: Option<&Place>) -> Option<SocketAddr> {
     }
 }
 
+/// A connection to the unix socket `name`, from this thread's working
+/// directory and as this thread's user, made without waiting: one whose
+/// listener's queue is full fails at once as [`io::ErrorKind::WouldBlock`].
+fn unix_now(name: &Path) -> io::Result<std::os::unix::net::UnixStream> {
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr};
+    let socket = nix::sys::socket::socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+        None,
+    )?;
+    nix::sys::socket::connect(socket.as_raw_fd(), &UnixAddr::new(name)?)?;
+    Ok(std::os::unix::net::UnixStream::from(socket))
+}
+
+/// A connection to `address` begun as this thread's user, whose socket is that
+/// user's, without waiting for it: [`tcp_made`] waits on the runtime.
+fn tcp_begun(address: SocketAddr) -> io::Result<std::net::TcpStream> {
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, SockaddrStorage};
+    let family = match address {
+        SocketAddr::V4(_) => AddressFamily::Inet,
+        SocketAddr::V6(_) => AddressFamily::Inet6,
+    };
+    let socket = nix::sys::socket::socket(
+        family,
+        SockType::Stream,
+        SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+        None,
+    )?;
+    match nix::sys::socket::connect(socket.as_raw_fd(), &SockaddrStorage::from(address)) {
+        Ok(()) | Err(Errno::EINPROGRESS) => Ok(std::net::TcpStream::from(socket)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Waits on the runtime, until `deadline`, for a connection [`tcp_begun`]: none
+/// when the deadline comes first.
+async fn tcp_made(
+    begun: std::net::TcpStream,
+    deadline: tokio::time::Instant,
+) -> Option<io::Result<TcpStream>> {
+    let stream = match TcpStream::from_std(begun) {
+        Ok(stream) => stream,
+        Err(error) => return Some(Err(error)),
+    };
+    match tokio::time::timeout_at(deadline, stream.writable()).await {
+        Err(_) => None,
+        Ok(Err(error)) => Some(Err(error)),
+        Ok(Ok(())) => Some(match stream.take_error() {
+            Ok(Some(error)) | Err(error) => Err(error),
+            Ok(None) => Ok(stream),
+        }),
+    }
+}
+
+/// Why a connection to a socket was not made.
+enum Unmade {
+    Failed(io::Error),
+    /// The socket's listener took none within [`PATIENCE`].
+    NoAnswer,
+}
+
+fn no_answer_from_the_socket() -> Status {
+    Status::unavailable(format!(
+        "no answer from the socket within {} seconds",
+        PATIENCE.as_secs()
+    ))
+}
+
+/// Tries `attempt`, a connection that does not wait, until it is made or
+/// [`PATIENCE`] runs out: one whose listener's queue is full is tried again a
+/// moment later. Each try holds a thread for as long as a connect that does
+/// not wait takes, and none between tries, so a caller that goes ends it then
+/// and nothing of init is held for it (public 3266).
+async fn patiently<T: Send + 'static>(
+    attempt: impl Fn() -> io::Result<T> + Send + Sync + 'static,
+) -> Result<T, Unmade> {
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    let attempt = Arc::new(attempt);
+    let mut wait = Duration::from_millis(5);
+    loop {
+        let trying = Arc::clone(&attempt);
+        // A try that hangs (a mount on the socket's path that never answers)
+        // keeps its thread, as it must, but its caller is answered at the
+        // deadline and goes.
+        let tried =
+            match tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(move || trying()))
+                .await
+            {
+                Err(_) => return Err(Unmade::NoAnswer),
+                Ok(tried) => tried.unwrap_or_else(|error| Err(io::Error::other(error))),
+            };
+        match tried {
+            Ok(made) => return Ok(made),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(Unmade::Failed(error)),
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(Unmade::NoAnswer);
+        }
+        tokio::time::sleep(wait.min(deadline - now)).await;
+        wait = (wait * 2).min(Duration::from_millis(100));
+    }
+}
+
 fn refused(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::ConnectionRefused
 }
@@ -515,14 +631,16 @@ pub async fn connect(
             }
         }
         Spot::Socket(path) => {
-            let stream = tokio::task::spawn_blocking(move || {
+            let stream = patiently(move || {
                 locate(world, &path)?
-                    .map(|socket| socket.connect())
+                    .map(|socket| socket.connect_now())
                     .transpose()
             })
             .await
-            .map_err(|error| Status::internal(error.to_string()))?
-            .map_err(|error| unreachable(&error))?
+            .map_err(|unmade| match unmade {
+                Unmade::Failed(error) => unreachable(&error),
+                Unmade::NoAnswer => no_answer_from_the_socket(),
+            })?
             .ok_or_else(nothing_listens)?;
             Ok(Connection::Unix(stream))
         }
@@ -622,17 +740,19 @@ enum Sent {
 /// sends) or the service stops reading; the answers end, whole, once both
 /// directions have. A caller's side cut short resets the connection and fails
 /// the answers.
-fn in_halves<C, R>(
+fn in_halves<C, R, S>(
     connection: C,
     reset: Reset,
     first: Option<Chunk>,
-    mut requests: Streaming<R>,
+    mut requests: S,
     sent: fn(R) -> Option<Chunk>,
 ) -> BoxStream<Chunk>
 where
     C: AsyncRead + AsyncWrite + Send + 'static,
     R: Send + 'static,
+    S: tokio_stream::Stream<Item = Result<R, Status>> + Send + Unpin + 'static,
 {
+    use tokio_stream::StreamExt;
     let (mut reading, mut writing) = tokio::io::split(connection);
     let mut writer = tokio::spawn(async move {
         if let Some(chunk) = first
@@ -641,8 +761,8 @@ where
             return Sent::Stopped;
         }
         loop {
-            match requests.message().await {
-                Ok(Some(request)) => match sent(request) {
+            match requests.next().await {
+                Some(Ok(request)) => match sent(request) {
                     // The caller's side was cut short: the service is reset,
                     // never told an end (a unix socket is closed: it has no
                     // reset).
@@ -663,11 +783,11 @@ where
                     }
                     Some(_) | None => {}
                 },
-                Ok(None) => {
+                None => {
                     let _ = writing.shutdown().await;
                     return Sent::Ended;
                 }
-                Err(status) => return Sent::Cut(status),
+                Some(Err(status)) => return Sent::Cut(status),
             }
         }
     });
@@ -712,6 +832,9 @@ where
                     }
                     Err(error) => {
                         writer.abort();
+                        if ours.is_none() {
+                            let _ = (&mut writer).await;
+                        }
                         let _ = send
                             .send(Err(Status::unavailable(format!(
                                 "the connection broke: {error}"
@@ -746,17 +869,22 @@ where
 
 /// Carries a connection both ways for a caller that did not say halves, as
 /// tunnels always did: the end of what the service sends ends the tunnel, and
-/// what the caller sends after it is not carried.
-fn whole<C, R>(
+/// what the caller sends after it is not carried. The end, or the failure, is
+/// said only once the writer has stopped: an abort takes effect between two of
+/// its polls, and one under way would still carry what the caller sends once
+/// told.
+fn whole<C, R, S>(
     connection: C,
     first: Option<Chunk>,
-    mut requests: Streaming<R>,
+    mut requests: S,
     sent: fn(R) -> Option<Chunk>,
 ) -> BoxStream<Chunk>
 where
     C: AsyncRead + AsyncWrite + Send + 'static,
     R: Send + 'static,
+    S: tokio_stream::Stream<Item = Result<R, Status>> + Send + Unpin + 'static,
 {
+    use tokio_stream::StreamExt;
     let (mut reading, mut writing) = tokio::io::split(connection);
     let writer = tokio::spawn(async move {
         if let Some(chunk) = first
@@ -765,32 +893,32 @@ where
             return;
         }
         loop {
-            match requests.message().await {
-                Ok(Some(request)) => {
+            match requests.next().await {
+                Some(Ok(request)) => {
                     if let Some(chunk) = sent(request)
                         && writing.write_all(&chunk.bytes).await.is_err()
                     {
                         return;
                     }
                 }
-                Ok(None) => {
+                None => {
                     let _ = writing.shutdown().await;
                     std::future::pending::<()>().await;
                 }
-                Err(_) => return,
+                Some(Err(_)) => return,
             }
         }
     });
     let (send, receive) = mpsc::channel(16);
     tokio::spawn(async move {
         let mut buffer = vec![0; CHUNK];
-        loop {
+        let broke = loop {
             let read = tokio::select! {
                 read = reading.read(&mut buffer) => read,
-                () = send.closed() => break,
+                () = send.closed() => break None,
             };
             match read {
-                Ok(0) => break,
+                Ok(0) => break None,
                 Ok(read) => {
                     let chunk = Chunk {
                         bytes: buffer[..read].to_vec(),
@@ -798,20 +926,21 @@ where
                         cut: false,
                     };
                     if send.send(Ok(chunk)).await.is_err() {
-                        break;
+                        break None;
                     }
                 }
                 Err(error) => {
-                    let _ = send
-                        .send(Err(Status::unavailable(format!(
-                            "the connection broke: {error}"
-                        ))))
-                        .await;
-                    break;
+                    break Some(Status::unavailable(format!(
+                        "the connection broke: {error}"
+                    )));
                 }
             }
-        }
+        };
         writer.abort();
+        let _ = writer.await;
+        if let Some(status) = broke {
+            let _ = send.send(Err(status)).await;
+        }
     });
     Box::pin(ReceiverStream::new(receive))
 }
@@ -1325,6 +1454,180 @@ mod no_ipv6 {
         assert_eq!(
             refused.message(),
             "nothing listens there inside the machine"
+        );
+    }
+}
+
+#[cfg(test)]
+mod ends {
+    use std::pin::Pin;
+    use std::sync::mpsc as held;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_stream::StreamExt;
+    use tonic::Status;
+    use virtax_init_proto::init::Chunk;
+
+    use super::{Reset, in_halves, whole};
+
+    /// How long a caller's first poll is held before it has nothing.
+    const HOLD: Duration = Duration::from_millis(500);
+
+    /// What a caller sends, its first poll held on its thread: it says it is
+    /// held, then gives what the caller sent once told the tunnel's end, or,
+    /// after [`HOLD`], nothing yet.
+    struct Held {
+        held: Option<held::Sender<()>>,
+        late: held::Receiver<Vec<u8>>,
+    }
+
+    impl tokio_stream::Stream for Held {
+        type Item = Result<Vec<u8>, Status>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let late = match self.held.take() {
+                Some(held) => {
+                    let _ = held.send(());
+                    self.late.recv_timeout(HOLD).ok()
+                }
+                None => self.late.try_recv().ok(),
+            };
+            late.map_or(Poll::Pending, |bytes| Poll::Ready(Some(Ok(bytes))))
+        }
+    }
+
+    /// Without halves, a writer that is in a poll when the service ends what
+    /// it sends carries nothing the caller sends once told the tunnel is over:
+    /// the end is told only once the writer has stopped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_halves_nothing_the_caller_sends_once_told_the_end_reaches_the_service() {
+        let (inside, mut service) = tokio::io::duplex(1024);
+        let (says_held, is_held) = held::channel();
+        let (send_late, late) = held::channel();
+        let mut answers = whole(
+            inside,
+            None,
+            Held {
+                held: Some(says_held),
+                late,
+            },
+            |bytes| {
+                Some(Chunk {
+                    bytes,
+                    ended: false,
+                    cut: false,
+                })
+            },
+        );
+        tokio::task::spawn_blocking(move || is_held.recv())
+            .await
+            .expect("the wait")
+            .expect("the writer is held in its poll");
+        service
+            .shutdown()
+            .await
+            .expect("the service ends what it sends");
+        let told = tokio::time::timeout(Duration::from_secs(10), answers.next())
+            .await
+            .expect("the caller is told");
+        assert!(told.is_none(), "the tunnel is over: {told:?}");
+        let _ = send_late.send(b"late".to_vec());
+        let mut heard = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), service.read_to_end(&mut heard))
+            .await
+            .expect("the connection is closed")
+            .expect("the service reads");
+        assert_eq!(
+            String::from_utf8_lossy(&heard),
+            "",
+            "nothing the caller sent once told the end reached the service"
+        );
+    }
+
+    /// A connection whose reading fails once it is told to, and which says
+    /// each read after it was ended from inside.
+    struct Breaks {
+        broken: tokio::sync::oneshot::Receiver<()>,
+        read_after_end: std::sync::Arc<tokio::sync::Notify>,
+        ended: bool,
+    }
+
+    impl tokio::io::AsyncRead for Breaks {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if Pin::new(&mut self.broken).poll(context).is_ready() {
+                return Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()));
+            }
+            if self.ended {
+                self.read_after_end.notify_one();
+            }
+            Poll::Pending
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Breaks {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.ended = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// With halves, a connection that breaks after the caller has ended its
+    /// half, while the service still sends, is told to the caller as broken:
+    /// not as an end.
+    #[tokio::test]
+    async fn in_halves_a_connection_that_breaks_after_the_caller_ended_its_half_is_told_broken() {
+        let (break_it, broken) = tokio::sync::oneshot::channel();
+        let read_after_end = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut answers = in_halves(
+            Breaks {
+                broken,
+                read_after_end: std::sync::Arc::clone(&read_after_end),
+                ended: false,
+            },
+            Reset::Unix,
+            None,
+            tokio_stream::empty::<Result<Vec<u8>, Status>>(),
+            |bytes| {
+                Some(Chunk {
+                    bytes,
+                    ended: false,
+                    cut: false,
+                })
+            },
+        );
+        read_after_end.notified().await;
+        break_it.send(()).expect("the connection is there to break");
+        let told = tokio::time::timeout(Duration::from_secs(10), answers.next())
+            .await
+            .expect("the caller is told");
+        let Some(Err(status)) = told else {
+            panic!("the caller is told the connection broke, not an end: {told:?}");
+        };
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+        assert!(
+            status.message().starts_with("the connection broke"),
+            "{status:?}"
         );
     }
 }

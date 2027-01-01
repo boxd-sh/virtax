@@ -266,35 +266,32 @@ impl Objects for Remote {
     }
 
     fn head(&self, key: &str, by: Instant, done: crate::objects::HeadAnswer) {
-        let (client, key) = (self.fetcher.client().clone(), key_of(key));
+        let (fetcher, key) = (self.fetcher.clone(), key_of(key));
         self.handle.spawn(async move {
             let head = match key {
                 Err(failure) => Err(failure),
-                Ok(key) => match tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(by),
-                    client.head(&key),
-                )
-                .await
-                {
-                    Err(_) => Err(Failure::Late),
-                    Ok(Err(error)) => Err(Failure::Gone(error.to_string())),
-                    Ok(Ok(head)) => Ok(head.map(|head| (head.size, head.etag))),
-                },
+                Ok(key) => fetcher
+                    .head(&key, tokio::time::Instant::from_std(by))
+                    .await
+                    .map(|head| head.map(|head| (head.size, head.etag)))
+                    .map_err(Failure::from),
             };
             done(head);
         });
     }
 
     fn list(&self, prefix: &str, by: Instant, done: crate::objects::ListAnswer) {
-        let (client, prefix) = (self.fetcher.client().clone(), prefix.to_owned());
+        let (fetcher, prefix) = (self.fetcher.clone(), prefix.to_owned());
         self.handle.spawn(async move {
-            // Every page, up to the last: a list cut short at `by` is
-            // answered late, never as all there is.
-            let every = async {
+            // Every page, up to the last, each asked again on a passing
+            // failure by `by`: a list cut short at `by` is answered late,
+            // never as all there is.
+            let by = tokio::time::Instant::from_std(by);
+            let listed = async {
                 let mut keys = Vec::new();
                 let mut after: Option<String> = None;
                 loop {
-                    let page = client.list(&prefix, after.as_deref()).await?;
+                    let page = fetcher.list(&prefix, after.as_deref(), by).await?;
                     keys.extend(
                         page.objects
                             .into_iter()
@@ -302,17 +299,12 @@ impl Objects for Remote {
                     );
                     match page.next {
                         Some(next) => after = Some(next),
-                        None => return Ok::<_, Error>(keys),
+                        None => return Ok::<_, Failed>(keys),
                     }
                 }
-            };
-            let listed =
-                match tokio::time::timeout_at(tokio::time::Instant::from_std(by), every).await {
-                    Err(_) => Err(Failure::Late),
-                    Ok(Err(error)) if error.retryable() => Err(Failure::Gone(error.to_string())),
-                    Ok(Err(error)) => Err(Failure::Denied(error.to_string())),
-                    Ok(Ok(keys)) => Ok(keys),
-                };
+            }
+            .await
+            .map_err(Failure::from);
             done(listed);
         });
     }
@@ -341,26 +333,23 @@ async fn settle(
     data: &Bytes,
     by: tokio::time::Instant,
 ) -> Result<ETag, Failure> {
-    let client = fetcher.client();
+    let asked = |failed: Failed| match failed {
+        Failed::Refused(error) => error,
+        Failed::Deadline { .. } | Failed::Unsure => Error::Timeout(crate::Phase::FirstByte),
+    };
     let ours = tokio::time::timeout_at(by, async {
-        let Some(before) = client.head(key).await? else {
+        let Some(before) = fetcher.head(key, by).await.map_err(asked)? else {
             return Ok(None);
         };
         if before.size != u64::try_from(data.len()).unwrap_or(u64::MAX) {
             return Ok(None);
         }
         let mut there = vec![0; data.len()];
-        let count =
-            fetcher
-                .fetch_whole(key, 0, &mut there, by)
-                .await
-                .map_err(|failed| match failed {
-                    Failed::Refused(error) => error,
-                    Failed::Deadline { .. } | Failed::Unsure => {
-                        Error::Timeout(crate::Phase::FirstByte)
-                    }
-                })?;
-        let after = client.head(key).await?;
+        let count = fetcher
+            .fetch_whole(key, 0, &mut there, by)
+            .await
+            .map_err(asked)?;
+        let after = fetcher.head(key, by).await.map_err(asked)?;
         Ok::<_, Error>(
             (count == data.len() && there == data[..] && after.as_ref() == Some(&before))
                 .then_some(before.etag)

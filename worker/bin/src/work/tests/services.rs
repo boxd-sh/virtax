@@ -38,6 +38,8 @@ struct Seen {
     cuts: bool,
     after_replace: Option<Vec<String>>,
     slow: Slowed,
+    /// Where it writes the assets it says its machine sees: its trial's own.
+    place: Arc<OwnDirectory>,
 }
 
 /// What every stand-in vmm of a trial does slowly, and whether its calls are
@@ -171,7 +173,7 @@ impl Vmm for ServicesVmm {
                 &vmm::NoAssets {},
             ));
         }
-        let directory = std::env::temp_dir().join("virtax-services-seen");
+        let directory = self.0.lock().unwrap().place.path().join("seen");
         let name = assets.join("+").replace('/', "_");
         let file = directory.join(format!("{name}.assets"));
         std::fs::create_dir_all(&directory).map_err(|error| Status::internal(error.to_string()))?;
@@ -419,6 +421,8 @@ impl ServicesVmm {
 #[derive(Clone, Default)]
 struct ServicesProcesses {
     running: Arc<Mutex<BTreeMap<PathBuf, (CancellationToken, ServicesVmm)>>>,
+    /// The directory its vmms write in, the trial's alone.
+    place: Arc<OwnDirectory>,
     begun: Begun,
     heard: Heard,
     /// Every machine's init is the build before's.
@@ -502,6 +506,7 @@ impl Processes for ServicesProcesses {
                 replace_fails_once: self.replace_fails_once,
                 cuts: self.cuts,
                 slow: Arc::clone(&self.slow),
+                place: Arc::clone(&self.place),
                 ..Seen::default()
             })),
             self.begun.clone(),
