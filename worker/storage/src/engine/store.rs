@@ -68,6 +68,26 @@ pub(super) fn keep_past(from: &Path, into: &Path, first: u32) -> Result<Vec<Path
     Ok(kept)
 }
 
+/// What the parts set aside past a log's end under `root` take: what
+/// [`free_set_aside`] would free.
+pub(super) fn set_aside_bytes(root: &Path) -> u64 {
+    let Ok(layers) = fs::read_dir(root) else {
+        return 0;
+    };
+    layers
+        .filter_map(Result::ok)
+        .filter_map(|layer| fs::read_dir(layer.path()).ok())
+        .flat_map(|entries| entries.filter_map(Result::ok))
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.ends_with(PAST_THE_END))
+        })
+        .map(|entry| super::room::allocated(&entry.path()))
+        .sum()
+}
+
 /// Removes every part set aside past a log's end under `root`, the layers'
 /// dir, and answers the bytes freed: room comes before what was kept to be
 /// looked at.
@@ -1305,6 +1325,19 @@ impl LayerStore {
     /// fetched after it is kept in a file of its own; it answers the files
     /// set aside, which the caller deletes. Chunks still waiting to be kept
     /// are let go of, not kept: it waits only for those a keeper has in hand.
+    /// What [`LayerStore::drop_below`] of `to` would free: the files of the
+    /// segments that would lie wholly below the copy's own log.
+    pub fn bytes_below(&self, to: u64) -> u64 {
+        let from = self.local_from();
+        let local_from = if from == u64::MAX { from } else { from.max(to) };
+        self.ordinal_files()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|ordinal| (u64::from(*ordinal) + 1).saturating_mul(self.segment) <= local_from)
+            .map(|ordinal| super::room::allocated(&self.dir.join(ordinal.to_string())))
+            .sum()
+    }
+
     pub fn drop_below(&self, to: u64) -> Result<Vec<PathBuf>, StoreError> {
         // Set until the drop ends: a fetch that ends while it forgets what
         // was kept and sets the files aside is handed to its reader and not

@@ -4453,6 +4453,7 @@ impl Engine {
             .collect();
         used.extend(self.followed_layers());
         used.extend(self.pins.pinned());
+        used.extend(self.runs_under_way());
         used
     }
 
