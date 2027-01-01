@@ -456,13 +456,22 @@ impl Drop for Bounded {
     }
 }
 
+/// How often a log that its compaction left past its bound looks whether
+/// a keep has moved the state kept on disk on.
+const KEPT_MOVES: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Compacts `raft`'s log each time the entries it holds, as `held` follows
 /// them, pass `most` bytes: once for each entry applied since the last
 /// compaction, so that a log that holds more than `most` in entries after
-/// its snapshot waits for what comes next.
+/// its snapshot waits for what comes next. A compaction that leaves the log
+/// past `most` had its purge held back to the state kept on disk, at `kept`
+/// (a keep that failed, as on a full disk): the next waits for a keep to
+/// move that on, so that a node whose keeps fail does not try one for each
+/// entry it applies.
 pub(crate) fn bounded(
     raft: &Raft,
     mut held: tokio::sync::watch::Receiver<u64>,
+    kept: Arc<std::sync::atomic::AtomicU64>,
     most: u64,
 ) -> Bounded {
     let raft = raft.clone();
@@ -483,6 +492,7 @@ pub(crate) fn bounded(
                 }
             }
             let bytes = *held.borrow();
+            let kept_before = kept.load(std::sync::atomic::Ordering::Acquire);
             match compact(&raft).await {
                 Ok(done) => {
                     tracing::info!(
@@ -493,6 +503,18 @@ pub(crate) fn bounded(
                         "the cluster's log held more than its bound: a snapshot of the state is made, and the log purged up to it"
                     );
                     compacted = Some(done.snapshot);
+                    let left = *held.borrow();
+                    if left > most {
+                        tracing::warn!(
+                            bytes = left,
+                            most,
+                            kept = kept_before.checked_sub(1),
+                            "the cluster's log still holds more than its bound after its compaction: its purge is held back to the state kept on disk, and it is compacted again once a keep moves that on"
+                        );
+                        while kept.load(std::sync::atomic::Ordering::Acquire) <= kept_before {
+                            tokio::time::sleep(KEPT_MOVES).await;
+                        }
+                    }
                 }
                 Err(Uncompacted::NothingApplied) => {}
                 Err(Uncompacted::Stopped(_)) => return,

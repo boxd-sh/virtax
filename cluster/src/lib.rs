@@ -526,7 +526,7 @@ impl Cluster {
         )?;
         let log_bounded = shared
             .log_held()
-            .map(|held| raft::bounded(&raft, held, raft::log_held_at_most()));
+            .map(|(held, kept)| raft::bounded(&raft, held, kept, raft::log_held_at_most()));
         let repository = Arc::new(Repository::new(Some(shared), node.name().as_str()));
         let raft_metrics = raft::metrics::observe(&raft, &common.controls, Arc::clone(&repository));
         forget_who_left(&raft, network.clone());

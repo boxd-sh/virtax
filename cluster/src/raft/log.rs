@@ -110,6 +110,7 @@ impl Opened {
 pub(crate) struct Figured(
     std::sync::Weak<RwLock<Option<Opened>>>,
     watch::Receiver<u64>,
+    Arc<AtomicU64>,
 );
 
 impl Figured {
@@ -117,6 +118,12 @@ impl Figured {
     /// not held by it.
     pub(crate) fn held(&self) -> watch::Receiver<u64> {
         self.1.clone()
+    }
+
+    /// Where the log may be purged to: one past the last entry the state
+    /// kept on disk has applied.
+    pub(crate) fn kept(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.2)
     }
 
     /// What the log's store holds now; none while it is not open, or once
@@ -178,7 +185,7 @@ fn after(index: u64) -> u64 {
 impl Log {
     /// A handle on the log's store, for its figures.
     pub(crate) fn figured(&self) -> Figured {
-        Figured(Arc::downgrade(&self.opened), self.held())
+        Figured(Arc::downgrade(&self.opened), self.held(), self.kept())
     }
 
     pub fn open(at: &Path) -> io::Result<Self> {
