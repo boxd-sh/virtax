@@ -1150,12 +1150,20 @@ impl Shared {
         {
             let began = std::time::Instant::now();
             let given = giver.give_back_whole(whole, || leaving.is_gone());
-            given_back = given.is_some();
-            tracing::debug!(
-                given_mib = given.map(|given| given >> 20),
-                took_ms = began.elapsed().as_millis(),
-                "the memory of a machine that restarted itself is given back"
-            );
+            given_back = given.whole();
+            match given {
+                crate::vm::memory::Given::Whole(given) => tracing::debug!(
+                    given_mib = given >> 20,
+                    took_ms = began.elapsed().as_millis(),
+                    "the memory of a machine that restarted itself is given back"
+                ),
+                crate::vm::memory::Given::Stopped => {}
+                // Its boot gives the whole back again, as a boot over memory
+                // of the run before does.
+                crate::vm::memory::Given::Failed => tracing::warn!(
+                    "the memory of a machine that restarted itself could not all be given back: it is given back again as it boots"
+                ),
+            }
         }
         let mut holding = lock(&self.holding);
         let Holding::Busy(held) = &mut *holding else {
