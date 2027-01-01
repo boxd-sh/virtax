@@ -51,17 +51,36 @@ impl Layer {
 /// counted against the room of the next, so that two images resolved at
 /// once never ask more than the pool has beyond what it keeps.
 #[derive(Debug, Default)]
-pub struct Remakes(std::sync::Mutex<BTreeMap<String, (LayerName, u64)>>);
+pub struct Remakes(std::sync::Mutex<RemakesAsked>);
+
+#[derive(Debug, Default)]
+struct RemakesAsked {
+    asked: BTreeMap<String, (LayerName, u64)>,
+    /// The images whose disks were made from their older block for want of
+    /// room, said once each.
+    said: BTreeSet<String>,
+}
 
 impl Remakes {
+    /// The images whose older block was kept for want of room, said so.
+    #[cfg(test)]
+    pub fn said(&self) -> BTreeSet<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .said
+            .clone()
+    }
+
     /// The conversion `node` asks a disk resolved to `digest` be made by,
     /// [`State::conversion_asked`] counting what the remakes it asked before
     /// still need; a remake it asks is counted from then on.
     pub fn asked(&self, state: &State, node: &NodeName, digest: &str) -> u32 {
-        let mut asked = self
+        let mut remakes = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let RemakesAsked { asked, said } = &mut *remakes;
         asked.retain(|digest, _| {
             state
                 .image_rows
@@ -82,11 +101,70 @@ impl Remakes {
                 need.saturating_sub(held)
             })
             .sum();
-        let (conversion, remake) = state.conversion_asked(node, digest, still_needed);
-        if let (Some(need), Some(row)) = (remake, state.image_rows.get(digest)) {
-            asked.insert(String::from(digest), (row.layer.clone(), need));
+        let answer = state.conversion_asked(node, digest, still_needed);
+        match answer {
+            Asked::Own => {}
+            Asked::Anew { need } => {
+                if let Some(row) = state.image_rows.get(digest) {
+                    asked.insert(String::from(digest), (row.layer.clone(), need));
+                }
+                said.remove(digest);
+            }
+            Asked::Kept {
+                conversion,
+                need,
+                free,
+                kept,
+                pending,
+            } => {
+                if said.insert(String::from(digest)) {
+                    tracing::warn!(
+                        image = digest,
+                        block_conversion = conversion,
+                        conversion = virtax_images::CONVERSION,
+                        need,
+                        free,
+                        kept,
+                        pending,
+                        "the image's block stays of an older making: the pool has no room to make it anew beyond what it keeps for what is new, so the disk is made from the block there is, with the older making's faults, and the image is made anew at a later disk once there is room"
+                    );
+                }
+            }
         }
-        conversion
+        answer.conversion()
+    }
+}
+
+/// What a worker asks of a disk resolved to an image
+/// ([`State::conversion_asked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// This build's conversion, and no remake: a new image, one not made
+    /// yet, or one this conversion made.
+    Own,
+    /// This build's conversion, the image made anew, which takes about
+    /// `need` places.
+    Anew { need: u64 },
+    /// The block's own `conversion`, the disk made from the block there is:
+    /// `free` places (the unhanded among them) are not more than `kept`,
+    /// the new block's `need` and what the remakes asked before still need
+    /// (`pending`).
+    Kept {
+        conversion: u32,
+        need: u64,
+        free: u64,
+        kept: u64,
+        pending: u64,
+    },
+}
+
+impl Asked {
+    /// The conversion asked.
+    pub fn conversion(self) -> u32 {
+        match self {
+            Self::Own | Self::Anew { .. } => virtax_images::CONVERSION,
+            Self::Kept { conversion, .. } => conversion,
+        }
     }
 }
 
@@ -1190,30 +1268,23 @@ impl State {
             .sum()
     }
 
-    /// The conversion `node` asks a disk resolved to the image `digest` be
-    /// made by. From rules 17 the record makes an image's block anew for the
-    /// first disk that asks a newer conversion than the block's, and the old
-    /// block stays while any disk made from it lives: so this build's
-    /// conversion is asked for a block an older one made only while the
-    /// pool has room for the new block (about the old one's places) beyond
-    /// what it keeps for what is new, counting `pending`, the places this
-    /// worker's remakes asked already still need. Otherwise the block's own
-    /// conversion is asked, the disk is made from the block there is, as
-    /// before those rules, and the image is made anew at a later disk. A
-    /// block made before those rules counts as made by the oldest (0).
-    /// Answers the conversion, and the places a remake takes when it asks
-    /// one.
-    pub fn conversion_asked(
-        &self,
-        node: &NodeName,
-        digest: &str,
-        pending: u64,
-    ) -> (u32, Option<u64>) {
+    /// What `node` asks of a disk resolved to the image `digest`. From rules
+    /// 17 the record makes an image's block anew for the first disk that
+    /// asks a newer conversion than the block's, and the old block stays
+    /// while any disk made from it lives: so this build's conversion is
+    /// asked for a block an older one made only while the pool has room for
+    /// the new block (about the old one's places) beyond what it keeps for
+    /// what is new, counting `pending`, the places this worker's remakes
+    /// asked already still need. Otherwise the block's own conversion is
+    /// asked, the disk is made from the block there is, as before those
+    /// rules, and the image is made anew at a later disk. A block made
+    /// before those rules counts as made by the oldest (0).
+    pub fn conversion_asked(&self, node: &NodeName, digest: &str, pending: u64) -> Asked {
         let Some(row) = self.image_rows.get(digest) else {
-            return (virtax_images::CONVERSION, None);
+            return Asked::Own;
         };
         if !row.made || row.conversion >= virtax_images::CONVERSION {
-            return (virtax_images::CONVERSION, None);
+            return Asked::Own;
         }
         let need = self
             .layers
@@ -1222,10 +1293,16 @@ impl State {
             .max(1);
         let used = self.places_used();
         let free = self.free_places(node, &|on, at| used.holds(on, at)) + self.unhanded();
-        let wanted = self.kept(node).saturating_add(need).saturating_add(pending);
-        match free > wanted {
-            true => (virtax_images::CONVERSION, Some(need)),
-            false => (row.conversion, None),
+        let kept = self.kept(node);
+        match free > kept.saturating_add(need).saturating_add(pending) {
+            true => Asked::Anew { need },
+            false => Asked::Kept {
+                conversion: row.conversion,
+                need,
+                free,
+                kept,
+                pending,
+            },
         }
     }
 
@@ -2497,20 +2574,29 @@ mod tests {
         assert_eq!(roomy.kept(&node()), 64);
         assert_eq!(
             roomy.conversion_asked(&node(), "a", 0),
-            (virtax_images::CONVERSION, Some(10))
+            Asked::Anew { need: 10 }
         );
         // 80 places keep a quarter, 20: 25 free, not over 20 + 10.
         let short = with_image(80, &[("a", 10)], 45);
         assert_eq!(short.kept(&node()), 20);
-        assert_eq!(short.conversion_asked(&node(), "a", 0), (0, None));
+        assert_eq!(
+            short.conversion_asked(&node(), "a", 0),
+            Asked::Kept {
+                conversion: 0,
+                need: 10,
+                free: 25,
+                kept: 20,
+                pending: 0
+            }
+        );
         // Over by one place it is asked anew.
         let just = with_image(80, &[("a", 10)], 39);
         assert_eq!(
             just.conversion_asked(&node(), "a", 0),
-            (virtax_images::CONVERSION, Some(10))
+            Asked::Anew { need: 10 }
         );
         // Counting what other remakes still need.
-        assert_eq!(just.conversion_asked(&node(), "a", 1), (0, None));
+        assert_eq!(just.conversion_asked(&node(), "a", 1).conversion(), 0);
     }
 
     /// A new image, one not made yet and one made by this conversion ask this
@@ -2518,25 +2604,16 @@ mod tests {
     #[test]
     fn an_image_not_to_be_made_anew_asks_this_conversion_and_takes_nothing() {
         let mut state = with_image(80, &[("a", 10)], 45);
-        assert_eq!(
-            state.conversion_asked(&node(), "new", 0),
-            (virtax_images::CONVERSION, None)
-        );
+        assert_eq!(state.conversion_asked(&node(), "new", 0), Asked::Own);
         if let Some(row) = state.image_rows.get_mut("a") {
             row.made = false;
         }
-        assert_eq!(
-            state.conversion_asked(&node(), "a", 0),
-            (virtax_images::CONVERSION, None)
-        );
+        assert_eq!(state.conversion_asked(&node(), "a", 0), Asked::Own);
         if let Some(row) = state.image_rows.get_mut("a") {
             row.made = true;
             row.conversion = virtax_images::CONVERSION;
         }
-        assert_eq!(
-            state.conversion_asked(&node(), "a", 0),
-            (virtax_images::CONVERSION, None)
-        );
+        assert_eq!(state.conversion_asked(&node(), "a", 0), Asked::Own);
     }
 
     /// Two older images resolved at once, with room for one remake: the
@@ -2559,6 +2636,12 @@ mod tests {
             remakes.asked(&state, &node(), "b"),
             0,
             "counting a's remake"
+        );
+        assert_eq!(remakes.asked(&state, &node(), "b"), 0);
+        assert_eq!(
+            remakes.said(),
+            BTreeSet::from([String::from("b")]),
+            "b's block kept for want of room is said, once however many of its disks ask"
         );
         assert_eq!(
             remakes.asked(&state, &node(), "a"),
@@ -2594,6 +2677,10 @@ mod tests {
             remakes.asked(&state, &node(), "b"),
             virtax_images::CONVERSION,
             "a's old block gone, b is asked anew"
+        );
+        assert!(
+            remakes.said().is_empty(),
+            "asked anew, it is said again should its block be kept once more"
         );
     }
 
