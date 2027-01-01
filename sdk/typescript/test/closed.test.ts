@@ -4,6 +4,8 @@ import { proxyFor } from "../src/internal/wire.js";
 import { fake } from "../src/testing/fake.js";
 // @ts-expect-error: a plain module of the tests, shared with node.mjs
 import { afterClose, modes } from "./closed/closed.mjs";
+// @ts-expect-error: a plain module of the tests, shared with node.mjs
+import { asked } from "./closed/asked.mjs";
 
 // A closed client holds nothing open: not a connection still being made to an address that never answers (dropped,
 // not refused), whether the leader's own or the API's, nor a call under way. Each process ends within two seconds of
@@ -77,3 +79,15 @@ test("a call cut short by close is told the client is closed, not that the API d
     expect((cut as VirtaxError).failure).toEqual({ class: "unavailable", code: "closed", message: "the client is closed" });
   }
 });
+
+// An address that refuses at once (nothing listens there, or a proxy will not reach it) is asked at most once a slice
+// of a second, as grpc's own wait for a connection asked it, never again at once: 3 s of connect() ask it at most 4
+// times, and keep the processor busy for far less than that. (bun does not let node:net's connect be counted from
+// outside, so for bun the direct case is told by the processor time alone.)
+test("an address that refuses at once is asked at most once a slice, directly and through a proxy", async () => {
+  const got = (await asked(process.execPath)) as { proxied: number; directBusy: number; proxiedBusy: number };
+  expect(got.proxied).toBeGreaterThan(0);
+  expect(got.proxied).toBeLessThanOrEqual(4);
+  expect(got.directBusy).toBeLessThan(1_000);
+  expect(got.proxiedBusy).toBeLessThan(1_000);
+}, 60_000);

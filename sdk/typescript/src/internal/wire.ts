@@ -678,6 +678,13 @@ export class Wire {
       if (signal?.aborted) throw signal.reason;
       if (this.#closed) throw closedFailure();
       if (waiting.left() <= 0) throw this.#plain("does-not-answer");
+      // A node is asked at most once a slice: one that refuses at once (nothing listens, a proxy that will not reach
+      // it) is asked again only once the slice has passed, as grpc's own wait for a connection does.
+      const rest = slice - (Date.now() - started);
+      if (rest > 0 && !(await pausing(rest, ended))) {
+        if (signal?.aborted) throw signal.reason;
+        if (this.#closed) throw closedFailure();
+      }
       if (this.#outside === undefined) {
         this.#forget(way.target);
         if (this.#leader !== undefined) this.#leader = undefined;

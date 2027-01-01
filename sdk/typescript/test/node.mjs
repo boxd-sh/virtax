@@ -90,4 +90,10 @@ for (const mode of modes) {
   assert.ok(closed[mode].after < 2_000, `${mode} went on ${closed[mode].after} ms after close`);
 }
 assert.ok(closed["proxied"].answered && closed["proxied"].proxied > 0, `behind a proxy: ${JSON.stringify(closed["proxied"])}`);
+// An address that refuses at once is asked at most once a slice, directly and through a proxy (see closed.test.ts).
+const { asked } = await import("./closed/asked.mjs");
+const paced = await asked(process.execPath);
+assert.ok(paced.direct > 0 && paced.direct <= 4, `asked directly ${paced.direct} times in ${paced.within} ms`);
+assert.ok(paced.proxied > 0 && paced.proxied <= 4, `asked through the proxy ${paced.proxied} times in ${paced.within} ms`);
+assert.ok(paced.directBusy < 1_000 && paced.proxiedBusy < 1_000, `busy ${paced.directBusy} and ${paced.proxiedBusy} ms`);
 console.log("node: ok");
