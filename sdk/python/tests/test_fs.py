@@ -126,7 +126,7 @@ def test_a_byte_order_mark_is_kept_in_a_files_contents_and_in_a_name(control: st
         machine = running(client)
         client.fs.mkdir(machine, "/tmp/marked")
         client.fs.write(machine, "/tmp/marked/a.txt", b"plain")
-        written = client.fs.write(machine, "/tmp/marked/﻿a.txt", mark + b"a,b\n")
+        written = client.fs.write(machine, "/tmp/marked/\ufeffa.txt", mark + b"a,b\n")
         assert written.name == mark + b"a.txt"
         said = list(client.fs.read(machine, written.path))
         assert b"".join(one.bytes for one in said if isinstance(one, virtax.Chunk)) == mark + b"a,b\n"

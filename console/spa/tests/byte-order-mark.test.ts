@@ -14,7 +14,7 @@ test("a path with a mark in it, at its start, within and at its end, is shown wi
     [...utf8("/data/a.txt"), ...mark],
   ]) {
     const said = shown(new Uint8Array(path));
-    expect(said).toContain("﻿");
+    expect(said).toContain("\uFEFF");
     expect([...bytes(said)]).toEqual(path);
   }
 });
@@ -24,7 +24,7 @@ test("two names that differ by a mark are shown as two", () => {
 });
 
 test("the console's fake keeps a mark where it decodes a path", () => {
-  expect(decode(new Uint8Array([...mark, ...utf8("/a.txt")]))).toBe("﻿/a.txt");
+  expect(decode(new Uint8Array([...mark, ...utf8("/a.txt")]))).toBe("\uFEFF/a.txt");
 });
 
 test("the console's fake reads a given certificate as control does: a mark before -----BEGIN begins no block", async () => {

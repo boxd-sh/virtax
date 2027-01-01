@@ -48,7 +48,7 @@ test("a file's text that begins with a mark keeps it, and written back is the by
   });
   const text = await client.machine.fs.readText("mch_m1", "/data/sheet.csv");
   expect(text.charCodeAt(0)).toBe(0xfeff);
-  expect(text).toBe("﻿a,b\n1,2\n");
+  expect(text).toBe("\uFEFFa,b\n1,2\n");
   await client.machine.fs.write("mch_m1", "/data/sheet.csv", text);
   expect([...written!]).toEqual([...held]);
 });
@@ -68,11 +68,12 @@ test("two names that differ by a mark are two names, and the second is removed b
   });
   const [plain, marked] = await client.machine.fs.list("mch_m1", "/d");
   expect(plain!.name).toBe("a.txt");
-  expect(marked!.name).toBe("﻿a.txt");
+  expect(marked!.name).toBe("\uFEFFa.txt");
   expect(marked!.name).not.toBe(plain!.name);
-  expect(marked!.path).toBe("/d/﻿a.txt");
+  expect(marked!.path).toBe("/d/\uFEFFa.txt");
   await client.machine.fs.remove("mch_m1", `/d/${marked!.name}`);
   expect([...removed!]).toEqual([...marked!.pathBytes]);
+  expect([...removed!]).not.toEqual([...plain!.pathBytes]);
 });
 
 test("a link's target and a path made real keep a mark that begins them", async () => {
@@ -81,8 +82,8 @@ test("a link's target and a path made real keep a mark that begins them", async 
     "Fs.Stat": () => ({ ...entry(utf8("/l"), "ENTRY_TYPE_SYMLINK"), symlink: marked }),
     "Fs.Realpath": () => ({ path: new Uint8Array([...mark, ...utf8("/real")]) }),
   });
-  expect((await client.machine.fs.stat("mch_m1", "/l")).symlink).toBe("﻿target");
-  expect(await client.machine.fs.realpath("mch_m1", "/l")).toBe("﻿/real");
+  expect((await client.machine.fs.stat("mch_m1", "/l")).symlink).toBe("\uFEFFtarget");
+  expect(await client.machine.fs.realpath("mch_m1", "/l")).toBe("\uFEFF/real");
 });
 
 test("a failure that names a path names it with its mark", async () => {
@@ -91,9 +92,9 @@ test("a failure that names a path names it with its mark", async () => {
       throw new Failed("missing", "nothing is at this path", { path: new Uint8Array([...mark, ...utf8("x")]) });
     },
   });
-  const error = await client.machine.fs.readText("mch_m1", "﻿x").catch((caught: unknown) => caught);
+  const error = await client.machine.fs.readText("mch_m1", "\uFEFFx").catch((caught: unknown) => caught);
   expect(error).toBeInstanceOf(VirtaxError);
-  expect((error as VirtaxError).failure).toMatchObject({ path: "﻿x" });
+  expect((error as VirtaxError).failure).toMatchObject({ path: "\uFEFFx" });
 });
 
 test("the testing fake keeps two files whose names differ by a mark apart", async () => {
@@ -105,8 +106,8 @@ test("the testing fake keeps two files whose names differ by a mark apart", asyn
   const machine = await client.machine.create({ name: "m", cpus: 1, memory: GiB(1), from: await client.image.oci("docker.io/library/nginx:1.29"), devices: [client.machine.device.net({ network })] });
   await client.machine.fs.mkdir(machine, "/d");
   await client.machine.fs.write(machine, "/d/a.txt", "plain");
-  await client.machine.fs.write(machine, "/d/﻿a.txt", "marked");
-  expect((await client.machine.fs.list(machine, "/d")).map((one) => one.name).sort()).toEqual(["a.txt", "﻿a.txt"].sort());
+  await client.machine.fs.write(machine, "/d/\uFEFFa.txt", "marked");
+  expect((await client.machine.fs.list(machine, "/d")).map((one) => one.name).sort()).toEqual(["a.txt", "\uFEFFa.txt"].sort());
   expect(await client.machine.fs.readText(machine, "/d/a.txt")).toBe("plain");
-  expect(await client.machine.fs.readText(machine, "/d/﻿a.txt")).toBe("marked");
+  expect(await client.machine.fs.readText(machine, "/d/\uFEFFa.txt")).toBe("marked");
 });
