@@ -52,7 +52,12 @@ fn look(bench: &Bench) {
         .unwrap();
 }
 
-async fn until_given_back(bench: &Bench) {
+/// Waits for the give-back of the state's places. A state its keep was
+/// answered for is kept in the pool, and the record has its places sealed:
+/// the give-back frees nothing of them, as a give-back never frees a place
+/// sealed, and they go when the point does. A state never kept has its
+/// places free again.
+async fn until_given_back(bench: &Bench, kept: bool) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while !given_back(bench) {
             look(bench);
@@ -62,7 +67,13 @@ async fn until_given_back(bench: &Bench) {
     .await
     .expect("the state's places are given back");
     let state = bench.local.state();
-    assert!(state.points[&PointId::from(POINT)].segments.is_empty());
+    let point = &state.points[&PointId::from(POINT)];
+    assert_eq!(point.kept_in_pool, kept);
+    assert_eq!(
+        point.segments.is_empty(),
+        !kept,
+        "a kept state's places stay sealed; one never kept is given back"
+    );
 }
 
 async fn told_local(bench: &Bench) {
@@ -109,7 +120,7 @@ async fn a_failed_points_state_is_given_back_only_once_its_keep_is_answered() {
         })))
         .await
         .unwrap();
-    until_given_back(&bench).await;
+    until_given_back(&bench, true).await;
     bench.end().await;
 }
 
@@ -136,7 +147,7 @@ async fn a_failed_points_state_the_storage_server_still_writes_is_not_given_back
 
     bench.here.lock().unwrap().local = Vec::new();
     told_local(&bench).await;
-    until_given_back(&bench).await;
+    until_given_back(&bench, false).await;
     bench.end().await;
 }
 
