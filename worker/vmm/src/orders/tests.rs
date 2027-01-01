@@ -1385,3 +1385,62 @@ async fn a_call_asked_while_its_machine_is_held_still_waits_for_the_resume() {
     };
     assert_eq!(ended.details(), wrong_phase(Phase::Stopped).details());
 }
+
+/// What a test writes of its logs at info, kept to be read.
+#[derive(Clone, Default)]
+struct Kept(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Kept {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Kept {
+    type Writer = Kept;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// A machine that restarts itself every 30 ms, 600 times over 18 s, has the
+/// first ten restarts said and no more: no minute has passed since. Over
+/// ten minutes of it, one line a minute is added, with how many there were.
+#[test]
+fn a_machine_restarting_itself_hundreds_of_times_is_said_a_bounded_number_of_times() {
+    let kept = Kept::default();
+    let _logs = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(kept.clone())
+            .finish(),
+    );
+    let _not_alone = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let id = virtax_machine::MachineId::from("m");
+    let mut restarts = virtax_program::restarts::Restarts::default();
+    let mut now = std::time::Instant::now();
+    let mut lines = |count: usize| {
+        for _ in 0..count {
+            now += Duration::from_millis(30);
+            super::said_restart(&id, restarts.seen(now, 1));
+        }
+        String::from_utf8(kept.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("the machine restart"))
+            .count()
+    };
+    assert_eq!(lines(600), 10, "the first ten are said, one by one");
+    assert_eq!(
+        lines(20_000 - 600),
+        10 + 9,
+        "600 s of restarts: ten, then one line a minute"
+    );
+}

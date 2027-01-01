@@ -108,6 +108,12 @@ pub struct Setup<'a> {
 
 pub enum Beginning<'a> {
     Boot,
+    /// A boot of a machine that restarted itself: as [`Beginning::Boot`],
+    /// and its making is said only when `said`, beyond the first restarts
+    /// only counted, so that what is written of them stays bounded.
+    Restart {
+        said: bool,
+    },
     Carry(&'a saved::State),
 }
 
@@ -792,6 +798,8 @@ struct Steps {
     started: std::time::Instant,
     last: std::time::Instant,
     marks: Vec<(&'static str, u128)>,
+    /// Whether the making is said only at debug: a restart only counted.
+    quiet: bool,
 }
 
 impl Steps {
@@ -801,6 +809,7 @@ impl Steps {
             started: now,
             last: now,
             marks: Vec::new(),
+            quiet: false,
         }
     }
 
@@ -817,12 +826,12 @@ impl Steps {
             .iter()
             .map(|(step, us)| format!("{step}={us}"))
             .collect();
-        tracing::info!(
-            how,
-            total_us = self.started.elapsed().as_micros(),
-            steps_us = steps.join(" "),
-            "the machine is made"
-        );
+        let (total_us, steps_us) = (self.started.elapsed().as_micros(), steps.join(" "));
+        if self.quiet {
+            tracing::debug!(how, total_us, steps_us, "the machine is made");
+        } else {
+            tracing::info!(how, total_us, steps_us, "the machine is made");
+        }
     }
 }
 
@@ -920,6 +929,63 @@ impl Differing {
 
 #[cfg(test)]
 mod differing_tests;
+
+#[cfg(test)]
+mod made_said_tests {
+    use super::Steps;
+
+    #[derive(Clone, Default)]
+    struct Kept(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Kept {
+        type Writer = Kept;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// The making of a restart only counted is said at debug, never at
+    /// info: hundreds of restarts in a row write the first ten makings.
+    #[test]
+    fn a_restart_only_counted_says_its_making_at_debug_alone() {
+        let kept = Kept::default();
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(kept.clone())
+                .finish(),
+        );
+        let _not_alone = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let mut restarts = virtax_program::restarts::Restarts::default();
+        let mut now = std::time::Instant::now();
+        for _ in 0..300 {
+            now += std::time::Duration::from_millis(30);
+            let mut steps = Steps::new();
+            steps.quiet = !restarts.seen(now, 1).each();
+            steps.mark("set");
+            steps.log("booted");
+        }
+        let made = String::from_utf8(kept.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("the machine is made"))
+            .count();
+        assert_eq!(made, 10);
+    }
+}
 
 /// What a vmm builds a machine as, from the machine or from a state: a state
 /// is restored only into a machine built the same.
@@ -1805,9 +1871,10 @@ impl Vm {
         wanted: Wanted,
     ) -> anyhow::Result<Self> {
         match beginning {
-            Beginning::Boot => {
+            Beginning::Boot | Beginning::Restart { .. } => {
                 let shape = Shape::of_machine(setup.machine)?;
                 let mut built = Built::make(setup, shape, false)?;
+                built.steps.quiet = matches!(beginning, Beginning::Restart { said: false });
                 comeback::booted(&built.guest)?;
                 let entry = arch::boot(
                     &built.guest,

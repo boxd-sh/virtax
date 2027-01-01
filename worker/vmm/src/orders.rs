@@ -97,6 +97,9 @@ struct Held {
     /// How its disks end, while the machine ends itself: a stop given then
     /// says the machine gone, so that nothing waits on a storage server.
     leaving: Option<Arc<crate::vm::virtio::vhost_user::Leaving>>,
+    /// Its restarts of itself, as they are said: each of the first, and
+    /// beyond them only how many, at most once a minute.
+    restarts: virtax_program::restarts::Restarts,
 }
 
 enum Holding {
@@ -910,6 +913,18 @@ impl Shared {
         state: Option<&Saved>,
         paused: bool,
     ) -> anyhow::Result<()> {
+        self.boot_as(held, state, paused, None)
+    }
+
+    /// Boots `held` as [`Self::boot`] does; `restart` says it restarted
+    /// itself, and whether the boot is said as each is or only counted.
+    fn boot_as(
+        self: &Arc<Self>,
+        held: &mut Held,
+        state: Option<&Saved>,
+        paused: bool,
+        restart: Option<bool>,
+    ) -> anyhow::Result<()> {
         let named: Vec<&str> = held
             .fittings
             .taps
@@ -942,7 +957,13 @@ impl Shared {
         };
         let start = if paused { Vm::start_paused } else { Vm::start };
         let vm = match state {
-            None => start(setup, Beginning::Boot)?,
+            None => start(
+                setup,
+                match restart {
+                    Some(said) => Beginning::Restart { said },
+                    None => Beginning::Boot,
+                },
+            )?,
             Some(saved) => {
                 let decoding = std::time::Instant::now();
                 let state = crate::saved::decode(&saved.0)
@@ -1151,8 +1172,9 @@ impl Shared {
                 held.phase = Phase::Stopped;
             }
             Ending::Reset if held.phase == Phase::Running => {
-                tracing::info!(machine = %held.machine.id, "the machine restarts itself");
-                if let Err(error) = self.boot(held, None, false) {
+                let said = held.restarts.seen(std::time::Instant::now(), 1);
+                said_restart(&held.machine.id, said);
+                if let Err(error) = self.boot_as(held, None, false, Some(said.each())) {
                     tracing::error!(
                         error = format!("{error:#}"),
                         "the machine cannot start again"
@@ -1228,6 +1250,30 @@ impl Drop for Ended<'_> {
         }
         drop(holding);
         self.shared.ended.notify_all();
+    }
+}
+
+/// Says a restart of machine `id` as `said` has it: each of the first, and
+/// beyond them only how many there were, at most once a minute.
+fn said_restart(id: &virtax_machine::MachineId, said: virtax_program::restarts::Said) {
+    use virtax_program::restarts::Said;
+    match said {
+        Said::Each { untold: 0 } => {
+            tracing::info!(machine = %id, "the machine restarts itself");
+        }
+        Said::Each { untold } => {
+            tracing::info!(machine = %id, untold, "the machine restarts itself, after {untold} restarts not said one by one");
+        }
+        Said::Since { restarts, over } => {
+            tracing::info!(
+                machine = %id,
+                restarts,
+                over_s = over.as_secs(),
+                "the machine restarted itself {restarts} more times in {}s; its restarts are no longer said one by one",
+                over.as_secs()
+            );
+        }
+        Said::Nothing => {}
     }
 }
 
@@ -1433,6 +1479,7 @@ impl vmm_server::Vmm for Orders {
                 faulted: false,
                 still: false,
                 leaving: None,
+                restarts: virtax_program::restarts::Restarts::default(),
             };
             if let Some(sink) = &shared.telemetry {
                 sink.set_machine(Some(held.machine.id.as_str().to_owned()));
