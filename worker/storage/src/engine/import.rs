@@ -64,6 +64,18 @@ pub fn look_for_data_fails(from: Option<(u64, i32)>) {
 
 impl Engine {
     pub fn import(&self, layer: &LayerName, path: &Path) -> Result<Imported, EngineError> {
+        self.import_within(layer, path, &mut |_, _| Ok(()))
+    }
+
+    /// As [`Engine::import`], asking `room` before each step whether what is
+    /// still to be written, from the offset it is at to the file's size, may
+    /// be written now: it answers once it may, or with why the import ends.
+    pub fn import_within(
+        &self,
+        layer: &LayerName,
+        path: &Path,
+        room: &mut dyn FnMut(u64, u64) -> Result<(), EngineError>,
+    ) -> Result<Imported, EngineError> {
         let started = Instant::now();
         let file = File::open(path).map_err(|source| EngineError::Io {
             what: format!("opening {}", path.display()),
@@ -98,6 +110,7 @@ impl Engine {
             if at >= size {
                 break;
             }
+            room(at, size)?;
             let len = (size - at).min(STEP as u64) as usize;
             file.read_exact_at(&mut buffer[..len], at)
                 .map_err(|source| EngineError::Io {

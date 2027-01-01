@@ -247,7 +247,10 @@ pub fn make(
         pieces: engine::PIECES,
     })?);
     let watching = ended_when_not_wanted(&engine, &hooks);
-    let imported = engine.import(layer, &path);
+    let mut room = ImportRoom::default();
+    let imported = engine.import_within(layer, &path, &mut |at, size| {
+        room.wait(at, size, making, hooks.as_ref())
+    });
     let watched = watching.done();
     let settled = engine.stop() && watched;
     drop(engine);
@@ -268,6 +271,72 @@ pub fn make(
         data: imported.data,
         settled,
     })
+}
+
+/// What the import of a make's scratch file into the engine's log, on the
+/// same file system, still writes is written only while that file system
+/// keeps it above the room the worker keeps for itself: short of it, the
+/// import waits, its disk saying so, until there is room or the layer is no
+/// longer wanted.
+#[derive(Default)]
+struct ImportRoom {
+    may_reach: u64,
+}
+
+impl ImportRoom {
+    fn wait(
+        &mut self,
+        at: u64,
+        size: u64,
+        making: &Making<'_>,
+        hooks: &dyn ClusterHooks,
+    ) -> Result<(), EngineError> {
+        if at < self.may_reach {
+            return Ok(());
+        }
+        let mut pause = FIRST_PAUSE;
+        let (mut times, mut since) = (0, None);
+        loop {
+            let free = making.room.free().map_err(|source| EngineError::Io {
+                what: String::from("looking at the room of the worker's own disk"),
+                source,
+            })?;
+            let keep = virtax_storage::vhost::reserve(free.total);
+            let still = size - at;
+            let spare = free.free.saturating_sub(keep);
+            if spare >= still {
+                if since.is_some() {
+                    hooks.waiting(None);
+                }
+                self.may_reach = at + ((spare - still) / 2).min(LOOK_EVERY);
+                return Ok(());
+            }
+            times += 1;
+            let since = *since.get_or_insert_with(std::time::SystemTime::now);
+            let why = format!(
+                "{}; {}",
+                why_short(
+                    &Short {
+                        free: free.free,
+                        keep
+                    },
+                    &making.node
+                ),
+                crate::asked_again(times, since, pause)
+            );
+            tracing::warn!(%why, "a disk's layer is not imported now: it waits for room");
+            hooks.waiting(Some(&why));
+            let until = std::time::Instant::now() + pause;
+            while std::time::Instant::now() < until {
+                if !hooks.wanted() {
+                    hooks.waiting(None);
+                    return Err(EngineError::Stopped);
+                }
+                std::thread::sleep(pause.min(std::time::Duration::from_millis(100)));
+            }
+            pause = (pause * 2).min(LONGEST_PAUSE);
+        }
+    }
 }
 
 /// Stops `engine` as soon as the layer is no longer wanted, until it is told
@@ -340,13 +409,17 @@ fn short(error: &MakeError) -> Option<&Short> {
 /// server's answer, or the room of the worker's own disk.
 fn why_waiting(error: &MakeError, node: &NodeName) -> String {
     match short(error) {
-        Some(short) => format!(
-            "its disk waits for room on the worker {node}'s own disk, which has {} free, under the {} it keeps for itself",
-            in_gib(short.free),
-            in_gib(short.keep),
-        ),
+        Some(short) => why_short(short, node),
         None => error.to_string(),
     }
+}
+
+fn why_short(short: &Short, node: &NodeName) -> String {
+    format!(
+        "its disk waits for room on the worker {node}'s own disk, which has {} free, under the {} it keeps for itself",
+        in_gib(short.free),
+        in_gib(short.keep),
+    )
 }
 
 fn in_gib(bytes: u64) -> String {

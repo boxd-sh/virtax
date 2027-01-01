@@ -1394,6 +1394,57 @@ mod made {
         );
     }
 
+    /// An import that never finds room ends at once when its disk is
+    /// removed, and leaves nothing in scratch.
+    #[test]
+    fn a_make_whose_import_never_finds_room_ends_at_once_when_its_disk_is_removed() {
+        let body = vec![7u8; 8 * MIB as usize];
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let scratch = directory.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("a scratch directory");
+        let pools = file_pool(directory.path());
+        let cluster = Arc::new(RemovedWhileWaiting::default());
+        let room = TakenOnceWritten {
+            scratch: scratch.clone(),
+            whole: body.len() as u64,
+            short: u64::MAX,
+            looks: AtomicU64::new(0),
+        };
+        let began = std::time::Instant::now();
+        let ended = make(
+            &Source::Url {
+                url: serve("200 OK", body),
+            },
+            &LayerName::from("base"),
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: &scratch,
+                public: &here(),
+                room: &room,
+            },
+            cluster.clone(),
+        );
+        assert!(
+            matches!(ended, Err(MakeError::NotWanted { .. })),
+            "{ended:?}"
+        );
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(2),
+            "ended in {:?}",
+            began.elapsed()
+        );
+        let waits = cluster.waits.lock().expect("not poisoned").clone();
+        assert!(
+            matches!(&waits[..], [Some(why), None] if why.starts_with(SHORT_SAID)),
+            "{waits:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&scratch).expect("scratch reads").count(),
+            0
+        );
+    }
+
     /// A make that can never have room, as an image larger than the worker's
     /// own disk, waits until its disk is removed, and ends at once then.
     #[test]
