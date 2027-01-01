@@ -7524,17 +7524,6 @@ fn a_table_an_earlier_build_made_is_taken_over_and_its_old_chains_go() {
     });
 }
 
-/// The IPv4 source and the TCP flags of an Ethernet frame, if it is TCP.
-fn tcp_seen(frame: &[u8]) -> Option<(Ipv4Addr, u8)> {
-    let ip = frame.get(14..)?;
-    if frame.get(12..14)? != [0x08, 0x00] || *ip.get(9)? != 6 {
-        return None;
-    }
-    let header = usize::from(ip.first()? & 0x0f) * 4;
-    let source = Ipv4Addr::new(*ip.get(12)?, *ip.get(13)?, *ip.get(14)?, *ip.get(15)?);
-    Some((source, *ip.get(header + 13)?))
-}
-
 /// A worker with an outside card (`vx-out`, its far end `vx-outp`), and the
 /// tap `name` of the machine at 10.1.2.3, made but not yet carried by an
 /// apply; a host far outside is reached by the card. Gives the network, the
