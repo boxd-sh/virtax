@@ -177,10 +177,37 @@ async fn boots_a_machine_and_follows_what_it_does() {
 
     let layered = optional("VIRTAX_TRY_MODULE").map(|_| {
         let control = virtax_host_module::Control::open().expect("the host module is loaded");
+        // VIRTAX_TRY_UNDER: the machine's memory is over a layer that holds a
+        // whole old memory of that byte, as a machine carried on from a state.
+        let under: Vec<virtax_host_module::MemoryLayerName> = optional("VIRTAX_TRY_UNDER")
+            .map(|byte| {
+                let byte: u8 = byte.parse().expect("VIRTAX_TRY_UNDER is a byte");
+                let path = std::env::temp_dir().join(format!("virtax-boot-under-{}", std::process::id()));
+                {
+                    use std::io::Write;
+                    let mut file = std::fs::File::create(&path).expect("the old memory's file is made");
+                    let chunk = vec![byte; 64 << 20];
+                    for _ in 0..memory / chunk.len() as u64 {
+                        file.write_all(&chunk).expect("the old memory is written");
+                    }
+                }
+                let layer = virtax_host_module::MemoryLayerName::try_from(format!(
+                    "virtax-boot-under-{}",
+                    std::process::id()
+                ))
+                .unwrap();
+                control
+                    .import(&layer, &virtax_machine::HostFile::from(path.clone()))
+                    .unwrap()
+                    .unwrap();
+                println!("virtax-try: the machine's memory is over a layer of {} MiB, every byte {byte:#04x}", memory >> 20);
+                vec![layer]
+            })
+            .unwrap_or_default();
         let region = control
             .create(
                 virtax_machine::Bytes(memory),
-                &[],
+                &under,
                 &virtax_host_module::MemoryLayerName::try_from(format!(
                     "virtax-boot-{}",
                     std::process::id()

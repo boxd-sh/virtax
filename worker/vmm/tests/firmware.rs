@@ -687,15 +687,34 @@ async fn a_machine_that_restarts_itself_boots_again_whatever_its_memory_held() {
     .await;
 }
 
-/// [`restarted_over`] the host module's memory, the byte left in a layer
-/// below the machine's own, as a machine carried on from a state holds what
-/// it had: a restart gives back its own layer, and what reads through from
-/// below is the state's. Needs the host module loaded (VIRTAX_TRY_MODULE).
+/// A file of `size` bytes, each `byte`, under TMPDIR: a layer's worth of
+/// old memory for the host module to import.
+pub fn filled(size: u64, byte: u8, name: &str) -> std::path::PathBuf {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(name);
+    let mut file = std::fs::File::create(&path).expect("the old memory's file is made");
+    let chunk = vec![byte; 64 << 20];
+    let mut left = size;
+    while left > 0 {
+        let length = left.min(chunk.len() as u64);
+        file.write_all(&chunk[..usize::try_from(length).expect("a chunk fits")])
+            .expect("the old memory is written");
+        left -= length;
+    }
+    path
+}
+
+/// [`restarted_over`] the host module's memory over a layer below that holds
+/// the whole of an old memory, every byte VIRTAX_TRY_UNDER (2 unless given),
+/// as a machine carried on from a state holds what it had: each boot gives
+/// back the machine's own layer, and what reads through from below is the
+/// state's, the byte the firmware takes for a guest it cannot boot at its
+/// work area among it. Needs the host module loaded (VIRTAX_TRY_MODULE).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a cloud image by firmware over the host module's memory: needs root, KVM, the module and the files that VIRTAX_TRY_* name"]
 async fn a_machine_carried_on_from_a_state_that_restarts_itself_boots_again_whatever_the_state_held()
  {
-    use virtax_host_module::{Control, Memory, MemoryLayerName, MemoryName, Under};
+    use virtax_host_module::{Control, MemoryLayerName, MemoryName};
     virtax_program::logs();
     if optional("VIRTAX_TRY_MODULE").is_none() {
         eprintln!("LACKING: VIRTAX_TRY_MODULE is not given: the host module's memory is not tried");
@@ -703,66 +722,32 @@ async fn a_machine_carried_on_from_a_state_that_restarts_itself_boots_again_what
     }
     let size: u64 =
         optional("VIRTAX_TRY_MEMORY_MIB").map_or(2048, |mib| mib.parse().unwrap()) << 20;
+    let byte: u8 = optional("VIRTAX_TRY_UNDER").map_or(2, |byte| byte.parse().unwrap());
     let run = std::process::id();
     let control = Control::open().expect("the host module is loaded");
     let layer =
         |what: &str| MemoryLayerName::try_from(format!("virtax-try-restart-{what}-{run}")).unwrap();
+    let old = filled(size, byte, &format!("virtax-try-restart-{run}.old"));
+    control
+        .import(&layer("old"), &HostFile::from(old.clone()))
+        .unwrap()
+        .unwrap();
     let region = control
-        .create(Bytes(size), &[], &layer("own"))
+        .create(Bytes(size), &[layer("old")], &layer("own"))
         .unwrap()
         .unwrap();
     let name = MemoryName::try_from(format!("virtax-try-restart-{run}")).unwrap();
     control.map(&region.name, &name, Bytes(0)).unwrap().unwrap();
-    let frozen = Arc::new(Mutex::new(None));
-    let (control_for, region_for, name_for, frozen_for) = (
-        Arc::new(control),
-        region.name.clone(),
-        name.clone(),
-        frozen.clone(),
+    println!(
+        "\nvirtax-try: the machine's memory is over a layer of {} MiB, every byte {byte:#04x}",
+        size >> 20
     );
-    let control = control_for.clone();
-    restarted_over(Backing::Module(name.clone()), move |byte| {
-        // The byte is written into the memory, then frozen under a new own
-        // layer: the state's, below what the machine writes from now on.
-        let memory = Memory::take(&name_for).unwrap().unwrap();
-        let page = usize::try_from(WORK_AREA & !0xfff).unwrap();
-        // SAFETY: a shared mapping of one page of the memory, unmapped below.
-        let at = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                4096,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                std::os::fd::AsRawFd::as_raw_fd(memory.file()),
-                i64::try_from(page).unwrap(),
-            )
-        };
-        assert_ne!(at, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
-        // SAFETY: the byte lies inside the page just mapped.
-        unsafe {
-            at.cast::<u8>()
-                .add(usize::try_from(WORK_AREA & 0xfff).unwrap())
-                .write_volatile(byte)
-        };
-        // SAFETY: the address and length are those mmap returned.
-        unsafe { libc::munmap(at, 4096) };
-        drop(memory);
-        let made = control_for
-            .freeze(&region_for, &layer("after"))
-            .unwrap()
-            .unwrap();
-        *frozen_for.lock().unwrap() = Some(made);
-    })
-    .await;
-    let made = frozen
-        .lock()
-        .unwrap()
-        .take()
-        .expect("the state was frozen below");
-    assert_eq!(control.remove(&made.name).unwrap(), Ok(made.name.clone()));
-    for under in &made.chain.under {
-        let (Under::Provided(layer) | Under::Shared(layer)) = under;
-        let _ = control.forget(layer);
-    }
-    let _ = control.forget(&made.chain.own);
+    restarted_over(Backing::Module(name), |_| {}).await;
+    assert_eq!(
+        control.remove(&region.name).unwrap(),
+        Ok(region.name.clone())
+    );
+    let _ = control.forget(&region.chain.own);
+    let _ = control.forget(&layer("old"));
+    std::fs::remove_file(&old).unwrap();
 }

@@ -59,31 +59,7 @@ pub fn memory_map(size: u64) -> Vec<Stretch> {
     stretches
 }
 
-/// What our firmware (OVMF's Cloud Hypervisor build, CLOUDHV.fd) keeps below
-/// memory of its own, and may read there before it writes: the start of its
-/// MEMFD (CloudHvX64.fdf's [FD.MEMFD] at 0x800000), with its page tables,
-/// lock box, GHCBs, the work area at 0x80B000 (whose first byte says which
-/// kind of guest it runs in), its secrets and CPUID pages, the PVH pointer
-/// and its SEC and PEI temporary memory, up to its PEI volume at 0x820000,
-/// which it unpacks before it reads. A boot gives back the whole memory; this
-/// is also written over with zeros, since where a layer below holds a state,
-/// memory given back reads as that state.
-pub const READ_AHEAD: std::ops::Range<u64> = 0x80_0000..0x82_0000;
-
-/// Writes zeros over [`READ_AHEAD`] of a machine of `size` bytes: in its own
-/// layer, over whatever a layer below holds there.
-fn read_ahead_zeroed(memory: &GuestMemoryMmap, size: u64) -> anyhow::Result<()> {
-    if size >= READ_AHEAD.end {
-        let zeros = vec![0_u8; usize::try_from(READ_AHEAD.end - READ_AHEAD.start)?];
-        memory
-            .write_slice(&zeros, GuestAddress(READ_AHEAD.start))
-            .context("cannot give the firmware zeros where it reads ahead of writing")?;
-    }
-    Ok(())
-}
-
 pub fn load(memory: &GuestMemoryMmap, size: u64, firmware: &HostFile) -> anyhow::Result<u64> {
-    read_ahead_zeroed(memory, size)?;
     let mut image = File::open(firmware.as_path())
         .with_context(|| format!("cannot open the firmware {firmware}"))?;
     let loaded = Elf::load(memory, None, &mut image, Some(GuestAddress(layout::KERNEL)))
@@ -124,37 +100,6 @@ pub fn load(memory: &GuestMemoryMmap, size: u64, firmware: &HostFile) -> anyhow:
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The range our firmware reads ahead of writing holds zeros before it
-    /// runs, whatever the memory held there; the rest is left as it was.
-    #[test]
-    fn what_the_firmware_reads_ahead_of_writing_is_zeros() {
-        let size: u64 = 64 << 20;
-        let memory = vm_memory::GuestMemoryMmap::<()>::from_ranges(&[(
-            GuestAddress(0),
-            usize::try_from(size).unwrap(),
-        )])
-        .unwrap();
-        let old = vec![2_u8; usize::try_from(size).unwrap()];
-        memory.write_slice(&old, GuestAddress(0)).unwrap();
-        read_ahead_zeroed(&memory, size).unwrap();
-        let mut byte = [0_u8; 1];
-        memory
-            .read_slice(&mut byte, GuestAddress(0x80_b000))
-            .unwrap();
-        assert_eq!(byte, [0], "the work area");
-        for at in [READ_AHEAD.start, READ_AHEAD.end - 1] {
-            memory.read_slice(&mut byte, GuestAddress(at)).unwrap();
-            assert_eq!(byte, [0], "{at:#x}");
-        }
-        for at in [READ_AHEAD.start - 1, READ_AHEAD.end] {
-            memory.read_slice(&mut byte, GuestAddress(at)).unwrap();
-            assert_eq!(byte, [2], "{at:#x} is left as it was");
-        }
-        let small =
-            vm_memory::GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 4 << 20)]).unwrap();
-        read_ahead_zeroed(&small, 4 << 20).unwrap();
-    }
 
     #[test]
     fn the_firmware_sees_the_same_memory_as_a_kernel() {

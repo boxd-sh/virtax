@@ -923,6 +923,69 @@ impl Differing {
 #[cfg(test)]
 mod differing_tests;
 
+/// How much of a machine's memory, from its start, is written with zeros at
+/// every boot: where a firmware works before it has memory of its own.
+pub const FIRST_ZEROED: u64 = 16 << 20;
+
+/// Writes zeros over the first [`FIRST_ZEROED`] bytes of the machine's
+/// memory, before anything it is given is written: memory given back reads
+/// as what a layer below holds, a state the machine was carried on from,
+/// and what is written here is the machine's own, over it.
+fn first_zeroed(guest: &vm_memory::GuestMemoryMmap) -> anyhow::Result<()> {
+    use vm_memory::{Bytes, GuestMemoryRegion};
+    let Some(first) = guest.iter().next() else {
+        return Ok(());
+    };
+    let length = usize::try_from(first.len().min(FIRST_ZEROED))?;
+    guest
+        .write_slice(&vec![0_u8; length], first.start_addr())
+        .context("cannot write zeros at the start of the machine's memory")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod first_zeroed_tests {
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+
+    use super::{FIRST_ZEROED, first_zeroed};
+
+    /// The first 16 MiB of the machine's memory read as zeros after it,
+    /// whatever they held; what comes after is left as it was, for the
+    /// give-back to deal with; a machine smaller than that is zeros whole.
+    #[test]
+    fn the_first_16_mib_read_as_zeros_whatever_they_held() {
+        for (at, size) in [(0_u64, 64_u64 << 20), (0x4000_0000, 64 << 20), (0, 4 << 20)] {
+            let memory = GuestMemoryMmap::<()>::from_ranges(&[(
+                GuestAddress(at),
+                usize::try_from(size).unwrap(),
+            )])
+            .unwrap();
+            memory
+                .write_slice(
+                    &vec![2_u8; usize::try_from(size).unwrap()],
+                    GuestAddress(at),
+                )
+                .unwrap();
+            first_zeroed(&memory).unwrap();
+            let byte = |offset: u64| {
+                let mut byte = [9_u8];
+                memory
+                    .read_slice(&mut byte, GuestAddress(at + offset))
+                    .unwrap();
+                byte[0]
+            };
+            let zeroed = FIRST_ZEROED.min(size);
+            assert_eq!(
+                [byte(0), byte(0x80_b000.min(zeroed - 1)), byte(zeroed - 1)],
+                [0, 0, 0]
+            );
+            if size > FIRST_ZEROED {
+                assert_eq!(byte(FIRST_ZEROED), 2, "the rest is left as it was");
+            }
+        }
+    }
+}
+
 /// What a vmm builds a machine as, from the machine or from a state: a state
 /// is restored only into a machine built the same.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1839,6 +1902,7 @@ impl Vm {
                 let shape = Shape::of_machine(setup.machine)?;
                 let mut built = Built::make(setup, shape, false)?;
                 built.cleared();
+                first_zeroed(&built.guest)?;
                 comeback::booted(&built.guest)?;
                 let entry = arch::boot(
                     &built.guest,
