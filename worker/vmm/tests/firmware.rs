@@ -572,3 +572,98 @@ async fn an_efi_machine_running_a_guest_of_its_own_carries_it_on() {
     );
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
 }
+
+/// The guest address of the firmware's work area, which it reads before it
+/// writes there: its first byte says which kind of guest it runs in.
+const WORK_AREA: u64 = 0x80_b000;
+
+/// A machine that restarts itself boots again over memory that reads as
+/// zeros wherever it is not given something at its start, as a machine
+/// started anew does: the firmware reads its work area before it writes
+/// there, and a 2 a program left there (the kind of guest that never reaches
+/// Linux here) is not read again. The restart is made as the vmm makes it,
+/// over the same memory; VIRTAX_TRY_DISK and VIRTAX_TRY_FIRMWARE as the
+/// other tests, VIRTAX_TRY_SEED where the image asks its user's password.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a cloud image by firmware: needs root, KVM and the files that VIRTAX_TRY_* name"]
+async fn a_machine_that_restarts_itself_boots_again_whatever_its_memory_held() {
+    use std::os::unix::fs::FileExt;
+    virtax_program::logs();
+    let size: u64 =
+        optional("VIRTAX_TRY_MEMORY_MIB").map_or(2048, |mib| mib.parse().unwrap()) << 20;
+    let seed = optional("VIRTAX_TRY_SEED");
+    let user = optional("VIRTAX_TRY_USER").unwrap_or_else(|| "debian".to_owned());
+    let password = optional("VIRTAX_TRY_PASSWORD").unwrap_or_else(|| "virtax".to_owned());
+    let mut files = BTreeMap::from([(
+        BlockName::from("root"),
+        HostFile::from(wanted("VIRTAX_TRY_DISK")),
+    )]);
+    if let Some(seed) = &seed {
+        files.insert(BlockName::from("seed"), HostFile::from(seed.clone()));
+    }
+    let fittings = Fittings {
+        interrupt_controller: fitting::InterruptController::GicV3,
+        seen: None,
+        boot: fitting::Boot::Firmware {
+            firmware: HostFile::from(wanted("VIRTAX_TRY_FIRMWARE")),
+        },
+        taps: BTreeMap::new(),
+        memory: None,
+        files,
+        state: None,
+        assets: None,
+    };
+    let machine = machine(2, size, seed.is_some(), None);
+    let file = Arc::new(memory::plain(size).unwrap());
+    let backing = Backing::File(file.clone());
+
+    let (mut console, out) = Console::open();
+    let (vm, mut ended) = {
+        let (machine, fittings, backing) = (machine.clone(), fittings.clone(), backing.clone());
+        tokio::task::spawn_blocking(move || start(&machine, &fittings, &backing, out, None))
+            .await
+            .unwrap()
+    };
+    console.prompt(LOGIN, BOOT).await;
+    type_line(&vm, &user).await;
+    console.prompt("assword:", ANSWER).await;
+    type_line(&vm, &password).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    type_line(&vm, "sudo reboot -f").await;
+    let ending = tokio::time::timeout(Duration::from_secs(60), ended.recv())
+        .await
+        .expect("the machine restarts itself within a minute");
+    assert_eq!(ending, Some(Ending::Reset));
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+
+    // What a program of the machine left where the firmware looks first.
+    file.write_all_at(&[2], WORK_AREA).unwrap();
+    let mut restarts = 0_u32;
+    let booted = loop {
+        let (mut console, out) = Console::open();
+        let (vm, mut ended) = {
+            let (machine, fittings, backing) = (machine.clone(), fittings.clone(), backing.clone());
+            tokio::task::spawn_blocking(move || start(&machine, &fittings, &backing, out, None))
+                .await
+                .unwrap()
+        };
+        let login = tokio::select! {
+            login = console.prompt(LOGIN, BOOT) => Some(login),
+            ending = ended.recv() => {
+                assert_eq!(ending, Some(Ending::Reset), "the machine only restarts itself");
+                None
+            }
+        };
+        tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+        if let Some(login) = login {
+            break login;
+        }
+        restarts += 1;
+        assert!(
+            restarts < 20,
+            "the machine restarted itself {restarts} times over what its memory held and never reached Linux"
+        );
+    };
+    println!("\nvirtax-try: booted again to {booted:?} after {restarts} restarts of its own");
+    assert_eq!(restarts, 0, "a restart boots as a machine started anew");
+}
