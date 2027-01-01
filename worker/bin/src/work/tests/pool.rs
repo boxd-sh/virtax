@@ -38,6 +38,7 @@ mod deletes_held;
 mod grant_cost;
 mod held_back;
 mod maker_hooks;
+mod merged_unsure;
 mod pile;
 mod questions;
 mod switch_barrier;
