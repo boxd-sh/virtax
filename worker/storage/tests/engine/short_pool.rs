@@ -15,6 +15,13 @@ const RESERVE_ONCE_ROOM_CAME: usize = 4;
 /// test that stops can hang the suite.
 const WATCHED: Duration = Duration::from_secs(300);
 
+/// The pool of `place` keeps nothing for what is new, as no production
+/// pool does: it lends nothing, and the rule that a layer there begins no
+/// segment before it holds its place is what is tested.
+fn keeps_nothing(place: &Place) {
+    place.record.state.lock().expect("record").kept = 0;
+}
+
 /// A pool of `segments` whose worker keeps KEPT for what is new.
 fn short_place(segments: u64) -> Place {
     let place = Place::new(segments * SEGMENT, SEGMENT, 2 * MIB);
@@ -6125,6 +6132,7 @@ fn a_pool_full_of_what_was_written_over_comes_free_by_itself() {
 fn writes_go_on_once_a_checkpoint_that_lagged_its_push_comes() {
     let segment = virtax_storage::engine::SEGMENT;
     let place = Place::new(24 * segment, segment, virtax_storage::engine::CHUNK);
+    keeps_nothing(&place);
     let size = 16 * segment;
     place
         .record
@@ -6204,6 +6212,7 @@ fn writes_go_on_once_a_checkpoint_that_lagged_its_push_comes() {
 fn writes_go_on_at_a_pool_with_nothing_to_lend_after_a_late_look_and_a_lagging_checkpoint() {
     let segment = virtax_storage::engine::SEGMENT;
     let place = Place::new(24 * segment, segment, virtax_storage::engine::CHUNK);
+    keeps_nothing(&place);
     let size = 16 * segment;
     place
         .record
@@ -6285,6 +6294,7 @@ fn writes_go_on_at_a_pool_with_nothing_to_lend_after_a_late_look_and_a_lagging_c
 fn a_disk_whose_grant_a_pool_refuses_at_a_segment_s_end_writes_again_once_its_checkpoint_comes() {
     let segment = virtax_storage::engine::SEGMENT;
     let place = Place::new(24 * segment, segment, virtax_storage::engine::CHUNK);
+    keeps_nothing(&place);
     let size = 16 * segment;
     place
         .record
@@ -6496,6 +6506,7 @@ fn a_layer_writes_on_as_its_pool_comes_to_lend_nothing_and_to_lend_again() {
 fn at_a_pool_that_lends_nothing_writes_wait_for_a_place_while_grants_go_unanswered() {
     let segment = virtax_storage::engine::SEGMENT;
     let place = Place::new(64 * segment, segment, virtax_storage::engine::CHUNK);
+    keeps_nothing(&place);
     let (engine, disk, done, stop, writer) = written_over(&place, 16 * segment, 31);
     assert!(goes_on(&done, Duration::from_secs(30)), "it writes");
     place.record.state.lock().expect("record").grants_held = true;
@@ -6510,6 +6521,12 @@ fn at_a_pool_that_lends_nothing_writes_wait_for_a_place_while_grants_go_unanswer
     let now = stats(&engine, "v-0");
     assert_eq!(now.unplaced, 0, "no segment begun with no place: {now:?}");
     assert!(now.waiters > 0, "a write waits: {now:?}");
+    let waiting = engine.waiting_volumes(Duration::from_secs(1));
+    assert_eq!(
+        engine.placeless_volumes(&waiting),
+        vec![VolumeName::from("v")],
+        "told as a disk that waits for a place, of those that wait: {waiting:?}"
+    );
     place.record.state.lock().expect("record").grants_held = false;
     assert!(
         goes_on(&done, Duration::from_secs(30)),
@@ -6530,6 +6547,7 @@ fn at_a_pool_that_lends_nothing_writes_wait_for_a_place_while_grants_go_unanswer
 fn a_place_taken_ahead_and_never_written_is_not_held_for_good_after_a_restart() {
     let segment = virtax_storage::engine::SEGMENT;
     let place = Place::new(64 * segment, segment, virtax_storage::engine::CHUNK);
+    keeps_nothing(&place);
     let (engine, disk, done, stop, writer) = written_over(&place, 16 * segment, 41);
     // Until a place is taken ahead of the log's end.
     let since = Instant::now();
