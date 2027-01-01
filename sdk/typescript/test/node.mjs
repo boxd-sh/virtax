@@ -89,4 +89,5 @@ for (const mode of modes) {
   assert.equal(closed[mode]?.code, 0, `${mode}: ${JSON.stringify(closed[mode])}`);
   assert.ok(closed[mode].after < 2_000, `${mode} went on ${closed[mode].after} ms after close`);
 }
+assert.ok(closed["proxied"].answered && closed["proxied"].proxied > 0, `behind a proxy: ${JSON.stringify(closed["proxied"])}`);
 console.log("node: ok");
