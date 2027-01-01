@@ -355,6 +355,14 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// Whether a merge into `into` is being made here now: its layer is
+    /// written by this engine until the merge ends, whole or failed.
+    pub(super) fn merges_into(&self, into: &LayerName) -> bool {
+        self.merges
+            .lock()
+            .is_ok_and(|merges| merges.under_way.contains(into))
+    }
+
     /// Whether `into` is a merge this server holds unfinished: an
     /// OrderForget of it gives it up.
     pub(super) fn is_unfinished_merge(&self, into: &LayerName) -> bool {

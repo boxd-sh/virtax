@@ -1062,17 +1062,21 @@ impl Engine {
         )
     }
 
-    /// Whether this engine writes `layer` now: a disk layer it imports, or
-    /// one of its layers not whole yet (a live layer, the next live layer of
-    /// a freeze before the chain names it, a layer carried on at a
-    /// take-over, a frozen layer still pushing); a layer of memory it saves;
-    /// a point's state it keeps.
+    /// Whether this engine writes `layer` now: a disk layer it imports or
+    /// merges into, or one of its layers not whole yet (a live layer, the
+    /// next live layer of a freeze before the chain names it, a layer
+    /// carried on at a take-over, a frozen layer still pushing); a layer of
+    /// memory it saves; a point's state it keeps. A merge's layer is known
+    /// to the engine only once it is whole: while it is pushed, its puts
+    /// refused on a place's earlier life are written over as any layer's
+    /// written here.
     pub fn writes(&self, layer: &AnyLayer) -> bool {
         match layer {
             AnyLayer::Disk(name) => {
                 self.importing
                     .lock()
                     .is_ok_and(|importing| importing.contains(name))
+                    || self.merges_into(name)
                     || self.layers.lock().is_ok_and(|layers| {
                         layers
                             .get(name)
