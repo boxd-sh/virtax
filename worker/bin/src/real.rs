@@ -4460,8 +4460,19 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         .collect();
     state.replaced = replaced_of(agreed);
     state.asked_on = asked_on_of(agreed);
+    state.members = Some(members_of(agreed));
     state.making = makings_of(agreed, &state, &secrets);
     state
+}
+
+/// The workers the record has as members.
+fn members_of(agreed: &Agreed) -> BTreeSet<NodeName> {
+    agreed
+        .table::<virtax_cluster::state::Members>()
+        .in_order()
+        .filter(|member| virtax_cluster::state::is_worker(member))
+        .filter_map(|member| virtax_cluster::state::member_name(member).map(NodeName::from))
+        .collect()
 }
 
 /// The worker a start or wake of each machine named, as the record keeps

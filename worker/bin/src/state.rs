@@ -545,6 +545,10 @@ pub struct State {
     /// waits for another worker to let its disk go.
     #[serde(default)]
     pub asked_on: BTreeMap<MachineId, NodeName>,
+    /// The workers the record has as members, when the state knows them
+    /// (the real cluster's view); none where it does not (a local one).
+    #[serde(default)]
+    pub members: Option<BTreeSet<NodeName>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1009,6 +1013,7 @@ impl State {
             unfilled: BTreeMap::new(),
             merging: BTreeMap::new(),
             asked_on: BTreeMap::new(),
+            members: None,
         }
     }
 

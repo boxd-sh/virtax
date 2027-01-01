@@ -1356,6 +1356,9 @@ struct Shared<C, P> {
     /// From rules 17: the Replace orders given, by volume and merged layer,
     /// kept while the record waits for this worker to let the run go.
     replacing: Mutex<BTreeSet<(VolumeName, LayerName)>>,
+    /// From rules 17: the record's namers of frozen layers, as of the
+    /// position they were read at, for every machine's pass at that state.
+    namers: Mutex<Option<(u64, std::sync::Arc<disk_merges::Namers>)>>,
     /// From rules 17: the merged layers no volume names whose row this
     /// worker has let go, kept while the record still waits for it.
     let_go_unnamed: Mutex<BTreeSet<LayerName>>,
@@ -4568,6 +4571,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 disk_merges_wait: Mutex::default(),
                 disk_merges_failed: Mutex::default(),
                 replacing: Mutex::default(),
+                namers: Mutex::default(),
                 let_go_unnamed: Mutex::default(),
                 left_unlisted: Mutex::default(),
                 receiving: tokio::sync::Mutex::default(),
@@ -7636,8 +7640,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .map(|(volume, (_, into))| (volume.clone(), into.clone()))
             .collect();
         for (volume, into) in refused {
-            tracing::warn!(%volume, %into, "the record refused a merge of a disk's frozen layers: it is given up, and the disk merged again");
+            tracing::warn!(%volume, %into, "the record refused a merge of a disk's frozen layers: it is given up, and the disk merged again once MERGE_AGAIN has passed");
             lock(&self.disk_merges).remove(&volume);
+            // A refusal that stands (a namer pinned elsewhere) would be a
+            // loan and a refusal at every pass: it waits, as a failure does.
+            lock(&self.disk_merges_failed).insert(volume.clone(), Instant::now());
             self.give_up_merge(&volume, &into);
         }
     }
@@ -11276,7 +11283,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             free: state.free_places(&node, &|on, at| used.holds(on, at)),
             kept: state.kept(&node),
         };
+        // The record's namers, read once for each state seen, not at each
+        // machine's pass.
         let namers = std::cell::OnceCell::new();
+        let position = self.parts.cluster.position();
+        if let Some((at, kept)) = lock(&self.namers).as_ref()
+            && *at == position
+        {
+            let _ = namers.set(std::sync::Arc::clone(kept));
+        }
         // The merges the storage server holds unfinished, as a conversation
         // opens: asked again under the same name when the decider wants that
         // very run, else given up. One the record took is the swap's.
@@ -11328,7 +11343,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             match disk_merges::chosen(state, &namers, &volume, &pinned, room) {
                 disk_merges::Choice::Merge(merge) => {
-                    let into = disk_merges::into_of(&volume, &merge.run);
+                    let into = disk_merges::into_of(&node, &volume, &merge.run);
                     if let Err(refused) = self.parts.cluster.merging(&into, &merge.run) {
                         if lock(&self.disk_merges_wait).insert(volume.clone()) {
                             tracing::warn!(%id, %volume, %into, "a disk's frozen layers are not merged: the merged layer is lent no places: {refused}");
@@ -11351,6 +11366,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
                 disk_merges::Choice::Nothing => {}
             }
+        }
+        if let Some(read) = namers.get() {
+            *lock(&self.namers) = Some((position, std::sync::Arc::clone(read)));
         }
     }
 
