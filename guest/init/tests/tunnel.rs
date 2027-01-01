@@ -2085,9 +2085,15 @@ fn full_socket(path: &std::path::Path) -> (std::os::fd::OwnedFd, Vec<std::os::fd
 
 /// A port whose listener takes nothing and whose queue is full: one more
 /// connection is never answered.
-fn full_port() -> (std::net::TcpListener, Vec<std::net::TcpStream>, u16) {
+fn full_port() -> (
+    std::net::TcpListener,
+    Vec<std::net::TcpStream>,
+    u16,
+    Claimed,
+) {
     use nix::sys::socket::{Backlog, listen};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let claim = claimed();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", claim.port)).expect("a port");
     listen(&listener, Backlog::new(0).expect("a backlog")).expect("listening");
     let address = listener.local_addr().expect("its address");
     let mut queued = Vec::new();
@@ -2097,7 +2103,7 @@ fn full_port() -> (std::net::TcpListener, Vec<std::net::TcpStream>, u16) {
         queued.push(one);
         assert!(queued.len() < 64, "the queue never fills");
     }
-    (listener, queued, address.port())
+    (listener, queued, address.port(), claim)
 }
 
 /// A socket and a port whose listeners take nothing, their queues full, are
