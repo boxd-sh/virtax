@@ -758,3 +758,315 @@ fn a_question_in_a_new_device_for_names_first_moment_is_answered_whatever_udev_w
         answers.join().expect("the names");
     });
 }
+/// Offers the tap of `queue` the offloads `flags` (TUN_F_CSUM, TUN_F_TSO4
+/// …), as a vmm does for what its guest's driver takes: 0 for none.
+fn offered(queue: &std::fs::File, flags: libc::c_uint) {
+    // SAFETY: TUNSETOFFLOAD takes an integer argument and touches no memory of ours.
+    let set = unsafe {
+        libc::ioctl(
+            queue.as_raw_fd(),
+            libc::TUNSETOFFLOAD,
+            libc::c_ulong::from(flags),
+        )
+    };
+    assert_eq!(set, 0, "the offloads: {}", io::Error::last_os_error());
+}
+
+/// The sum of `bytes` as the Internet's checksum adds them, folded, not
+/// complemented.
+fn added(bytes: &[u8]) -> u16 {
+    let sum = bytes
+        .chunks(2)
+        .map(|pair| u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)])))
+        .sum::<u32>();
+    let folded = (sum & 0xffff) + (sum >> 16);
+    u16::try_from((folded & 0xffff) + (folded >> 16)).expect("folded")
+}
+
+/// How a frame read from a tap carries its transport's checksum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Summed {
+    /// In full, in the segment.
+    Whole,
+    /// Left for the guest to finish (NEEDS_CSUM in the vnet header).
+    Partial,
+}
+
+/// Whether the TCP or UDP segment of `frame` (a vnet header, then Ethernet)
+/// has a right checksum, as its guest would take it: one left partial is
+/// finished at the header's start and offset first, as a guest's driver
+/// does. Gives how it was carried, or none when the sum is wrong.
+fn summed_right(frame: &[u8]) -> Option<Summed> {
+    let header = frame.get(..VIRTIO_NET_HEADER)?;
+    let partial = header[0] & 1 == 1;
+    let mut ethernet = frame.get(VIRTIO_NET_HEADER..)?.to_vec();
+    if partial {
+        let start = usize::from(u16::from_le_bytes([header[6], header[7]]));
+        let offset = usize::from(u16::from_le_bytes([header[8], header[9]]));
+        let finished = !added(ethernet.get(start..)?);
+        let at = start + offset;
+        ethernet
+            .get_mut(at..at + 2)?
+            .copy_from_slice(&finished.to_be_bytes());
+    }
+    let ip = ethernet.get(14..)?;
+    let length = usize::from(u16::from_be_bytes([*ip.get(2)?, *ip.get(3)?]));
+    let header_length = usize::from(ip.first()? & 0x0f) * 4;
+    let protocol = *ip.get(9)?;
+    let segment = ip.get(header_length..length)?;
+    if protocol == 17 && segment.get(6..8)? == [0, 0] {
+        return None;
+    }
+    let mut pseudo = Vec::with_capacity(12 + segment.len());
+    pseudo.extend(ip.get(12..20)?);
+    pseudo.extend([0, protocol]);
+    pseudo.extend(u16::try_from(segment.len()).ok()?.to_be_bytes());
+    pseudo.extend(segment);
+    (checksum(&pseudo) == 0).then_some(match partial {
+        true => Summed::Partial,
+        false => Summed::Whole,
+    })
+}
+
+/// Reads frames of `queue` for `within` until `wanted` takes one, whole.
+fn frame_of(
+    queue: &std::fs::File,
+    within: Duration,
+    wanted: impl Fn(&[u8]) -> bool,
+) -> Option<Vec<u8>> {
+    let deadline = std::time::Instant::now() + within;
+    let mut buffer = vec![0; 65_536 + VIRTIO_NET_HEADER];
+    while std::time::Instant::now() < deadline {
+        let mut wait = libc::pollfd {
+            fd: queue.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll reads and writes one pollfd that lives across the call.
+        if unsafe { libc::poll(&raw mut wait, 1, 100) } <= 0 {
+            continue;
+        }
+        let read = std::io::Read::read(&mut &*queue, &mut buffer).expect("a frame");
+        if wanted(&buffer[..read]) {
+            return Some(buffer[..read].to_vec());
+        }
+    }
+    None
+}
+
+/// A UDP answer of a connected network's names reaches its machine with a
+/// right checksum, summed in full for a guest that takes no checksums, and
+/// whole or left partial for one that does: never wrong. It says which it
+/// met, and LACKING for the partial sum where the host gave it whole.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_names_answer_over_udp_is_summed_right_for_a_guest_that_takes_checksums_and_one_that_does_not()
+{
+    isolated("names-sums", |settings| {
+        sh("for k in all default; do echo 0 > /proc/sys/net/ipv4/conf/$k/rp_filter; done");
+        let (_network, _own, connected) = two_scopes_at_one_address(settings);
+        let device = crate::names_device(vni(VNI));
+        let socket = bound(libc::SOCK_DGRAM, &device);
+        let answers = answer_as(
+            &socket,
+            b"an answer of the names, long enough to be summed in parts",
+        );
+        let mut seen = Vec::new();
+        for (offers, port) in [(0, 5353), (libc::TUN_F_CSUM, 5354)] {
+            offered(&connected, offers);
+            let question = udp_frame((SHARED, port), (GATEWAY, 53), b"who");
+            let mut frame = None;
+            for _ in 0..10 {
+                std::io::Write::write_all(&mut &connected, &question).expect("the machine asks");
+                frame = frame_of(&connected, Duration::from_millis(400), |frame| {
+                    parse(frame)
+                        .is_some_and(|seen| seen.from == GATEWAY && seen.to == (SHARED, port))
+                });
+                if frame.is_some() {
+                    break;
+                }
+            }
+            let frame = frame.expect("answered");
+            let summed = summed_right(&frame);
+            assert!(
+                summed.is_some(),
+                "offered {offers}: the answer's checksum is right"
+            );
+            seen.push((offers, summed));
+        }
+        assert_eq!(
+            seen[0],
+            (0, Some(Summed::Whole)),
+            "a guest that takes no checksums is given them whole"
+        );
+        // The partial path runs only where the host gives a checksumming guest
+        // the sum partial: a green with it whole proves nothing of finishing.
+        match seen[1].1 {
+            Some(Summed::Partial) => {
+                eprintln!("a guest that takes checksums was given its sum partial, finished right")
+            }
+            _ => eprintln!(
+                "LACKING tests::naming::a_names_answer_over_udp_is_summed_right_for_a_guest_that_takes_checksums_and_one_that_does_not: this host gave a guest that takes checksums its UDP sum whole, so no partial sum was finished here: in-stock-vm's kernels give it partial"
+            ),
+        }
+        drop(socket);
+        answers.join().expect("the names");
+    });
+}
+
+/// A TCP segment from the machine's side, with `seq`, `ack`, `flags`, a
+/// window of 64 KiB, the options `options` and `payload`.
+fn tcp_segment(
+    from: (Ipv4Addr, u16),
+    to: (Ipv4Addr, u16),
+    (seq, ack, flags): (u32, u32, u8),
+    options: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
+    let header = 20 + options.len();
+    let mut segment = Vec::with_capacity(header + payload.len());
+    segment.extend(from.1.to_be_bytes());
+    segment.extend(to.1.to_be_bytes());
+    segment.extend(seq.to_be_bytes());
+    segment.extend(ack.to_be_bytes());
+    segment.push(u8::try_from(header / 4).expect("small") << 4);
+    segment.push(flags);
+    segment.extend([0xff, 0xff, 0, 0, 0, 0]);
+    segment.extend(options);
+    segment.extend(payload);
+    let mut pseudo = Vec::with_capacity(12 + segment.len());
+    pseudo.extend(from.0.octets());
+    pseudo.extend(to.0.octets());
+    pseudo.extend([0, 6]);
+    pseudo.extend(u16::try_from(segment.len()).expect("small").to_be_bytes());
+    pseudo.extend(&segment);
+    let sum = checksum(&pseudo);
+    segment[16..18].copy_from_slice(&sum.to_be_bytes());
+    let mut ip = vec![0x45, 0];
+    ip.extend(
+        u16::try_from(20 + segment.len())
+            .expect("small")
+            .to_be_bytes(),
+    );
+    ip.extend([0, 0, 0x40, 0, 64, 6, 0, 0]);
+    ip.extend(from.0.octets());
+    ip.extend(to.0.octets());
+    let sum = checksum(&ip);
+    ip[10..12].copy_from_slice(&sum.to_be_bytes());
+    let mut frame = vec![0; VIRTIO_NET_HEADER];
+    frame.extend(maps::hardware(GATEWAY.octets()));
+    frame.extend(maps::hardware(from.0.octets()));
+    frame.extend([0x08, 0x00]);
+    frame.extend(ip);
+    frame.extend(segment);
+    frame
+}
+
+/// The sequence number, the flags and the payload of a TCP frame of `queue`.
+fn tcp_of(frame: &[u8]) -> Option<(u32, u8, Vec<u8>)> {
+    let ethernet = frame.get(VIRTIO_NET_HEADER..)?;
+    let ip = ethernet.get(14..)?;
+    if ethernet.get(12..14)? != [0x08, 0x00] || *ip.get(9)? != 6 {
+        return None;
+    }
+    let length = usize::from(u16::from_be_bytes([*ip.get(2)?, *ip.get(3)?]));
+    let tcp = ip.get(usize::from(ip.first()? & 0x0f) * 4..length)?;
+    let seq = u32::from_be_bytes(tcp.get(4..8)?.try_into().ok()?);
+    let offset = usize::from(tcp.get(12)? >> 4) * 4;
+    Some((seq, *tcp.get(13)?, tcp.get(offset..)?.to_vec()))
+}
+
+/// A TCP answer of a connected network's names larger than the MTU reaches
+/// its machine whole, each frame's sum right: within the MTU for a guest
+/// that takes no offloads, of any size for one that takes checksums and
+/// segmentation.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_names_answer_over_tcp_larger_than_the_mtu_reaches_its_machine_whole() {
+    isolated("names-large", |settings| {
+        sh("for k in all default; do echo 0 > /proc/sys/net/ipv4/conf/$k/rp_filter; done");
+        let mtu = usize::from(settings.mtu);
+        let (_network, _own, connected) = two_scopes_at_one_address(settings);
+        let device = crate::names_device(vni(VNI));
+        let listener = bound(libc::SOCK_STREAM, &device);
+        // SAFETY: the listener is a bound socket of ours.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 8) }, 0);
+        let listener = std::net::TcpListener::from(listener);
+        let answer: Vec<u8> = (0..6_000u32)
+            .map(|n| u8::try_from(n % 251).expect("a byte"))
+            .collect();
+        let given = answer.clone();
+        let serving = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("the machine's connection");
+                std::io::Write::write_all(&mut stream, &given).expect("the answer");
+            }
+        });
+        let offloads = [0, libc::TUN_F_CSUM | libc::TUN_F_TSO4];
+        for (turn, offers) in offloads.into_iter().enumerate() {
+            offered(&connected, offers);
+            let port = 40100 + u16::try_from(turn).expect("small");
+            let from = (SHARED, port);
+            let to = (GATEWAY, 53);
+            // The most a segment may carry, as the machine's MTU allows.
+            let most = u16::try_from(mtu - 40).expect("small").to_be_bytes();
+            let mss = [2, 4, most[0], most[1]];
+            let mut synack = None;
+            for _ in 0..10 {
+                std::io::Write::write_all(
+                    &mut &connected,
+                    &tcp_segment(from, to, (1000, 0, 0x02), &mss, &[]),
+                )
+                .expect("the machine opens");
+                synack = frame_of(&connected, Duration::from_millis(400), |frame| {
+                    tcp_answer(frame)
+                        .is_some_and(|seen| seen.to == from && seen.flags & 0x12 == 0x12)
+                });
+                if synack.is_some() {
+                    break;
+                }
+            }
+            let (server, _, _) = tcp_of(&synack.expect("taken")).expect("a segment");
+            std::io::Write::write_all(
+                &mut &connected,
+                &tcp_segment(from, to, (1001, server.wrapping_add(1), 0x10), &[], &[]),
+            )
+            .expect("the machine acknowledges");
+            let first = server.wrapping_add(1);
+            let mut got = vec![None::<u8>; answer.len()];
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while got.iter().any(Option::is_none) && std::time::Instant::now() < deadline {
+                let Some(frame) = frame_of(&connected, Duration::from_millis(200), |frame| {
+                    tcp_answer(frame).is_some_and(|seen| seen.to == from)
+                }) else {
+                    continue;
+                };
+                assert!(
+                    summed_right(&frame).is_some(),
+                    "offered {offers}: every frame's sum is right"
+                );
+                if offers == 0 {
+                    assert!(
+                        frame.len() - VIRTIO_NET_HEADER <= mtu + 14,
+                        "a guest that takes no segmentation is given frames within its MTU: {}",
+                        frame.len()
+                    );
+                }
+                let (seq, _, payload) = tcp_of(&frame).expect("a segment");
+                let at = usize::try_from(seq.wrapping_sub(first)).expect("an offset");
+                for (n, byte) in payload.into_iter().enumerate() {
+                    if let Some(slot) = got.get_mut(at + n) {
+                        *slot = Some(byte);
+                    }
+                }
+            }
+            let got: Option<Vec<u8>> = got.into_iter().collect();
+            assert_eq!(
+                got.as_deref(),
+                Some(&answer[..]),
+                "offered {offers}: the answer whole"
+            );
+        }
+        serving.join().expect("the names");
+    });
+}
