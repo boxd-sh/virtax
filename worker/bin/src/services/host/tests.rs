@@ -2818,3 +2818,154 @@ async fn a_helper_left_by_a_copy_that_ended_while_the_worker_was_down_is_ended_f
         kill(pid);
     }
 }
+
+/// A group of its own whose `sh` leader starts a `sleep` and, unless it
+/// stays, exits and is reaped: the group's number, the sleep's pid, and the
+/// leader while it stays. `token` marks all of it, as a copy's is marked.
+fn a_group(token: Option<&str>, stays: bool, uid: Option<u32>) -> (u32, u32, Option<Child>) {
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg(if stays {
+            "sleep 60 & echo $!; wait"
+        } else {
+            "sleep 60 & echo $!"
+        })
+        .env_clear()
+        .env("PATH", PATH)
+        .stdout(Stdio::piped())
+        .process_group(0);
+    if let Some(token) = token {
+        command.env(COPY_VARIABLE, token);
+    }
+    if let Some(uid) = uid {
+        command.uid(uid).gid(uid);
+    }
+    let mut leader = command.spawn().unwrap();
+    let group = leader.id();
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(leader.stdout.take().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    let member: u32 = line.trim().parse().unwrap();
+    if stays {
+        (group, member, Some(leader))
+    } else {
+        leader.wait().unwrap();
+        (group, member, None)
+    }
+}
+
+fn record(pid: u32, started: u64, boot: Option<String>, token: Option<&str>) -> Record {
+    Record {
+        pid,
+        started,
+        boot,
+        token: token.map(str::to_owned),
+        written: None,
+    }
+}
+
+/// A record of another boot of the host, beside a live group of the number
+/// it names and marked as it was: the record is removed, the group left.
+#[tokio::test]
+async fn a_record_of_another_boot_names_nothing_alive_and_is_only_removed() {
+    let trial = Trial::new();
+    let (group, member, _) = a_group(Some("tok"), false, None);
+    let pids = trial.place.path().join("pids");
+    fs::create_dir_all(&pids).unwrap();
+    fs::write(pids.join("ghost"), format!("{group} 1 another-boot tok")).unwrap();
+    let stop = CancellationToken::new();
+    trial.hosts().keep(&[], &stop);
+    for _ in 0..200 {
+        if !pids.join("ghost").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!pids.join("ghost").exists(), "the record is removed");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        runs(member),
+        "a group named by a record of another boot is left"
+    );
+    stop.cancel();
+    kill(member);
+}
+
+/// A group of the same boot whose leader has gone, of a number a copy's
+/// record names, whose members carry no mark of the copy's: never signalled.
+#[test]
+fn a_leaderless_group_whose_members_are_not_the_copys_is_never_signalled() {
+    let (group, member, _) = a_group(None, false, None);
+    end("t", &record(group, 1, this_boot(), Some("tok")), None);
+    assert!(runs(member), "a member not proven the copy's is left");
+    kill(member);
+}
+
+/// A group led by another live process than the copy's program (by its
+/// start), its members marked as the copy's: never signalled.
+#[test]
+fn a_group_led_by_another_process_is_never_signalled() {
+    let (group, member, leader) = a_group(Some("tok"), true, None);
+    let started = started_at(group).unwrap();
+    end(
+        "t",
+        &record(group, started - 1, this_boot(), Some("tok")),
+        None,
+    );
+    assert!(runs(member), "a group another process leads is left");
+    kill(member);
+    drop(leader);
+    kill(group);
+}
+
+/// A member of a leaderless group that started before the copy's program:
+/// not the copy's, never signalled.
+#[test]
+fn a_member_started_before_the_copy_is_not_counted() {
+    let (group, member, _) = a_group(Some("tok"), false, None);
+    let started = started_at(member).unwrap();
+    end(
+        "t",
+        &record(group, started + 1_000, this_boot(), Some("tok")),
+        None,
+    );
+    assert!(runs(member), "a member older than the copy is left");
+    kill(member);
+}
+
+/// The worker's own group is never the copy's, even named by a record
+/// whose start is its leader's.
+#[test]
+fn the_workers_own_group_is_never_the_copys() {
+    let own = u32::try_from(nix::unistd::getpgrp().as_raw()).unwrap();
+    let Some(started) = started_at(own) else {
+        return;
+    };
+    let copy = record(own, started, this_boot(), Some("tok")).copy(None);
+    assert!(
+        !copy.still_ours(),
+        "the worker's own group is never signalled"
+    );
+}
+
+/// A member of another user than the service's own is not counted: its
+/// group, led by it, is never signalled.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_member_of_another_user_is_not_counted() {
+    let (group, member, leader) = a_group(Some("tok"), true, Some(65_534));
+    let started = started_at(group).unwrap();
+    end(
+        "t",
+        &record(group, started, this_boot(), Some("tok")),
+        Some(12_345),
+    );
+    assert!(runs(member), "a member of another user is left");
+    kill(member);
+    drop(leader);
+    kill(group);
+}

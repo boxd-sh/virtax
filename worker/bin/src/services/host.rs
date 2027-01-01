@@ -348,11 +348,13 @@ fn stat(pid: u32) -> Option<Stat> {
 
 /// The copy a group's processes are of: the group its program led, the
 /// program's start, and the user it runs as when it has one of its own.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Copy {
     group: u32,
     started: u64,
     uid: Option<u32>,
+    /// The copy's own mark, in the environment of all it starts.
+    token: Option<String>,
 }
 
 impl Copy {
@@ -372,10 +374,15 @@ impl Copy {
 
     /// The live processes of the copy's group: of its group, started no
     /// sooner than its program, of its user when it has one, and never the
-    /// worker itself.
+    /// worker itself. Once its program is gone, a group of that number may
+    /// be another's whose leader left too: then only a process proven the
+    /// copy's is counted, by the service's own user, or where it runs as
+    /// the worker's by the copy's mark in its environment. One that proves
+    /// neither is left alone.
     fn members(&self) -> Vec<u32> {
         use std::os::unix::fs::MetadataExt;
         let me = std::process::id();
+        let led = stat(self.group).is_some();
         fs::read_dir("/proc")
             .into_iter()
             .flatten()
@@ -384,12 +391,18 @@ impl Copy {
                 let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
                 let found = stat(pid)?;
                 let owner = entry.metadata().ok()?.uid();
+                let proven = match (self.uid, &self.token) {
+                    (Some(uid), _) => uid == owner,
+                    (None, Some(token)) => marked(pid, token),
+                    (None, None) => false,
+                };
                 (pid != me
                     && found.group == self.group
                     && found.started >= self.started
                     && !matches!(found.state, 'Z' | 'X')
-                    && self.uid.is_none_or(|uid| uid == owner))
-                .then_some(pid)
+                    && self.uid.is_none_or(|uid| uid == owner)
+                    && (led || proven))
+                    .then_some(pid)
             })
             .collect()
     }
@@ -407,9 +420,21 @@ impl Copy {
     }
 
     /// Waits while some process of the group lives, until `until` has passed
-    /// since `since`: whether all of it ended.
+    /// since `since`: whether all of it ended. The kernel is asked whether
+    /// the group has anyone left each 50 ms; the host's processes are read
+    /// only each half second, for a group left with none of the copy's.
     fn gone_within(&self, since: Instant, until: Duration) -> bool {
-        while self.still_ours() && !self.members().is_empty() {
+        let Ok(raw) = i32::try_from(self.group) else {
+            return true;
+        };
+        let group = nix::unistd::Pid::from_raw(raw);
+        for turn in 0_u32.. {
+            if nix::sys::signal::killpg(group, None).is_err() {
+                return true;
+            }
+            if turn % 10 == 0 && (!self.still_ours() || self.members().is_empty()) {
+                return true;
+            }
             if since.elapsed() >= until {
                 return false;
             }
@@ -417,6 +442,78 @@ impl Copy {
         }
         true
     }
+}
+
+/// Whether process `pid`'s environment holds the copy's mark `token`.
+fn marked(pid: u32, token: &str) -> bool {
+    let wanted = format!("{COPY_VARIABLE}={token}");
+    fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environ| {
+        environ
+            .split(|byte| *byte == 0)
+            .any(|entry| entry == wanted.as_bytes())
+    })
+}
+
+/// The variable that marks all a copy starts as that copy's.
+const COPY_VARIABLE: &str = "VIRTAX_HOST_COPY";
+
+/// What a pid file says of a copy: its program, the program's start, the
+/// boot it ran in and the copy's mark (none in a record of a build before).
+struct Record {
+    pid: u32,
+    started: u64,
+    boot: Option<String>,
+    token: Option<String>,
+    /// When the file was written, for a record that names no boot.
+    written: Option<std::time::SystemTime>,
+}
+
+impl Record {
+    /// Whether it is of the host's boot now: a record of another names no
+    /// process alive, its starts counted from another boot.
+    fn of_this_boot(&self) -> bool {
+        match &self.boot {
+            Some(boot) => this_boot().as_deref() == Some(boot.as_str()),
+            None => {
+                matches!((self.written, booted_at()), (Some(written), Some(booted)) if written >= booted)
+            }
+        }
+    }
+
+    fn copy(&self, uid: Option<u32>) -> Copy {
+        Copy {
+            group: self.pid,
+            started: self.started,
+            uid,
+            token: self.token.clone(),
+        }
+    }
+}
+
+/// The host's boot now.
+fn this_boot() -> Option<String> {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|boot| boot.trim().to_owned())
+}
+
+/// When the host booted, by /proc/stat's btime.
+fn booted_at() -> Option<std::time::SystemTime> {
+    let stat = fs::read_to_string("/proc/stat").ok()?;
+    let seconds: u64 = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+}
+
+/// A fresh mark for a copy.
+fn copy_token() -> anyhow::Result<String> {
+    let mut fresh = [0_u8; 16];
+    std::io::Read::read_exact(&mut fs::File::open("/dev/urandom")?, &mut fresh)?;
+    Ok(hex(&fresh))
 }
 
 /// The user a service's processes run as, when it has one of its own: the
@@ -441,18 +538,15 @@ fn alive(pid: u32, started: u64) -> bool {
 /// already, its helpers not: a group that outlives its program is ended all
 /// the same. A copy whose program leads no group of its own (one found from
 /// before the groups) is ended alone, as before.
-fn end(service: &str, pid: u32, started: u64, uid: Option<u32>) {
+fn end(service: &str, record: &Record, uid: Option<u32>) {
+    let (pid, started) = (record.pid, record.started);
     if let Some(leader) = stat(pid).filter(|found| found.started == started)
         && leader.group != pid
     {
         end_alone(service, pid, started);
         return;
     }
-    let copy = Copy {
-        group: pid,
-        started,
-        uid,
-    };
+    let copy = record.copy(uid);
     if !copy.signal(nix::sys::signal::Signal::SIGTERM) {
         return;
     }
@@ -465,7 +559,15 @@ fn end(service: &str, pid: u32, started: u64, uid: Option<u32>) {
             "a host service did not end in time, all of it; what is left of it is killed"
         );
         copy.signal(nix::sys::signal::Signal::SIGKILL);
-        copy.gone_within(since, PATIENCE * 2);
+        if !copy.gone_within(since, PATIENCE * 2) {
+            tracing::error!(
+                service,
+                pid,
+                left = ?copy.members(),
+                "a host service is not ended: some of it is left after it was killed"
+            );
+            return;
+        }
     }
     tracing::info!(service, pid, "a host service is ended, all of it");
 }
@@ -544,13 +646,21 @@ impl Hosts {
                 .collect()
         };
         for (name, pidfile) in unlisted(&self.pids) {
-            if let Some((pid, started)) = recorded(&pidfile) {
-                tracing::info!(
+            match recorded(&pidfile) {
+                Some(record) if record.of_this_boot() => {
+                    tracing::info!(
+                        service = name,
+                        pid = record.pid,
+                        "a host service the configuration no longer lists is ended, all it started with it"
+                    );
+                    end(&name, &record, user_of(&self.root, &name));
+                }
+                Some(record) => tracing::info!(
                     service = name,
-                    pid,
-                    "a host service the configuration no longer lists is ended, all it started with it"
-                );
-                end(&name, pid, started, user_of(&self.root, &name));
+                    pid = record.pid,
+                    "a host service the configuration no longer lists was recorded in another boot of the host: nothing of it runs, and its record is removed"
+                ),
+                None => {}
             }
             if let Err(error) = fs::remove_file(&pidfile) {
                 tracing::warn!(service = name, "its pid file cannot be removed: {error}");
@@ -798,10 +908,9 @@ impl Hosts {
                 };
                 // What the copy started is the service's too and ends with
                 // it, before the next copy starts.
-                if let Some((pid, started)) = recorded(&place.pid) {
+                if let Some(record) = recorded(&place.pid) {
                     let (service, uid) = (name.clone(), user_of(&self.root, &name));
-                    let _ =
-                        tokio::task::spawn_blocking(move || end(&service, pid, started, uid)).await;
+                    let _ = tokio::task::spawn_blocking(move || end(&service, &record, uid)).await;
                 }
                 let _ = fs::remove_file(&place.pid);
                 tracing::warn!(
@@ -836,10 +945,20 @@ impl Hosts {
         let mut replacing = None;
         // A copy whose program ended while the worker was down may have left
         // what it started running: it is ended before another copy starts.
-        if let Some((pid, started)) = recorded(&place.pid)
-            && !alive(pid, started)
+        // A record of another boot of the host names nothing alive: it is
+        // only removed.
+        if let Some(record) = recorded(&place.pid)
+            && !(record.of_this_boot() && alive(record.pid, record.started))
         {
-            end(name, pid, started, user.map(|(uid, _)| uid));
+            if record.of_this_boot() {
+                end(name, &record, user.map(|(uid, _)| uid));
+            } else {
+                tracing::info!(
+                    service = name,
+                    pid = record.pid,
+                    "the host service was recorded in another boot of the host: nothing of it runs, and its record is removed"
+                );
+            }
             let _ = fs::remove_file(&place.pid);
         }
         if let Some((pid, started)) = found(&place.pid) {
@@ -875,7 +994,7 @@ impl Hosts {
                         what,
                         "found the host service running other than the configuration says; it is ended once the new one is ready"
                     );
-                    replacing = Some((pid, started));
+                    replacing = recorded(&place.pid);
                 }
             }
         }
@@ -922,6 +1041,7 @@ impl Hosts {
             LowPorts::Given | LowPorts::AsTheWorker => said::host_service_has(name, "low ports"),
         }
         let files = place.files();
+        let token = copy_token()?;
         let mut command = Command::new(&path);
         command
             .args(&started_with.argv[1..])
@@ -930,6 +1050,7 @@ impl Hosts {
             .envs(variables)
             .env(virtax_cluster::configuration::NODE_VARIABLE, &self.node)
             .env(DATA_VARIABLE, place.data())
+            .env(COPY_VARIABLE, &token)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -1028,8 +1149,8 @@ impl Hosts {
                 Ok(())
             });
         }
-        if let Some((pid, started)) = replacing {
-            end(name, pid, started, user.map(|(uid, _)| uid));
+        if let Some(record) = replacing {
+            end(name, &record, user.map(|(uid, _)| uid));
             let _ = fs::remove_file(&place.pid);
         }
         let child = command
@@ -1043,7 +1164,11 @@ impl Hosts {
         );
         let started = started_at(pid).context("the host service ended at once")?;
         write_private(&place.record, &serde_json::to_vec(&started_with)?)?;
-        write_private(&place.pid, format!("{pid} {started}").as_bytes())?;
+        let boot = this_boot().context("the host's boot cannot be read")?;
+        write_private(
+            &place.pid,
+            format!("{pid} {started} {boot} {token}").as_bytes(),
+        )?;
         tracing::info!(service = name, pid, at = %service.at, low_ports = %low_ports, "a host service runs");
         Ok(Running {
             process: Process::Child(child),
@@ -1178,15 +1303,25 @@ fn on_this_worker(service: &HostService) -> anyhow::Result<()> {
 /// The process named in `pidfile`, when it still runs: the same process, with
 /// the start the file recorded, and not another that took its number since.
 fn found(pidfile: &Path) -> Option<(u32, u64)> {
-    recorded(pidfile).filter(|(pid, started)| alive(*pid, *started))
+    recorded(pidfile)
+        .filter(|record| record.of_this_boot() && alive(record.pid, record.started))
+        .map(|record| (record.pid, record.started))
 }
 
-/// The process `pidfile` names and the start it recorded, whether it still
-/// runs or not: what is left of its group is ended by it.
-fn recorded(pidfile: &Path) -> Option<(u32, u64)> {
+/// What `pidfile` says of its copy, whether its program still runs or not:
+/// what is left of its group is ended by it.
+fn recorded(pidfile: &Path) -> Option<Record> {
     let text = fs::read_to_string(pidfile).ok()?;
-    let (pid, started) = text.trim().split_once(' ')?;
-    Some((pid.parse().ok()?, started.parse().ok()?))
+    let mut fields = text.split_whitespace();
+    Some(Record {
+        pid: fields.next()?.parse().ok()?,
+        started: fields.next()?.parse().ok()?,
+        boot: fields.next().map(str::to_owned),
+        token: fields.next().map(str::to_owned),
+        written: fs::metadata(pidfile)
+            .and_then(|found| found.modified())
+            .ok(),
+    })
 }
 
 /// `directory`, made when it is not there, open to the worker's user alone
