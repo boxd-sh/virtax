@@ -300,7 +300,8 @@ function missing(kind: string, id: string, reason = `no such ${kind}`): Failed {
 }
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+// Paths are kept as their bytes say them, a byte-order mark at the start kept: two files whose names differ by one are two.
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 export interface FakeEntry {
   type: "ENTRY_TYPE_FILE" | "ENTRY_TYPE_DIRECTORY" | "ENTRY_TYPE_SYMLINK";

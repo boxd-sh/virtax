@@ -116,3 +116,19 @@ def test_asyncio_write_and_read(control: str) -> None:
             assert (await client.fs.stat(machine, "/tmp/a")).type == "file"
 
     asyncio.run(run())
+
+
+def test_a_byte_order_mark_is_kept_in_a_files_contents_and_in_a_name(control: str) -> None:
+    """A mark (EF BB BF) at the start of a file's contents and of a name is kept: read back as written, and a name
+    that begins with one is another name than the same without it."""
+    mark = b"\xef\xbb\xbf"
+    with virtax.Client(control) as client:
+        machine = running(client)
+        client.fs.mkdir(machine, "/tmp/marked")
+        client.fs.write(machine, "/tmp/marked/a.txt", b"plain")
+        written = client.fs.write(machine, "/tmp/marked/﻿a.txt", mark + b"a,b\n")
+        assert written.name == mark + b"a.txt"
+        said = list(client.fs.read(machine, written.path))
+        assert b"".join(one.bytes for one in said if isinstance(one, virtax.Chunk)) == mark + b"a,b\n"
+        names = sorted(entry.name for entry in client.fs.list(machine, "/tmp/marked"))
+        assert names == sorted([b"a.txt", mark + b"a.txt"])
