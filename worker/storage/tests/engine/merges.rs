@@ -796,7 +796,8 @@ fn a_held_merge_waits_before_it_is_told_merged_and_goes_on_or_fails_as_its_test_
         let place = Place::small();
         let (engine, _, _, _) = three_frozen(&place, 8 * MIB);
         let run = vec![name("v-1"), name("v-2")];
-        let held = virtax_storage::engine::merge_held::hold(volume().as_str());
+        let held =
+            virtax_storage::engine::merge_held::hold_under(place.dir.path(), volume().as_str());
         let merging = {
             let (engine, run) = (Arc::clone(&engine), run.clone());
             thread::spawn(move || engine.merge(&volume(), &run, &name("m-1")))
@@ -844,7 +845,7 @@ fn a_merge_s_layer_is_written_here_while_its_merge_is_under_way() {
     let run = vec![name("v-1"), name("v-2")];
     let into = AnyLayer::Disk(name("m-1"));
     assert!(!engine.writes(&into), "no merge into m-1 is under way");
-    let held = virtax_storage::engine::merge_held::hold(volume().as_str());
+    let held = virtax_storage::engine::merge_held::hold_under(place.dir.path(), volume().as_str());
     let merging = {
         let (engine, run) = (Arc::clone(&engine), run.clone());
         thread::spawn(move || engine.merge(&volume(), &run, &name("m-1")))
