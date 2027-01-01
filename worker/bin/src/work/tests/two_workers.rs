@@ -19,6 +19,7 @@ use super::*;
 use crate::real::{Fitted, Real};
 
 pub(super) mod guest;
+mod merge_wake;
 mod record;
 use guest::Guest;
 use record::Journal;
@@ -119,6 +120,12 @@ struct Bench {
 /// worker's.
 fn addresses(place: u8) -> [Ipv4Addr; 3] {
     let [_, b, c, _] = virtax_program::testing::loopback().octets();
+    // Past the eighteenth the last octet would pass 255: the places after
+    // go on in the next third octet.
+    let (c, place) = match place {
+        0..=17 => (c, place),
+        _ => (c.wrapping_add(1), place - 18),
+    };
     [0, 1, 2].map(|n| Ipv4Addr::new(127, b, c, 200 + 3 * place + n))
 }
 

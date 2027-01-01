@@ -1,0 +1,232 @@
+//! From rules 17, a wake on the other worker while a merge of the disk is
+//! truly in flight on the worker that hibernated it: the merge held in the
+//! storage engine. The let-go its worker holds for the merge is said the
+//! moment the record has the wake waiting on the other worker; the wake
+//! starts there as fast as one with no merge; and the merge, let go on or
+//! failed, is taken by the record whole or not at all.
+
+use std::time::Instant;
+
+use virtax_storage::engine::merge_held;
+
+use super::*;
+
+const MACHINE: &str = "mch-mw";
+const DISK: &str = "dsk-mch-mw";
+
+impl Bench {
+    async fn hibernate(&self, machine: &str) {
+        self.propose(cluster::change::Change::HibernateMachine(
+            cluster::HibernateMachine {
+                machine: machine.into(),
+            },
+        ))
+        .await;
+    }
+
+    async fn wake_on(&self, machine: &str, on: &str) {
+        self.propose(cluster::change::Change::WakeMachine(cluster::WakeMachine {
+            machine: machine.into(),
+            on: on.into(),
+        }))
+        .await;
+    }
+
+    async fn until_hibernated(&self, machine: &str) {
+        let hibernated = tokio::time::timeout(PATIENCE, async {
+            while self
+                .placed(machine)
+                .is_none_or(|placed| placed.phase() != model::Phase::Hibernated)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if hibernated.is_err() {
+            self.fail(&format!(
+                "{machine} is not hibernated: {:?}",
+                self.placed(machine)
+            ));
+        }
+    }
+
+    /// Hibernates `machine` and wakes it on `on`: how long the wake took,
+    /// from its ask to the machine running there.
+    async fn hibernated_and_woken_on(
+        &self,
+        writing: &Writing,
+        machine: &str,
+        on: &str,
+    ) -> Duration {
+        writing.moving(true);
+        self.hibernate(machine).await;
+        self.until_hibernated(machine).await;
+        let asked = Instant::now();
+        self.wake_on(machine, on).await;
+        self.until_on(machine, on, model::Phase::Running).await;
+        let took = asked.elapsed();
+        writing.moving(false);
+        took
+    }
+
+    /// The merged layers of `disk`'s chain, and whether every place the
+    /// record has for each of them is sealed: a layer the record took whole.
+    fn merged_of(&self, disk: &str) -> Vec<(String, bool)> {
+        let agreed = self.agreed();
+        let chain = self.layers_of(disk);
+        chain
+            .into_iter()
+            .filter(|layer| layer.contains(".m"))
+            .map(|layer| {
+                let stored = cluster::StoredLayerName {
+                    name: Some(cluster::stored_layer_name::Name::Disk(layer.clone())),
+                };
+                let held = agreed.segments().held_for(&stored).count();
+                (layer, held == 0)
+            })
+            .collect()
+    }
+}
+
+/// How the held merge is ended.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Go,
+    Fail,
+}
+
+/// Waits off the runtime for what `look` says of the hold.
+async fn blocking(look: impl FnOnce() -> bool + Send + 'static) -> bool {
+    tokio::task::spawn_blocking(look).await.unwrap_or(false)
+}
+
+async fn a_wake_elsewhere_while_a_merge_is_held(place: u8, end: End) {
+    let bench = Bench::up(place, None).await;
+    assert!(
+        virtax_cluster::rules::seventeenth_number(virtax_cluster::rules_of(&bench.agreed())),
+        "the bench's cluster is at rules 17"
+    );
+    bench.machine(MACHINE, "worker-0").await;
+    let serves = bench.serves();
+    let writing = Writing::start(MACHINE, DISK, &serves);
+    bench.ok("the first writes", writing.until_written(LEG / 4).await);
+    // The wake on the other worker with no merge under way, and back.
+    let without = bench
+        .hibernated_and_woken_on(&writing, MACHINE, "worker-1")
+        .await;
+    bench.ok(
+        "the writes on worker-1",
+        writing.until_written(LEG / 4).await,
+    );
+    bench
+        .hibernated_and_woken_on(&writing, MACHINE, "worker-0")
+        .await;
+    // The next merge of the disk is held once its layer is whole, and the
+    // disk frozen again until worker-0 orders one.
+    let held = Arc::new(merge_held::hold(DISK));
+    let mut rounds = 0;
+    loop {
+        bench.ok(
+            "the writes on worker-0",
+            writing.until_written(LEG / 4).await,
+        );
+        let reached = {
+            let held = Arc::clone(&held);
+            blocking(move || held.reached(Duration::from_secs(2))).await
+        };
+        if reached {
+            break;
+        }
+        rounds += 1;
+        assert!(
+            rounds < 20,
+            "a merge of {DISK} is ordered and held: {:?}",
+            bench.layers_of(DISK)
+        );
+        bench
+            .hibernated_and_woken_on(&writing, MACHINE, "worker-0")
+            .await;
+    }
+    let before = bench.layers_of(DISK);
+    // Hibernated with the merge in flight, its let-go held for it; then the
+    // wake on the other worker.
+    let with = bench
+        .hibernated_and_woken_on(&writing, MACHINE, "worker-1")
+        .await;
+    eprintln!(
+        "a wake on worker-1 took {without:?} with no merge, {with:?} with a merge held on worker-0"
+    );
+    assert!(
+        with < crate::link::MERGE_HOLDS_LET_GO && with <= without * 2 + Duration::from_secs(1),
+        "the wake waits for no merge: {with:?}, against {without:?} with none and the hold's bound of {:?}",
+        crate::link::MERGE_HOLDS_LET_GO
+    );
+    match end {
+        End::Go => held.go(),
+        End::Fail => held.fail(),
+    }
+    let done = {
+        let held = Arc::clone(&held);
+        blocking(move || held.done(PATIENCE)).await
+    };
+    assert!(done, "the held merge ends: {end:?}");
+    // Taken whole or not at all: a merged layer the chain names has every
+    // place sealed; one it does not name is left no place.
+    let settled = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let merged = bench.merged_of(DISK);
+            let half = merged.iter().any(|(_, sealed)| !sealed);
+            let new: Vec<&String> = merged
+                .iter()
+                .map(|(layer, _)| layer)
+                .filter(|layer| !before.contains(layer))
+                .collect();
+            let left: usize = bench
+                .agreed()
+                .segments()
+                .iter()
+                .filter(|segment| {
+                    matches!(&segment.r#use, Some(cluster::segment::Use::Held(held))
+                        if matches!(held.layer.as_ref().and_then(|name| name.name.as_ref()),
+                            Some(cluster::stored_layer_name::Name::Disk(name))
+                                if name.contains(".m") && !before.contains(name) && !new.contains(&name)))
+                })
+                .count();
+            let taken = new.len();
+            if !half && left == 0 {
+                return (merged, taken);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let Ok((merged, taken)) = settled else {
+        bench.fail(&format!(
+            "after the held merge ends ({end:?}), the record has it half: merged layers {:?}, the chain {:?}",
+            bench.merged_of(DISK),
+            bench.layers_of(DISK)
+        ));
+    };
+    eprintln!(
+        "the held merge ended ({end:?}): the record took {taken} merged layer(s) new to the chain; merged layers now {merged:?}"
+    );
+    bench.ok(
+        "the writes on worker-1 after",
+        writing.until_written(LEG / 4).await,
+    );
+    bench.ok("the read back after", writing.read_back().await);
+    let _ = writing.end();
+    bench.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_elsewhere_while_a_merge_is_held_is_no_slower_and_the_merge_let_go_on_is_taken_whole_or_not_at_all()
+ {
+    a_wake_elsewhere_while_a_merge_is_held(18, End::Go).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_elsewhere_while_a_merge_is_held_is_no_slower_and_the_merge_failed_leaves_no_place()
+{
+    a_wake_elsewhere_while_a_merge_is_held(19, End::Fail).await;
+}
