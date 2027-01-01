@@ -73,6 +73,40 @@ impl Fault<'_> {
     }
 }
 
+/// Once a boot's `finish` answered, made or failed: what the machine's
+/// devices say from then on (a block joined again hours later, what a tap
+/// left at a crash, or what a boot that failed lets go) is said as any
+/// machine's is, until an ending says otherwise ([`Vm::quiet`]).
+fn said_after_boot<T>(
+    quieted: &std::sync::atomic::AtomicBool,
+    finished: anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    quieted.store(false, std::sync::atomic::Ordering::Relaxed);
+    finished
+}
+
+#[cfg(test)]
+mod said_after_boot_tests {
+    /// A counted restart's boot quiets its devices while it is made; once
+    /// its finish answers, made or failed, they are said as any machine's.
+    #[test]
+    fn a_counted_restart_whose_boot_fails_in_finish_has_its_devices_said_again() {
+        let quieted = std::sync::atomic::AtomicBool::new(true);
+        let failed: anyhow::Result<()> = Err(anyhow::anyhow!("cannot start the processors"));
+        assert!(super::said_after_boot(&quieted, failed).is_err());
+        assert!(
+            !quieted.load(std::sync::atomic::Ordering::Relaxed),
+            "a failed boot is said"
+        );
+        quieted.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(super::said_after_boot(&quieted, Ok(7)).unwrap(), 7);
+        assert!(
+            !quieted.load(std::sync::atomic::Ordering::Relaxed),
+            "a made boot is said"
+        );
+    }
+}
+
 #[cfg(test)]
 mod fault_tests {
     use super::Fault;
@@ -1865,12 +1899,13 @@ impl Vm {
         self.maker.leaving.clone()
     }
 
-    /// Has what the machine's devices say as it is let go said at debug:
-    /// a machine whose restart is only counted.
-    pub fn quiet(&self) {
+    /// Has what the machine's devices say as it is let go said at debug
+    /// where `counted`, this ending a restart only counted; and said as any
+    /// machine's is where not.
+    pub fn quiet(&self, counted: bool) {
         self.maker
             .quiet
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(counted, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn start(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
@@ -1910,7 +1945,8 @@ impl Vm {
                     arch::processor(&built.kvm, vcpu, u8::try_from(id)?, built.room.cpus, entry)?;
                 }
                 built.steps.mark("set");
-                built.finish(wanted, How::Booted)
+                let quieted = built.maker.quiet.clone();
+                said_after_boot(&quieted, built.finish(wanted, How::Booted))
             }
             Beginning::Carry(state) => {
                 let shape = Shape::of_state(state)?;

@@ -325,6 +325,9 @@ struct Inner {
 #[derive(Default)]
 struct Attaches {
     restarts: Restarts,
+    /// That vmm's process, as a pidfd: once it is gone, a new vmm given its
+    /// pid is not taken for it.
+    process: Option<OwnedFd>,
     /// Whether the last was only counted: what its session and its detach
     /// write is said at debug alone, also once the attachment is gone.
     quiet: bool,
@@ -335,7 +338,14 @@ impl Inner {
     /// rule for restarts. What is kept of a volume and a vmm with no attach
     /// for a minute goes, its attaches not yet said said first.
     fn attaching(&self, volume: &VolumeName, pid: Pid) -> Said {
-        attached_at(&mut locked(&self.restarts), volume, pid, Instant::now())
+        let process = pidfd(pid).ok();
+        attached_at(
+            &mut locked(&self.restarts),
+            volume,
+            pid,
+            process,
+            Instant::now(),
+        )
     }
 
     /// Whether the last attach of `volume` by `pid` was only counted.
@@ -772,23 +782,32 @@ impl Blocks {
     }
 }
 
-/// An attach of `volume` by `pid` at `now`, kept in `restarts`: what is said
-/// of it. What is kept of a volume and a vmm with no attach for a minute
-/// goes first, its attaches not yet said said.
+/// An attach of `volume` by `pid` (its process, `process`) at `now`, kept in
+/// `restarts`: what is said of it. What is kept of a volume and a vmm with no
+/// attach for a minute, or whose vmm is gone, goes first, its attaches not
+/// yet said said: a new vmm given a gone one's pid counts afresh.
 fn attached_at(
     restarts: &mut HashMap<(VolumeName, Pid), Attaches>,
     volume: &VolumeName,
     pid: Pid,
+    process: Option<OwnedFd>,
     now: Instant,
 ) -> Said {
     restarts.retain(|(volume, pid), attaches| {
-        let quiet = attaches.restarts.quiet(now);
-        if quiet {
+        let gone = attaches.restarts.quiet(now)
+            || attaches
+                .process
+                .as_ref()
+                .is_some_and(|process| !alive(process));
+        if gone {
             said_untold(volume, *pid, attaches.restarts.untold());
         }
-        !quiet
+        !gone
     });
     let attaches = restarts.entry((volume.clone(), pid)).or_default();
+    if attaches.process.is_none() {
+        attaches.process = process;
+    }
     let said = attaches.restarts.seen(now, 1);
     attaches.quiet = !said.each();
     said
@@ -1115,6 +1134,69 @@ mod tests {
         }
     }
 
+    /// A vmm that attached a volume thirty times and is gone: a new vmm
+    /// given its pid, within the same minute, has its first attach said as
+    /// a first, and the gone one's count said as it goes.
+    #[test]
+    fn a_new_vmm_given_a_gone_vmms_pid_counts_its_attaches_afresh() {
+        let written = Written::default();
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer({
+                    let written = written.clone();
+                    move || written.clone()
+                })
+                .finish(),
+        );
+        let mut gone = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let pid = Pid(i32::try_from(gone.id()).unwrap());
+        let mut restarts = HashMap::new();
+        let volume = VolumeName::from("v");
+        let mut now = Instant::now();
+        for _ in 0..30 {
+            now += Duration::from_millis(30);
+            attached_at(&mut restarts, &volume, pid, pidfd(pid).ok(), now);
+        }
+        now += Duration::from_millis(30);
+        assert_eq!(
+            attached_at(&mut restarts, &volume, pid, pidfd(pid).ok(), now),
+            Said::Nothing,
+            "the same vmm, still there, is counted"
+        );
+        gone.kill().unwrap();
+        gone.wait().unwrap();
+        now += Duration::from_millis(30);
+        let new = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let mut new = new;
+        let said = attached_at(
+            &mut restarts,
+            &volume,
+            pid,
+            pidfd(Pid(i32::try_from(new.id()).unwrap())).ok(),
+            now,
+        );
+        new.kill().unwrap();
+        new.wait().unwrap();
+        assert_eq!(
+            said,
+            Said::Each { untold: 0 },
+            "a new vmm under the gone one's pid is said as a first"
+        );
+        let lines = String::from_utf8(locked(&written.0).clone()).unwrap();
+        assert!(
+            lines.contains("the vmm attached the volume 21 more times, not said one by one"),
+            "{lines}"
+        );
+    }
+
     /// Of a vmm that attached a volume thirty times within a minute, and
     /// then not again, what was counted and not said is said once the next
     /// attach of any vmm finds it a minute old, and what was kept of it goes:
@@ -1139,7 +1221,7 @@ mod tests {
         let said: Vec<Said> = (0..30)
             .map(|_| {
                 now += Duration::from_millis(30);
-                attached_at(&mut restarts, &volume, Pid(7), now)
+                attached_at(&mut restarts, &volume, Pid(7), None, now)
             })
             .collect();
         assert!(said[..each].iter().all(|said| said.each()));
@@ -1148,9 +1230,21 @@ mod tests {
             restarts[&(volume.clone(), Pid(7))].quiet,
             "the last was only counted"
         );
-        attached_at(&mut restarts, &other, Pid(8), now + Duration::from_secs(30));
+        attached_at(
+            &mut restarts,
+            &other,
+            Pid(8),
+            None,
+            now + Duration::from_secs(30),
+        );
         assert_eq!(restarts.len(), 2, "within its minute, it is kept");
-        attached_at(&mut restarts, &other, Pid(8), now + Duration::from_secs(61));
+        attached_at(
+            &mut restarts,
+            &other,
+            Pid(8),
+            None,
+            now + Duration::from_secs(61),
+        );
         assert_eq!(restarts.len(), 1, "a minute after its last, it goes");
         let lines = String::from_utf8(locked(&written.0).clone()).unwrap();
         assert!(

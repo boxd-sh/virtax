@@ -92,9 +92,20 @@ struct StandIn {
     detached: Arc<Mutex<Option<Instant>>>,
     never: bool,
     delay: Duration,
+    /// The link it serves now, kept to hang it up.
+    link: Arc<Mutex<Option<std::os::unix::net::UnixStream>>>,
 }
 
 impl StandIn {
+    /// Hangs up the link it serves, as a storage server that is started
+    /// again does: the vmm joins the block again on its next run.
+    fn hang_up(&self) {
+        let link = self.link.lock().expect("not poisoned").take();
+        if let Some(link) = link {
+            let _ = link.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     fn listen(&self) {
         let _ = std::fs::remove_file(&self.socket);
         let listener = UnixListener::bind(&self.socket).expect("the stand-in listens");
@@ -103,8 +114,10 @@ impl StandIn {
             file: self.disk.clone(),
         });
         let watcher = self.watcher.clone();
+        let link = self.link.clone();
         std::thread::spawn(move || {
             while let Ok((stream, _)) = listener.accept() {
+                *link.lock().expect("not poisoned") = stream.try_clone().ok();
                 let mapped = Arc::new(vhost::Mapped::default());
                 let around = vhost::Around {
                     channel: &vhost::Channel::default(),
@@ -113,6 +126,9 @@ impl StandIn {
                     mapped: &mapped,
                 };
                 let _ = vhost::serve(stream, block.clone(), [7; vhost::ID_BYTES], 2, around);
+                // The session is over: the link is closed here too, as the
+                // vmm waits to see before it boots again.
+                link.lock().expect("not poisoned").take();
             }
         });
     }
@@ -229,6 +245,7 @@ async fn powers_off(never: bool) {
         detached: Arc::default(),
         never,
         delay: DETACHING,
+        link: Arc::default(),
     };
     let stop = CancellationToken::new();
     {
@@ -475,6 +492,7 @@ async fn a_machine_that_restarts_itself_thirty_times_has_the_twenty_after_the_te
         detached: Arc::default(),
         never: false,
         delay: Duration::ZERO,
+        link: Arc::default(),
     };
     let stop = CancellationToken::new();
     {
@@ -583,6 +601,17 @@ async fn a_machine_that_restarts_itself_thirty_times_has_the_twenty_after_the_te
         after.push(written_at_info(&log).len());
     }
     let took = began.elapsed();
+    // Within the same minute, the storage server goes away while the machine
+    // is paused: its block is joined again at the resume.
+    vmm.pause(PauseRequest::default())
+        .await
+        .expect("the machine pauses");
+    stand_in.hang_up();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    vmm.resume(ResumeRequest::default())
+        .await
+        .expect("the block is joined again and the machine resumes");
+    let rejoined = written_at_info(&log).len();
     typing
         .send(ConsoleRequest {
             typed: Some(Characters {
@@ -643,7 +672,21 @@ async fn a_machine_that_restarts_itself_thirty_times_has_the_twenty_after_the_te
             }
         }
     }
-    let ended = &lines[after[restarts]..];
+    let resumed = &lines[after[restarts]..rejoined];
+    assert!(
+        resumed
+            .iter()
+            .any(|line| line.contains("a block is joined to the storage server")),
+        "a block joined again after the thirtieth restart, a counted one, is said: {resumed:#?}"
+    );
+    let ended = &lines[rejoined..];
+    assert!(
+        network.is_none()
+            || ended
+                .iter()
+                .any(|line| line.contains("the frames left unread on the tap")),
+        "the machine's power-off after counted restarts says what its tap left: {ended:#?}"
+    );
     let untold: u64 = ended
         .iter()
         .filter(|line| line.contains("not said one by one, before it ended"))

@@ -1141,10 +1141,10 @@ impl Shared {
             let said =
                 (vm.is_some() && matches!(ending, Ending::Reset) && held.phase == Phase::Running)
                     .then(|| held.restarts.seen(std::time::Instant::now(), 1));
-            if said.is_some_and(|said| !said.each())
-                && let Some(vm) = &vm
-            {
-                vm.quiet();
+            // Whatever the last ending was, this one's letting go is said
+            // as this ending is: quietly for a counted restart alone.
+            if let Some(vm) = &vm {
+                vm.quiet(said.is_some_and(|said| !said.each()));
             }
             (vm, said)
         };
