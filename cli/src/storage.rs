@@ -591,7 +591,10 @@ pub enum Disk {
     FromImage(DiskFromImage),
     #[command(about = "Create a disk that holds a raw disk image downloaded from an address")]
     FromUrl(DiskFromUrl),
-    #[command(about = "Create a disk that holds what another one holds now")]
+    #[command(
+        about = "Create a disk that holds what another one holds now",
+        long_about = "Create a disk that holds what another one holds now.\n\nFor a disk that a running machine has open, that moment is the one at which the machine's worker marks the disk, a moment after the call and before the copy is ready: everything the machine had written before the call is in the copy, nothing it writes once the copy is ready is, and what it writes in the moment between may be in it or not. To know what a copy holds, keep the machine from writing to the disk until `vx disk wait DISK` has answered."
+    )]
     Copy(DiskCopy),
     #[command(about = "Make a disk larger")]
     Grow(DiskGrow),
