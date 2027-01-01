@@ -284,6 +284,19 @@ pub(crate) fn holds(
     Ok(rule && unanswered && elements(&text) == *nets)
 }
 
+/// The addresses the set of the outside card's table holds on the host now;
+/// none when it cannot be read (no table, or no nft).
+pub(crate) fn listed() -> Option<BTreeSet<Ipv4Addr>> {
+    let listed = program()
+        .args(["-n", "list", "set", "ip", "virtax-net", "nets"])
+        .output()
+        .ok()?;
+    listed
+        .status
+        .success()
+        .then(|| elements(&String::from_utf8_lossy(&listed.stdout)))
+}
+
 /// The addresses nft lists in the set's elements.
 fn elements(listed: &str) -> BTreeSet<Ipv4Addr> {
     let Some((_, after)) = listed.split_once("elements = {") else {

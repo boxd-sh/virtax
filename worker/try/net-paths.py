@@ -312,6 +312,82 @@ def dns(server, name, want, seconds, rate="0", again="0"):
           + (f" {label} {said}" if why else ""))
 
 
+def udp_errors():
+    """This host's UDP datagrams dropped for a wrong checksum so far (Udp InCsumErrors of /proc/net/snmp)."""
+    lines = [line.split() for line in open("/proc/net/snmp") if line.startswith("Udp:")]
+    names, values = lines[0], lines[1]
+    print(values[names.index("InCsumErrors")] if "InCsumErrors" in names else "-")
+
+
+def txt_values(count, size):
+    """The values of the large TXT record: COUNT of SIZE bytes each, each its own."""
+    size = int(size)
+    return [(f"{n:02d}-" + "abcdefghijklmnopqrstuvwxyz" * (size // 26 + 1))[:size] for n in range(int(count))]
+
+
+def txt(count, size):
+    for value in txt_values(count, size):
+        print(value)
+
+
+def tcp_txt(server, name, count, size):
+    """Asks SERVER for NAME's TXT over TCP and reads the answer whole: its length as said, and its strings,
+    in any order, those of txt_values. Says the answer's length, the strings, and whole yes or no."""
+    want = sorted(txt_values(count, int(size)))
+    ident = random.randrange(65536)
+    head = struct.pack(">HHHHHH", ident, 0x0100, 1, 0, 0, 0)
+    labels = b"".join(bytes([len(part)]) + part.encode() for part in name.rstrip(".").split(".")) + b"\0"
+    asked = head + labels + struct.pack(">HH", 16, 1)
+    try:
+        s = socket.create_connection((server, 53), timeout=5)
+        s.sendall(struct.pack(">H", len(asked)) + asked)
+        said = b""
+        while len(said) < 2:
+            more = s.recv(2 - len(said))
+            if not more:
+                raise OSError("closed before the length")
+            said += more
+        length = struct.unpack(">H", said)[0]
+        reply = b""
+        while len(reply) < length:
+            more = s.recv(length - len(reply))
+            if not more:
+                break
+            reply += more
+        s.close()
+    except OSError as error:
+        print(f"bytes 0 strings 0 whole no error {str(error).replace(' ', '_')}")
+        return
+    got = []
+    try:
+        _, flags, qd, an, _, _ = struct.unpack(">HHHHHH", reply[:12])
+        at = 12
+        for _ in range(qd):
+            while reply[at]:
+                at += reply[at] + 1
+            at += 5
+        for _ in range(an):
+            if reply[at] & 0xC0 == 0xC0:
+                at += 2
+            else:
+                while reply[at]:
+                    at += reply[at] + 1
+                at += 1
+            kind, _, _, rdlength = struct.unpack(">HHIH", reply[at:at + 10])
+            at += 10
+            data = reply[at:at + rdlength]
+            at += rdlength
+            if kind == 16:
+                n = 0
+                while n < len(data):
+                    got.append(data[n + 1:n + 1 + data[n]].decode())
+                    n += 1 + data[n]
+    except (struct.error, IndexError, UnicodeDecodeError):
+        pass
+    whole = len(reply) == length and sorted(got) == want
+    print(f"bytes {len(reply)} of {length} strings {len(got)} of {len(want)} whole {'yes' if whole else 'no'}")
+
+
 def iperf(path):
     with open(path) as f:
         said = json.load(f)
@@ -349,6 +425,12 @@ def main():
         df(*args)
     elif what == "dns":
         dns(*args)
+    elif what == "udp-errors":
+        udp_errors()
+    elif what == "txt":
+        txt(*args)
+    elif what == "tcp-txt":
+        tcp_txt(*args)
     elif what == "pattern":
         pattern(int(args[0]), sys.stdout.buffer)
     elif what == "iperf":

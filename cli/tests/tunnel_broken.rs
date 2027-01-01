@@ -25,6 +25,13 @@ fn chunk(bytes: &[u8], ended: bool) -> Result<i::Chunk, Status> {
     })
 }
 
+/// Whether the program has read the half it was sent: the fake breaks the tunnel only after it.
+fn half_read() -> &'static tokio::sync::watch::Sender<bool> {
+    static HALF_READ: std::sync::OnceLock<tokio::sync::watch::Sender<bool>> =
+        std::sync::OnceLock::new();
+    HALF_READ.get_or_init(|| tokio::sync::watch::channel(false).0)
+}
+
 #[derive(Clone)]
 struct Fake;
 
@@ -45,8 +52,10 @@ impl i::inside_server::Inside for Fake {
         let (answer, answers) = tokio::sync::mpsc::channel::<Result<i::Chunk, Status>>(4);
         tokio::spawn(async move {
             if port == u32::from(BROKEN) {
-                // Half of what the service sends, and then the tunnel breaks.
+                // Half of what the service sends, and then the tunnel breaks, once the program has read the half: a
+                // reset throws away what its peer has not read yet, at once on Windows.
                 let _ = answer.send(chunk(b"half", false)).await;
+                let _ = half_read().subscribe().wait_for(|read| *read).await;
                 let _ = answer
                     .send(Err(Status::unavailable("the connection broke")))
                     .await;
@@ -135,6 +144,7 @@ async fn a_tunnel_that_breaks_resets_the_connection_and_is_said_to_have_failed()
         .expect("what was sent, in time")
         .expect("what was sent");
     assert_eq!(&half, b"half");
+    half_read().send_replace(true);
     let mut rest = [0; 16];
     let after = tokio::time::timeout(Duration::from_secs(1), program.read(&mut rest))
         .await

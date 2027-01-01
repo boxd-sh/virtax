@@ -92,6 +92,20 @@ SSH = [
     "-o", "ControlPath=" + ssh_sockets().replace("%", "%%") + "/%C",
     "-o", "ControlPersist=120",
 ]
+
+
+def ssh_alone():
+    """SSH for a command that runs until it is ended, as a console: on a connection of its own, never the night's
+    shared one. A client of a shared connection that is killed leaves its command running on the host, and the
+    connection's master holding the client's output, so that a reader of it never sees its end."""
+    kept, words = [], SSH[1:]
+    while words:
+        if words[0] == "-o" and len(words) > 1 and words[1].startswith("Control"):
+            words = words[2:]
+            continue
+        kept.append(words[0])
+        words = words[1:]
+    return SSH[:1] + ["-o", "ControlMaster=no", "-o", "ControlPath=none"] + kept
 # The architecture of the workers the night's machines run on, in the spec's words: staging's x86-64 unless given. A
 # machine runs on a worker of its own architecture, so what it is given to run, and what it can do, follow it.
 ARCHITECTURE = os.environ.get("NIGHTLY_ARCH", "x86-64")

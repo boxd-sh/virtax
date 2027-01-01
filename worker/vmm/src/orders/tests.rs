@@ -705,13 +705,13 @@ fn a_host_that_shows_less_than_the_machine_was_shown_refuses_it_naming_what_it_l
 }
 
 #[cfg(target_arch = "x86_64")]
-const SHOWN: &str = "leaf 0x7.0 Ecx 0x80, leaf 0x80000008.0 Ebx 0x100000";
+const SHOWN: &str = "leaf 0x7.0 Ecx 0x40, leaf 0x80000008.0 Ebx 0x100000";
 #[cfg(target_arch = "x86_64")]
 const MORE: &str = "leaf 0x7.0 Ecx 0xff, leaf 0x80000008.0 Ebx 0x300000";
 #[cfg(target_arch = "x86_64")]
 const LESS: &str = "leaf 0x80000008.0 Ebx 0x100000";
 #[cfg(target_arch = "x86_64")]
-const LACKS: &str = "leaf 0x7.0 Ecx 0x80 (bit 7)";
+const LACKS: &str = "leaf 0x7.0 Ecx 0x40 (bit 6)";
 #[cfg(target_arch = "aarch64")]
 const SHOWN: &str = "MIDR_EL1 0x411fd401, ID_AA64ISAR0_EL1 0x20";
 #[cfg(target_arch = "aarch64")]
@@ -965,6 +965,11 @@ fn a_machine_is_said_to_be_saved_in_the_version_with_its_hypervisor_once_one_was
         saved_in("leaf 0x1.0 Ecx 0x20", false),
         1,
         "shown VMX, never seen"
+    );
+    assert_eq!(
+        saved_in("leaf 0x7.0 Ecx 0x80", false),
+        3,
+        "shown shadow stacks, whose pointer its state may hold"
     );
     assert_eq!(saved_in("", true), 0, "built without processors yet");
 }
