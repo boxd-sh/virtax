@@ -46,7 +46,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for file in &mut files.file {
         file.source_code_info = None;
     }
-    let out = PathBuf::from(std::env::var("OUT_DIR")?).join("api.bin");
-    fs::write(out, prost::Message::encode_to_vec(&files))?;
+    let out = PathBuf::from(std::env::var("OUT_DIR")?);
+    fs::write(out.join("api.bin"), prost::Message::encode_to_vec(&files))?;
+    // Whether each method takes many messages and answers many, known at build time: a call's bound is chosen by it,
+    // and a table costs a call nothing, where decoding the descriptors above costs each process milliseconds.
+    let mut methods = Vec::new();
+    for file in &files.file {
+        let package = file.package.clone().unwrap_or_default();
+        for service in &file.service {
+            let service_name = service.name.clone().unwrap_or_default();
+            for method in &service.method {
+                let path = if package.is_empty() {
+                    format!(
+                        "/{service_name}/{}",
+                        method.name.clone().unwrap_or_default()
+                    )
+                } else {
+                    format!(
+                        "/{package}.{service_name}/{}",
+                        method.name.clone().unwrap_or_default()
+                    )
+                };
+                methods.push((
+                    path,
+                    method.client_streaming.unwrap_or(false),
+                    method.server_streaming.unwrap_or(false),
+                ));
+            }
+        }
+    }
+    methods.sort();
+    let mut table = String::from("pub(crate) const STREAMING: &[(&str, bool, bool)] = &[\n");
+    for (path, many_sent, many_answered) in &methods {
+        table.push_str(&format!("    ({path:?}, {many_sent}, {many_answered}),\n"));
+    }
+    table.push_str("];\n");
+    fs::write(out.join("streaming.rs"), table)?;
     Ok(())
 }

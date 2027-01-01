@@ -187,3 +187,57 @@ fn version_says_which_vx_this_is() {
         serde_json::json!({ "release": release, "commit": commit })
     );
 }
+
+/// What vx was given as its own input is never given to a program it starts: the computer's name is asked of a
+/// `hostname` that reads its input, and reads nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_computer_s_name_is_asked_with_none_of_vx_s_input() {
+    use tokio::io::AsyncWriteExt;
+    let fake = serve("127.43.0.4").await;
+    let stub = std::env::temp_dir().join("vx-account-hostname");
+    std::fs::create_dir_all(&stub).expect("a directory");
+    let heard = stub.join("heard");
+    let _ = std::fs::remove_file(&heard);
+    let hostname = stub.join("hostname");
+    std::fs::write(
+        &hostname,
+        format!("#!/bin/sh\ncat > '{}'\necho a-computer\n", heard.display()),
+    )
+    .expect("the stand-in");
+    std::fs::set_permissions(
+        &hostname,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .expect("the stand-in runs");
+    let mut path = std::ffi::OsString::from(&stub);
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let mut login = fake
+        .command(&["login", "--api", "127.43.0.4"])
+        .env_remove("VIRTAX_API")
+        .env_remove("VIRTAX_API_KEY")
+        .env("PATH", path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("vx runs");
+    let mut input = login.stdin.take().expect("its input");
+    input
+        .write_all(b"what the person gave vx\n")
+        .await
+        .expect("written");
+    drop(input);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(20), login.wait_with_output())
+        .await
+        .expect("vx ends")
+        .expect("vx's end");
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let read = std::fs::read(&heard).expect("hostname was asked");
+    assert!(
+        read.is_empty(),
+        "hostname was given vx's input: {:?}",
+        String::from_utf8_lossy(&read)
+    );
+}

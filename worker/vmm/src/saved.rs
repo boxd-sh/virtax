@@ -1,10 +1,14 @@
 use prost::Message;
 
-use crate::proto::saved::State;
+use crate::proto::saved::{Architecture, State};
 
 const MAGIC: &[u8; 8] = b"virtax-s";
 /// The newest version of the state this vmm reads and writes.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
+/// The version of a state some of whose processors hold something of a
+/// hypervisor the machine runs itself, and none a register of its own that
+/// a vmm of a build before would leave out.
+const WITH_NESTED: u32 = 2;
 /// The version of a state none of whose processors holds anything of a
 /// hypervisor the machine runs itself: such a state is written so, and a vmm
 /// of a build before reads it as it always did.
@@ -22,17 +26,35 @@ pub enum Undecodable {
     Damaged(String),
 }
 
-/// The version a state is written in: [`VERSION`] where a processor holds
-/// something of a hypervisor the machine runs itself, which a vmm that knows
-/// no such state must refuse rather than restore without it; else
-/// [`WITHOUT_NESTED`], which every vmm reads.
+/// Whether a processor of the x86-64 machine `state` holds a register of its
+/// own (the pointer of a shadow stack) that is not 0: a vmm of a build
+/// before reads no such register, and would set it back at 0.
+fn holds_registers(state: &State) -> bool {
+    state.architecture() == Architecture::X8664
+        && state.processors.iter().any(|processor| {
+            processor
+                .registers
+                .iter()
+                .any(|register| register.value.iter().any(|byte| *byte != 0))
+        })
+}
+
+/// The version a state is written in: [`VERSION`] where an x86-64 processor
+/// holds a register of its own that is not 0, which a vmm of a build before
+/// leaves out; [`WITH_NESTED`] where one holds something of a hypervisor the
+/// machine runs itself; [`WITHOUT_NESTED`] else, which every vmm reads. A
+/// vmm that cannot read a state's version refuses it in words rather than
+/// restore the machine without what it holds.
 fn version_of(state: &State) -> u32 {
+    if holds_registers(state) {
+        return VERSION;
+    }
     match state
         .processors
         .iter()
         .any(|processor| !processor.nested.is_empty())
     {
-        true => VERSION,
+        true => WITH_NESTED,
         false => WITHOUT_NESTED,
     }
 }
@@ -43,12 +65,14 @@ pub fn reads(version: u32) -> bool {
 }
 
 /// The newest version a machine's state may be saved in: [`VERSION`] where
-/// its processors were `seen` to hold a hypervisor it runs itself, and the
-/// version before it otherwise.
-pub fn saved_in(seen: bool) -> u32 {
-    match seen {
-        true => VERSION,
-        false => WITHOUT_NESTED,
+/// it is `shown` shadow stacks, whose pointer may be anything once its guest
+/// turns them on; [`WITH_NESTED`] where its processors were `seen` to hold
+/// a hypervisor it runs itself; the first version otherwise.
+pub fn saved_in(seen: bool, shown_shadow_stacks: bool) -> u32 {
+    match (shown_shadow_stacks, seen) {
+        (true, _) => VERSION,
+        (false, true) => WITH_NESTED,
+        (false, false) => WITHOUT_NESTED,
     }
 }
 
@@ -311,6 +335,72 @@ mod tests {
             ))
         );
         assert_eq!(decode(&bytes), Ok(state));
+    }
+
+    /// The pointer of a shadow stack, a register of KVM's own on x86-64,
+    /// makes a state of version 3: a vmm of a build before reads no such
+    /// register, and refuses the state in words rather than set the pointer
+    /// back at 0. A pointer of 0 needs nothing of it, so such a state keeps
+    /// the version it would have had. An arm64 state holds every register,
+    /// and every arm64 build reads them all.
+    #[test]
+    fn a_state_holding_a_shadow_stack_pointer_is_refused_by_a_build_before() {
+        let pointer = |value: u64| crate::proto::saved::Processor {
+            registers: vec![crate::proto::saved::Register {
+                id: 0x2030_0003_0000_0000,
+                value: value.to_le_bytes().to_vec(),
+            }],
+            ..Default::default()
+        };
+        let version = |state: &State| {
+            u32::from_le_bytes(
+                encode(state)[MAGIC.len()..MAGIC.len() + 4]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        let holding = State {
+            cpus: 2,
+            processors: vec![pointer(0), pointer(0x7fff_f000)],
+            ..State::default()
+        };
+        assert_eq!(version(&holding), 3);
+        assert_eq!(
+            read_by_a_build_before(&encode(&holding)),
+            Err(String::from(
+                "it was saved in version 3 of the state, and this vmm reads only version 1"
+            ))
+        );
+        assert_eq!(decode(&encode(&holding)), Ok(holding));
+        let at_zero = State {
+            cpus: 1,
+            processors: vec![pointer(0)],
+            ..State::default()
+        };
+        assert_eq!(
+            version(&at_zero),
+            1,
+            "a pointer of 0 needs no newer version"
+        );
+        let nested_at_zero = State {
+            processors: vec![crate::proto::saved::Processor {
+                nested: vec![1],
+                ..pointer(0)
+            }],
+            ..State::default()
+        };
+        assert_eq!(version(&nested_at_zero), 2);
+        let arm64 = State {
+            architecture: crate::proto::saved::Architecture::Arm64.into(),
+            processors: vec![pointer(0x7fff_f000)],
+            ..State::default()
+        };
+        assert_eq!(
+            version(&arm64),
+            1,
+            "an arm64 state's registers are read by every build"
+        );
+        assert!(reads(3) && reads(2) && reads(1) && !reads(4));
     }
 
     #[test]

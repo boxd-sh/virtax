@@ -7,8 +7,8 @@ use std::path::Path;
 
 use tracing::{error, info, warn};
 
-use crate::netlink::{Change, Netlink};
-use crate::{Error, TapName, Vni, system};
+use crate::netlink::{Change, Kind, Netlink};
+use crate::{Error, Vni, system};
 
 const PREFIX: &str = "vxn-";
 /// Every device for names, as nftables matches a device's name.
@@ -83,11 +83,21 @@ pub(crate) enum Made {
 }
 
 /// Makes the device for names of `vni`, or takes the one of the worker's
-/// own that is there: a tap no machine opens, with no ARP, the gateway's
-/// hardware address and `mtu`, brought up only once `attach` has given it
-/// its program. One that is there is set so again, every setting and its
-/// program, since a make cut short after the alias leaves one half made. A
-/// device of that name that is not the worker's own is never taken over.
+/// own that is there: a dummy card, with no ARP, the gateway's hardware
+/// address and `mtu`, brought up only once `attach` has given it its
+/// program. It has the gateway's address from the moment it exists, given
+/// in the message that makes it: the host takes that address as set, so
+/// udev, which writes its own over a device's address only while the
+/// device has none set (a tap has none at its making), never names it in
+/// between, and a question that comes in its first moment is the
+/// device's. A question is redirected into it, and its sockets' answers
+/// leave by its program as a tap's would: a dummy keeps neither, as a tap
+/// no machine opens keeps neither. One that is there, a dummy or a tap of
+/// an earlier build, is set so again, every setting and its program, since
+/// a make cut short after the alias leaves one half made: a tap made long
+/// ago has its address long since, and is kept, never made anew under its
+/// sockets. A device of that name that is not the worker's own is never
+/// taken over.
 pub(crate) fn make(
     netlink: &mut Netlink,
     vni: Vni,
@@ -104,13 +114,29 @@ pub(crate) fn make(
         set_up(netlink, &name, index, gateway, mtu, attach)?;
         return Ok(Made::Ready(index));
     }
-    let tap: TapName = name.parse()?;
-    system::make_tap(&tap)?;
-    let index = system::index(&name).ok_or(Error::NoTap(tap))?;
+    if !made_anew(netlink, &name, gateway)? {
+        error!(device = %name, %vni, "a device of the name of a device for names came in the moment before it was made, and is not the worker's: the names of that routed network are not answered here");
+        return Ok(Made::NotOurs);
+    }
+    let index = system::index(&name).ok_or_else(|| Error::NoDevice(name.clone()))?;
     netlink.set(index, Change::Alias(alias(vni)))?;
     set_up(netlink, &name, index, gateway, mtu, attach)?;
     info!(device = %name, %vni, index, "a device for names of a routed network with a net here");
     Ok(Made::Ready(index))
+}
+
+/// Makes the device for names `name`: a dummy card with `gateway` from its
+/// making. A worker's host has the dummy driver, its own device being one.
+/// False when a device of that name was there already, made by another.
+fn made_anew(netlink: &mut Netlink, name: &str, gateway: [u8; 6]) -> Result<bool, Error> {
+    match netlink.make(name, Kind::Dummy, Some(gateway)) {
+        // A test's host whose kernel has no dummy driver, where the tests'
+        // own device is a pair in its place: there the device for names is
+        // a tap, as before, and the test that needs a dummy says it lacks one.
+        #[cfg(test)]
+        Err(Error::NoDriver { .. }) => system::make_tap(&name.parse()?).map(|()| true),
+        made => made,
+    }
 }
 
 /// Gives the device for names `index` every setting it has, then its
@@ -187,7 +213,7 @@ mod tests {
         let widest = Vni::new(16_777_215).expect("the widest number");
         assert_eq!(device(widest), "vxn-16777215");
         assert!(device(widest).len() <= 15);
-        assert!(device(widest).parse::<TapName>().is_ok());
+        assert!(device(widest).parse::<crate::TapName>().is_ok());
         assert_eq!(vni_of(&device(widest)), Some(widest));
         assert_eq!(vni_of("vxn-0"), None);
         assert_eq!(vni_of("vxn-x"), None);

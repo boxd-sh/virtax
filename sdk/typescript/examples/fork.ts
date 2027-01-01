@@ -1,4 +1,5 @@
 import type { Client, Device, Machine, NetState, Network, OciMachine } from "virtax";
+import { arrived } from "./arrived.js";
 
 export async function fork(client: Client, source: OciMachine, network: Network): Promise<OciMachine> {
   const { device } = client.machine;
@@ -8,11 +9,16 @@ export async function fork(client: Client, source: OciMachine, network: Network)
   const main = source.devices.find((existing): existing is NetState => existing.kind === "net" && existing.name === "main");
   const egress = main?.egress;
 
-  return client.machine.create({
-    name: `fork of ${source.name}`,
-    from: await client.image.point(point),
-    devices: [device.net({ name: "main", network, ...(egress !== undefined ? { egress } : {}) })],
-  });
+  return arrived<OciMachine>(
+    await client.machine.create(
+      {
+        name: `fork of ${source.name}`,
+        from: await client.image.point(point),
+        devices: [device.net({ name: "main", network, ...(egress !== undefined ? { egress } : {}) })],
+      },
+      { wait: true },
+    ),
+  );
 }
 
 export async function forkAll(client: Client, source: OciMachine, network: Network): Promise<OciMachine> {
@@ -32,17 +38,22 @@ export async function forkAll(client: Client, source: OciMachine, network: Netwo
     }
   }
 
-  return client.machine.create({ name: `fork of ${source.name}`, from: await client.image.point(point, { disk: boot }), devices });
+  return arrived<OciMachine>(await client.machine.create({ name: `fork of ${source.name}`, from: await client.image.point(point, { disk: boot }), devices }, { wait: true }));
 }
 
 export async function bootACopy(client: Client, source: Machine, network: Network): Promise<OciMachine> {
   const { device } = client.machine;
   const root = await client.machine.block(source, "boot");
-  return client.machine.create({
-    name: `cold copy of ${source.name}`,
-    cpus: source.cpus,
-    memory: source.memory,
-    from: await client.image.oci(await client.disk.copy(root.disk)),
-    devices: [device.net({ name: "main", network })],
-  });
+  return arrived<OciMachine>(
+    await client.machine.create(
+      {
+        name: `cold copy of ${source.name}`,
+        cpus: source.cpus,
+        memory: source.memory,
+        from: await client.image.oci(await client.disk.copy(root.disk)),
+        devices: [device.net({ name: "main", network })],
+      },
+      { wait: true },
+    ),
+  );
 }

@@ -1,4 +1,5 @@
 import { GiB, VirtaxError, type Client, type Machine, type Network, type NodeName, type Ref } from "virtax";
+import { arrived } from "./arrived.js";
 
 export async function operate(
   client: Client,
@@ -11,13 +12,19 @@ export async function operate(
   }
   console.log("leader:", (await client.cluster.leader()).name);
 
-  let machine: Machine = await client.machine.create({
-    name: "operated",
-    most: { cpus: 5, memory: GiB(9) },
-    from: await client.image.oci(options.image ?? "docker.io/library/nginx:1.29"),
-    devices: [client.machine.device.net({ name: "main", network })],
-  });
-  if (machine.on !== worker) machine = await client.machine.move(machine, { to: worker });
+  // Moved once it runs, and grown and given a disk once the move has ended: a machine on its way refuses each.
+  let machine: Machine = arrived(
+    await client.machine.create(
+      {
+        name: "operated",
+        most: { cpus: 5, memory: GiB(9) },
+        from: await client.image.oci(options.image ?? "docker.io/library/nginx:1.29"),
+        devices: [client.machine.device.net({ name: "main", network })],
+      },
+      { wait: true },
+    ),
+  );
+  if (machine.on !== worker) machine = arrived(await client.machine.move(machine, { to: worker, wait: true }));
 
   await client.machine.addCpu(machine, 4);
   await client.machine.addMemory(machine, GiB(8));

@@ -2,7 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { control, type Control } from "../src/testing/control.js";
+import type { Control } from "../src/testing/control.js";
+import { phasesTakingTime } from "./phases-take-time.js";
 
 const root = join(import.meta.dir, "..");
 const scratch = join(root, ".readme-check");
@@ -41,7 +42,8 @@ test("the README's code type-checks against the package, as a program that impor
 
 test("the README's quick start runs to its end against the testing fake, with only VIRTAX_API and VIRTAX_API_KEY", async () => {
   const [tour] = written();
-  cluster = await control();
+  // A start and a stop take time, as a real machine's do: a quick start that forgets a wait is refused.
+  cluster = await phasesTakingTime(30);
   const before = { api: process.env["VIRTAX_API"], key: process.env["VIRTAX_API_KEY"] };
   process.env["VIRTAX_API"] = "api.virtax.example";
   process.env["VIRTAX_API_KEY"] = "key-1";

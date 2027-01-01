@@ -5,16 +5,19 @@
 //! nothing with a carriage return in it. A host ssh cannot reach is said in
 //! ssh's own words. This file's own program is the stand-in client: copied to
 //! a directory put first on PATH under ssh's name, it writes down what it was
-//! given and refuses the connection.
+//! given and refuses the connection, after answering as a fresh host the
+//! number of calls a test asks for.
 
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _, Write as _};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 const INSTALLER: &str = env!("CARGO_BIN_EXE_virtax-install");
 const CALLS: &str = "VIRTAX_TEST_SSH_CALLS";
 const REFUSED: &str = "ssh: connect to host c1 port 22: Connection refused";
+/// How many calls the stand-in answers as a host would before it refuses.
+const ANSWERED: &str = "VIRTAX_TEST_SSH_ANSWERED";
 
 fn main() -> ExitCode {
     let me = std::env::current_exe().expect("this program's path");
@@ -25,6 +28,8 @@ fn main() -> ExitCode {
     println!("test a_host_is_reached_with_the_computer_s_ssh ... ok");
     an_ssh_beside_the_installer_or_in_the_current_directory_is_never_run();
     println!("test an_ssh_beside_the_installer_or_in_the_current_directory_is_never_run ... ok");
+    no_ssh_is_given_the_installer_s_own_input();
+    println!("test no_ssh_is_given_the_installer_s_own_input ... ok");
     ExitCode::SUCCESS
 }
 
@@ -53,6 +58,15 @@ fn stand_in() -> ExitCode {
             .to_string(),
     )
     .expect("which stand-in was run is written");
+    let answered = std::env::var(ANSWERED).map_or(0, |count| count.parse().expect("a count"));
+    if number / 3 < answered {
+        if input.starts_with(b"set -eu\nsudo -n true") {
+            println!("host 0123 4567\nmemory 8000000");
+        } else {
+            println!("fresh");
+        }
+        return ExitCode::SUCCESS;
+    }
     let _ = writeln!(std::io::stderr(), "{REFUSED}");
     ExitCode::from(255)
 }
@@ -233,6 +247,122 @@ fn an_ssh_beside_the_installer_or_in_the_current_directory_is_never_run() {
             stand_in.canonicalize().expect("there"),
             ours,
             "only the ssh PATH finds is run"
+        );
+    }
+}
+
+/// A directory with the stand-in first on PATH, where its calls are written,
+/// and a cluster file of one host it is to reach.
+struct Reaching {
+    dir: tempfile::TempDir,
+    path: std::ffi::OsString,
+    recorded: PathBuf,
+    cluster: String,
+}
+
+fn reaching() -> Reaching {
+    let dir = tempfile::tempdir().expect("a directory");
+    let bin = dir.path().join("bin");
+    let recorded = dir.path().join("calls");
+    std::fs::create_dir_all(&bin).expect("the test is set up");
+    std::fs::create_dir_all(&recorded).expect("the test is set up");
+    std::fs::copy(
+        std::env::current_exe().expect("this program"),
+        bin.join(format!("ssh{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .expect("the stand-in is put on PATH");
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .expect("a PATH");
+    let cluster = format!(
+        "[release]\nurl = \"{}\"\nversion = \"r9\"\n\n[[control]]\nname = \"ctl-0\"\nssh = \"c1\"\nat = \"10.0.0.1\"\n",
+        release()
+    );
+    Reaching {
+        dir,
+        path,
+        recorded,
+        cluster,
+    }
+}
+
+/// `virtax-install up ARGS` with `input`, an open file, as its standard input;
+/// what it said on its standard error.
+fn up_with_input(reaching: &Reaching, args: &[&str], input: &std::fs::File) -> String {
+    let output = Command::new(INSTALLER)
+        .arg("up")
+        .args(args)
+        .current_dir(reaching.dir.path())
+        .env("PATH", &reaching.path)
+        .env(CALLS, &reaching.recorded)
+        .env("NO_COLOR", "1")
+        .env(ANSWERED, "3")
+        .stdin(Stdio::from(input.try_clone().expect("the file again")))
+        .output()
+        .expect("the installer runs");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// The lines a loop over cluster files reads, one at a time.
+const LINES: &[u8] = b"first.toml\nsecond.toml\n";
+
+fn holds(given: &[u8], what: &[u8]) -> bool {
+    given.windows(what.len()).any(|window| window == what)
+}
+
+/// The installer feeds a program only what that program is for: run in a
+/// loop that reads cluster files from its input, it gives no ssh a byte of
+/// that input, and leaves the input where it was for the next line. With
+/// `up -` it reads the cluster file from its input to the end, and gives ssh
+/// none of it either.
+fn no_ssh_is_given_the_installer_s_own_input() {
+    let looped = reaching();
+    let cluster = looped.dir.path().join("cluster.toml");
+    std::fs::write(&cluster, &looped.cluster).expect("a cluster file");
+    let lines = looped.dir.path().join("clusters");
+    std::fs::write(&lines, LINES).expect("two lines");
+    let mut input = std::fs::File::open(&lines).expect("the lines open");
+    let stderr = up_with_input(&looped, &["cluster.toml"], &input);
+    assert!(stderr.contains(REFUSED), "ssh was reached: {stderr}");
+    let made = calls(&looped.recorded);
+    assert!(
+        made.len() > 2,
+        "a call past the looks the installer feeds is made: {stderr}"
+    );
+    for (args, given) in &made {
+        assert!(
+            !holds(given, LINES),
+            "no ssh is given the installer's input: {args:?} was given {:?}",
+            String::from_utf8_lossy(given)
+        );
+    }
+    assert_eq!(
+        input.stream_position().expect("where the input is"),
+        0,
+        "the input is left where it was"
+    );
+
+    let piped_in = reaching();
+    let piped = piped_in.dir.path().join("piped.toml");
+    std::fs::write(&piped, &piped_in.cluster).expect("a cluster file");
+    let mut input = std::fs::File::open(&piped).expect("the file opens");
+    let stderr = up_with_input(&piped_in, &["-"], &input);
+    assert!(
+        stderr.contains(REFUSED),
+        "the file piped in is read and its host reached: {stderr}"
+    );
+    assert_eq!(
+        input.stream_position().expect("where the input is"),
+        piped_in.cluster.len() as u64,
+        "up - reads its input to the end"
+    );
+    let made = calls(&piped_in.recorded);
+    assert!(made.len() > 2, "{stderr}");
+    for (args, given) in &made {
+        assert!(
+            !holds(given, piped_in.cluster.as_bytes()),
+            "no ssh is given the file piped in: {args:?}"
         );
     }
 }

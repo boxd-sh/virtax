@@ -9,7 +9,7 @@ use futures_util::future::try_join_all;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, sleep, timeout_at};
 
-use crate::{Client, Condition, ETag, Error, Key, Piece, Range, Tried};
+use crate::{Client, Condition, ETag, Error, Head, Key, Page, Piece, Range, Tried};
 
 /// Bytes `at ..` of `key`, as many as `into` holds.
 #[derive(Debug)]
@@ -541,6 +541,86 @@ impl Fetcher {
                     if !matches!(error, Error::SlowDown { .. }) {
                         inner.cut_try(key);
                     }
+                    tries += 1;
+                    if let Waited::PastDeadline = inner.wait(&error, tries, by).await {
+                        return Err(Failed::Deadline {
+                            tries,
+                            last: Some(error),
+                        });
+                    }
+                    last = Some(error);
+                }
+            }
+        }
+    }
+
+    /// What the store says `key` is, asked again by `by` on a passing
+    /// failure: none when there is no such object.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fetcher::fetch`].
+    pub async fn head(&self, key: &Key, by: Instant) -> Result<Option<Head>, Failed> {
+        let client = &self.inner.client;
+        self.asked(by, || client.head(key), |error| client.head_passing(error))
+            .await
+    }
+
+    /// The page of `prefix`'s listing after `after`, asked again by `by` on a
+    /// passing failure.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fetcher::fetch`].
+    pub async fn list(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        by: Instant,
+    ) -> Result<Page, Failed> {
+        let client = &self.inner.client;
+        self.asked(by, || client.list(prefix, after), |_| false)
+            .await
+    }
+
+    /// A question that changes nothing in the store, asked again by `by`
+    /// while its failure is a passing one (or `passing` says it is); a
+    /// refusal asking again cannot change ends at once. Nothing is cut: it
+    /// lands nothing.
+    ///
+    /// Asked beside the reads, not among them: it takes no place of their
+    /// limit of requests in flight and tells it nothing of its answers. A
+    /// HEAD that settles a refused write, or the listing of a pool's first
+    /// open, would else wait behind a storm of reads up to its deadline;
+    /// they are few, and short. A SlowDown one is answered still lowers that
+    /// limit as it waits (see `Inner::wait`): the store asks it of every
+    /// request.
+    async fn asked<T, F, Fut>(
+        &self,
+        by: Instant,
+        ask: F,
+        passing: impl Fn(&Error) -> bool,
+    ) -> Result<T, Failed>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<T, Error>>,
+    {
+        let inner = &self.inner;
+        let mut tries = 0;
+        let mut last = None;
+        loop {
+            let attempt = timeout_at(by, async {
+                bump(&inner.counts.requests);
+                ask().await
+            })
+            .await;
+            match attempt {
+                Err(_) => return Err(Failed::Deadline { tries, last }),
+                Ok(Ok(answer)) => return Ok(answer),
+                Ok(Err(error)) if !error.retryable() && !passing(&error) => {
+                    return Err(Failed::Refused(error));
+                }
+                Ok(Err(error)) => {
                     tries += 1;
                     if let Waited::PastDeadline = inner.wait(&error, tries, by).await {
                         return Err(Failed::Deadline {

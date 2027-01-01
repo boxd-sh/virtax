@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { connect, failed, GiB, VirtaxError, type Client, type DiskId, type Egress, type Machine, type NetState, type Network, type OciMachine, type OciPoint } from "virtax";
-import { control, type Control } from "../src/testing/control.js";
+import type { Control } from "../src/testing/control.js";
+import { phasesTakingTime } from "./phases-take-time.js";
 import { program, tool } from "../examples/access.js";
 import { windows } from "../examples/efi.js";
 import { bootACopy, fork, forkAll } from "../examples/fork.js";
@@ -20,7 +21,7 @@ let network: Network;
 const fixtures = `${import.meta.dir}/../../../control/bin/tests/fixtures`;
 
 beforeEach(async () => {
-  cluster = await control();
+  cluster = await phasesTakingTime(30);
   client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
   network = await client.network.create({ name: "examples" });
 });
@@ -47,8 +48,10 @@ async function code(promise: Promise<unknown>): Promise<string> {
   return (error as VirtaxError).failure.code;
 }
 
+/** A machine that runs, as each example that takes one is given it: made, and waited for until it runs. */
 async function aMachine(withData = false, egress?: Egress): Promise<OciMachine> {
-  return client.machine.create({
+  const made = await client.machine.create(
+    {
     name: "web",
     labels: { app: "web" },
     tags: ["demo"],
@@ -60,7 +63,11 @@ async function aMachine(withData = false, egress?: Egress): Promise<OciMachine> 
       client.machine.device.net({ name: "main", network, ...(egress !== undefined ? { egress } : {}) }),
       ...(withData ? [client.machine.device.block({ name: "data", disk: await client.disk.create({ size: GiB(1) }), mountAt: "/data" })] : []),
     ],
-  });
+    },
+    { wait: true },
+  );
+  if (!("arrived" in made)) throw new Error("the test's machine did not start");
+  return made.arrived as OciMachine;
 }
 
 test("fresh-machine: a network, a disk, secrets and two machines from images", async () => {

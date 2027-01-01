@@ -17,7 +17,9 @@ use crate::storage::{about, described, matching, named, redescribed};
 use crate::words::{self, Describe, Filter, Redescribe};
 
 async fn computer() -> String {
+    // None of vx's own input is given to it: tokio's output() would let it read what was meant for vx.
     let named = tokio::process::Command::new("hostname")
+        .stdin(std::process::Stdio::null())
         .output()
         .await
         .ok()

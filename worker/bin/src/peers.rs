@@ -243,17 +243,21 @@ pub const CANNOT_RUN_HERE: &str = "virtax.worker.CannotRunHere";
 /// Why a machine whose state may be saved in version `saved_in` (as its
 /// vmm said; 0 where it did not) cannot be taken by a worker whose vmm reads
 /// up to version `reads` (0 where it did not say): its processors may hold
-/// the nested state of a hypervisor it runs itself, which that vmm would
-/// refuse at the restore, after the machine was held still. None where it
-/// can.
+/// what that vmm would refuse at the restore, after the machine was held
+/// still: the nested state of a hypervisor it runs itself (version 2), or
+/// the pointer of a shadow stack (version 3). None where it can.
 pub(crate) fn newer_than_read(saved_in: u32, reads: u32) -> Option<String> {
     let (saved_in, reads) = (
         virtax_vmm::saved::read_up_to(saved_in),
         virtax_vmm::saved::read_up_to(reads),
     );
+    let holds = match saved_in {
+        3.. => "it is shown shadow stacks, whose pointer",
+        _ => "its processors were seen to hold a hypervisor it runs itself, whose nested state",
+    };
     (saved_in > reads).then(|| {
         format!(
-            "its vmm reads a machine's saved state only up to version {reads}, and this machine's may be saved in version {saved_in}: its processors were seen to hold a hypervisor it runs itself, whose nested state a vmm reading only version {reads} does not take"
+            "its vmm reads a machine's saved state only up to version {reads}, and this machine's may be saved in version {saved_in}: {holds} a vmm reading only version {reads} does not take"
         )
     })
 }

@@ -5,7 +5,7 @@
 use super::*;
 use virtax_storage::durable::{
     PowerLoss, copy_syncs, fail_records, fail_syncs, reclaims, slow_copies, slow_starts,
-    slow_syncs, watch,
+    slow_syncs, syncs_failed, watch,
 };
 
 const SIZE: u64 = 32 * MIB;
@@ -854,7 +854,7 @@ fn a_part_whose_sync_failed_is_never_spoken_for_by_a_slot() {
     }
     let _ = disk.flush();
     settle(&engine);
-    thread::sleep(Duration::from_millis(300));
+    until_a_sync_failed(&root);
     fail_syncs(&root, false);
     // A checkpoint: its own sync of the same parts answers well.
     assert!(engine.checkpoint_turn(&volume));
@@ -1435,7 +1435,7 @@ fn a_copy_whose_sync_fails_after_whole_is_never_recorded_safe() {
     let (place, copy, engine, model, _) = frozen_with_a_slow_copy(Duration::from_millis(500));
     fail_syncs(&copy, true);
     until_whole(&place, "v-0");
-    thread::sleep(Duration::from_secs(2));
+    until_a_sync_failed(&copy);
     fail_syncs(&copy, false);
     slow_copies(&copy, Duration::ZERO);
     assert!(!copy.join("safe").exists(), "never recorded safe");
@@ -1804,6 +1804,8 @@ struct FailedPart {
     model: Model,
     first: Vec<u8>,
     second: Vec<u8>,
+    /// Where the log ended after the second write: the third's batch on.
+    second_end: u64,
 }
 
 /// A part of worker-0's copy whose sync fails while its pages are dirty,
@@ -1840,6 +1842,7 @@ fn a_part_whose_sync_failed_waits_to_be_pushed(
         thread::sleep(Duration::from_millis(5));
     }
     let second = model.bytes.clone();
+    let second_end = stats(&engine, "v-0").end;
     // Past the first segment: its sync, behind the writes, fails with its
     // pages dirty.
     for index in 2..6u64 {
@@ -1855,6 +1858,7 @@ fn a_part_whose_sync_failed_waits_to_be_pushed(
         model,
         first,
         second,
+        second_end,
     }
 }
 
@@ -2266,20 +2270,27 @@ fn a_checkpoint_begun_before_another_syncs_failure_never_speaks_for_its_part() {
     let slow = Duration::from_secs(4);
     slow_copies(&copy, slow);
     fail_syncs(&root, true);
-    let begun = Instant::now();
+    let (copies, failed) = (copy_syncs(&copy), syncs_failed(&copy));
     thread::scope(|threads| {
         // The write-out's sync of the tail begins first, and fails once
         // its slow sync answers.
         threads.spawn(|| engine.write_out());
-        thread::sleep(Duration::from_secs(2));
-        // The checkpoint's turn begins while it is under way.
+        until("the write-out's sync of the tail begins", || {
+            copy_syncs(&copy) > copies
+        });
+        // The checkpoint's turn begins while it is under way. Its own sync
+        // is slower, so that it answers well after the write-out's fails,
+        // however late a loaded host starts it.
+        slow_copies(&copy, 2 * slow);
         threads.spawn(|| assert!(engine.checkpoint_turn(&volume)));
-        // After the write-out's sync has failed (at `slow`), before the
-        // checkpoint's own first sync answers (at two seconds and `slow`):
-        // a second each side, as a loaded host may start a thread late.
-        thread::sleep(
-            (begun + slow + Duration::from_secs(1)).saturating_duration_since(Instant::now()),
-        );
+        until("the checkpoint's sync of the tail begins", || {
+            copy_syncs(&copy) > copies + 1
+        });
+        // After the write-out's sync has failed, before the checkpoint's own
+        // answers.
+        until("the write-out's sync fails", || {
+            syncs_failed(&copy) > failed
+        });
         fail_syncs(&root, false);
     });
     slow_copies(&copy, Duration::ZERO);
@@ -2537,6 +2548,7 @@ fn a_read_of_a_failed_part_the_pool_lacks_waits_for_the_push_and_reads_as_writte
         disk,
         held,
         second,
+        second_end,
         ..
     } = a_part_whose_sync_failed_waits_to_be_pushed(&place, &root);
     let part = place.dir.path().join("worker-0/layers/v-0/0");
@@ -2546,8 +2558,7 @@ fn a_read_of_a_failed_part_the_pool_lacks_waits_for_the_push_and_reads_as_writte
             .write(true)
             .open(&part)
             .expect("the failed part");
-        let len = file.metadata().expect("its size").len();
-        file.write_all_at(&vec![0; len as usize], 0)
+        file.write_all_at(&vec![0; second_end as usize], 0)
             .expect("its pages handed back as zeros");
     }
     let reading = {
@@ -2871,4 +2882,30 @@ fn a_volume_whose_frozen_layer_is_lost_is_let_go_at_its_machines_removal() {
     ask(DropFor::Removal).expect("asked again, it is let go");
     assert!(dropped(&place), "the drop asked again is told");
     let _ = engine.stop();
+}
+
+/// Waits until a sync of a file under `root` has failed, as syncs there are
+/// made to: one behind the writes comes at the host's pace.
+fn until_a_sync_failed(root: &std::path::Path) {
+    let since = Instant::now();
+    while syncs_failed(root) == 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "a sync under {} fails, within a minute",
+            root.display()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits until `done` says so, at the host's pace.
+fn until(what: &str, done: impl Fn() -> bool) {
+    let since = Instant::now();
+    while !done() {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "{what}, within a minute"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
 }

@@ -33,7 +33,9 @@
 #                and fails the path only above NET_DNS_FORWARDED_UNANSWERED (0.02: 2 of 100, which a public resolver
 #                meets), the count printed either way
 #   dns          np-b and np-x resolve np-a's name (rate and correctness), np-c must not; the cluster's own names
-#                (NET_DNS_NAMES) asked from this host at NET_DNS_SERVER
+#                (NET_DNS_NAMES) asked from this host at NET_DNS_SERVER; each of np-b and np-x checks every UDP answer's
+#                checksum by its own kernel (Udp InCsumErrors must not move over its questions), and asks over TCP a
+#                name of NET_DNS_ZONE whose TXT record (about 6 KB) is larger than the MTU, read whole
 # For each path where it applies: iperf3 bulk for NET_SECONDS (10) at 1, 8 and 64 connections in both directions;
 # the TCP segments retransmitted against those sent (iperf3's sender, and the guest's Tcp RetransSegs/OutSegs before
 # and after); a sweep of UDP sizes with the don't-fragment bit (the largest that passes, and that every size below it
@@ -75,6 +77,8 @@
 # NET_IMAGE (nicolaka/netshoot, pinned), NET_RANGE (public), NET_OUTSIDE (109.94.97.83), NET_OUTSIDE_SSH (ctl-0),
 # NET_INGRESS (virtax-ingress-0), NET_INGRESS_SSH (ctl-0), NET_INGRESS_LOG (/var/tmp/virtax-ingress/node/ingress.log),
 # NET_HOST_ID, NET_HOST, NET_HOST_CERTIFICATE, NET_DNS_SERVER (109.94.97.83), NET_DNS_NAMES (ns1.staging.virtax.dev),
+# NET_DNS_ZONE (a domain of the cluster's zones; unset: the dns path's large answer over TCP is skipped and said),
+# NET_DNS_TXT_COUNT (24) and NET_DNS_TXT_SIZE (250) for that answer's TXT record,
 # NET_DNS_RATE, else NET_DNS_OUTSIDE_RATE (250: outside names asked from inside, at most this many a second, under
 # what the workers' own firewall lets a host send to a name server; 0: unpaced), NET_DNS_FORWARDED_RATE (10),
 # NET_DNS_FORWARDED_SECONDS (10) and NET_DNS_FORWARDED_UNANSWERED (0.02) for the networks path's forwarded name (above;
@@ -106,6 +110,9 @@ ingress_ssh=${NET_INGRESS_SSH:-ctl-0}
 ingress_log=${NET_INGRESS_LOG:-/var/tmp/virtax-ingress/node/ingress.log}
 dns_server=${NET_DNS_SERVER:-109.94.97.83}
 dns_names=${NET_DNS_NAMES:-ns1.staging.virtax.dev}
+dns_zone=${NET_DNS_ZONE:-}
+txt_count=${NET_DNS_TXT_COUNT:-24}
+txt_size=${NET_DNS_TXT_SIZE:-250}
 seconds=${NET_SECONDS:-10}
 udp_rate=${NET_UDP_RATE:-100M}
 bulk_reply=${NET_BULK_REPLY:-200M}
@@ -296,6 +303,7 @@ cleanup() {
             machine) "$vx" machine stop "$id" --force --wait >/dev/null 2>&1; "$vx" machine remove "$id" >/dev/null 2>&1 ;;
             disk) sleep 2; "$vx" disk remove "$id" >/dev/null 2>&1 ;;
             network) for _ in 1 2 3 4 5 6; do "$vx" network remove "$id" >/dev/null 2>&1 && break; sleep 5; done ;;
+            record) "$vx" zone unset ${id% *} "${id#* }" txt >/dev/null 2>&1 ;;
             esac
         done 3< <(tac "$state/made")
     fi
@@ -623,6 +631,15 @@ for f in said.get("dns", []):
         why.append(f"dns {who}: wrong answers")
     if int(d.get("failed", 0)) > tolerance * max(1, asked):
         why.append(f"dns {who}: unanswered")
+for f in said.get("udpsums", []):
+    if len(f) == 3:
+        parts.append(f"udp sums {f[0]}: InCsumErrors {f[1]} then {f[2]}")
+        if f[1] == "-" or f[2] == "-" or f[1] != f[2]:
+            why.append(f"dns {f[0]}: a datagram's checksum was wrong, or not read")
+for f in said.get("tcpdns", []):
+    parts.append("tcp dns " + " ".join(f))
+    if f and f[0] != "-" and "whole yes" not in " ".join(f):
+        why.append(f"dns {f[0]}: the large answer over TCP was not whole")
 for f in said.get("reach", []):
     parts.append("reach " + " ".join(f))
     if f[-1] != "none":
@@ -962,8 +979,31 @@ for home in "${homes[@]}"; do
     start=$(began_at)
     for m in b x; do
         r=$(inside "$p-$m" awk '/^nameserver/ { print $2; exit }' /etc/resolv.conf)
+        # The machine's own kernel drops a datagram whose checksum is wrong and counts it: the count stands still
+        # over the questions, every one answered.
+        sums=$(probe_in "$p-$m" udp-errors)
         echo "dns $m-for-np-a $(T=$((seconds + 30))s probe_in "$p-$m" dns "$r" np-a.netpaths.test "$addr_a" "$seconds")" >>"$notes"
+        echo "udpsums $m ${sums:--} $(probe_in "$p-$m" udp-errors || echo -)" >>"$notes"
     done
+    # A name of the cluster's zone NET_DNS_ZONE with a TXT record of about 6 KB, larger than the MTU, asked over TCP
+    # from both and read whole; the record is set for the pass and unset after it.
+    if [ -n "$dns_zone" ]; then
+        zone_id=$(json zone list | jq -r --arg d "$dns_zone" '.zones[]? | select(.domain == $d) | .id' | head -n 1)
+        big="np-big-$$-$p.$dns_zone"
+        mapfile -t values < <(probe_here txt "$txt_count" "$txt_size")
+        if [ -n "$zone_id" ] && "$vx" zone set "$zone_id" "$big" txt "${values[@]}" >/dev/null 2>&1; then
+            made record "$zone_id $big"
+            for m in b x; do
+                r=$(inside "$p-$m" awk '/^nameserver/ { print $2; exit }' /etc/resolv.conf)
+                echo "tcpdns $m $(T=60s probe_in "$p-$m" tcp-txt "$r" "$big" "$txt_count" "$txt_size")" >>"$notes"
+            done
+            "$vx" zone unset "$zone_id" "$big" txt >/dev/null 2>&1
+        else
+            echo "tcpdns - the record could not be set in $dns_zone (zone ${zone_id:-not found})" >>"$notes"
+        fi
+    else
+        echo "tcpdns - skipped: NET_DNS_ZONE names no zone" >>"$notes"
+    fi
     # Asked over the internet, where a datagram may be lost on the way: an unanswered question is asked once more, and
     # is unanswered only when that one is too (a name server that drops questions leaves both unanswered).
     for name in $dns_names; do echo "dns outside-asks:$name $(probe_here dns "$dns_server" "$name" any 5 0 1)" >>"$notes"; done

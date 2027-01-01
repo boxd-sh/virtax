@@ -2,6 +2,8 @@ import * as grpc from "@grpc/grpc-js";
 import { conversion, definitionOf, Enum, Root, Type, type MethodDefinition } from "./codec.js";
 import { asGiven } from "./given.js";
 import { lookup } from "node:dns/promises";
+import { request as httpRequest } from "node:http";
+import { connect as netConnect, isIPv4 } from "node:net";
 import { connect as handshake } from "node:tls";
 import { VirtaxError, type FailureClass } from "../errors.js";
 import { failure, type Detail } from "./failures.js";
@@ -408,20 +410,105 @@ const untrustedCodes = new Set([
   "CERT_SIGNATURE_FAILURE",
 ]);
 
-function certificateOf(host: string, port: number, roots: Buffer | undefined): Promise<"untrusted" | "misnamed" | undefined> {
+function certificateOf(host: string, port: number, roots: Buffer | undefined, closing: AbortSignal): Promise<"untrusted" | "misnamed" | undefined> {
   return new Promise((resolve) => {
+    if (closing.aborted) return resolve(undefined);
     const socket = handshake({ host, port, servername: host, ALPNProtocols: ["h2"], ...(roots === undefined ? {} : { ca: roots }) }, () => {
       socket.destroy();
       resolve(undefined);
     });
-    socket.setTimeout(2_000, () => {
+    const close = () => {
       socket.destroy();
       resolve(undefined);
-    });
+    };
+    closing.addEventListener("abort", close, { once: true });
+    socket.once("close", () => closing.removeEventListener("abort", close));
+    socket.setTimeout(2_000, close);
     socket.on("error", (error: NodeJS.ErrnoException) => {
       resolve(error.code === "ERR_TLS_CERT_ALTNAME_INVALID" ? "misnamed" : untrustedCodes.has(error.code ?? "") ? "untrusted" : undefined);
     });
   });
+}
+
+/**
+ * Whether HOST answers at PORT within WITHIN ms: a connection of its own, made and let go again, so that it is ended at
+ * its deadline, or once CLOSING is aborted, and never outlives either. grpc's own connection attempts cannot be ended
+ * (closing its client leaves one under way until the system gives up, two minutes on), so no grpc client is made for
+ * an address until it has answered this.
+ */
+function answers(host: string, port: number, within: number, closing: AbortSignal, refused?: (why: string) => void): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (within <= 0 || closing.aborted) return resolve(false);
+    const proxy = proxyFor(host);
+    let reached: { destroy(): void };
+    const done = (answered: boolean) => {
+      clearTimeout(timer);
+      closing.removeEventListener("abort", stop);
+      reached.destroy();
+      resolve(answered);
+    };
+    const stop = () => done(false);
+    const timer = setTimeout(stop, within);
+    closing.addEventListener("abort", stop, { once: true });
+    if (proxy === undefined) {
+      const socket = netConnect({ host, port });
+      reached = socket;
+      socket.once("connect", () => done(true));
+      socket.once("error", stop);
+      return;
+    }
+    // Through the proxy grpc takes for it, as grpc asks: it answers once the proxy has connected to it. grpc-js writes
+    // the target as its host and port joined, an IPv6 address without brackets (getProxiedConnection), and so does this.
+    const to = `${host}:${port}`;
+    const asked = httpRequest({ host: proxy.host, port: proxy.port, method: "CONNECT", path: to, headers: { Host: to, ...(proxy.creds === undefined ? {} : { "Proxy-Authorization": `Basic ${Buffer.from(proxy.creds).toString("base64")}` }) } });
+    reached = { destroy: () => asked.destroy() };
+    asked.once("connect", (answer, socket) => {
+      socket.destroy();
+      if (answer.statusCode !== 200) refused?.(`the proxy at ${hostPort(proxy.host, proxy.port)} answered ${answer.statusCode}`);
+      done(answer.statusCode === 200);
+    });
+    asked.once("error", stop);
+    asked.end();
+  });
+}
+
+/**
+ * The HTTP proxy grpc-js reaches HOST through, as it reads it (http_proxy.js): `grpc_proxy`, else `https_proxy`, else
+ * `http_proxy`, an http:// address whose port is 80 unless said, with its user and password; none for a host that
+ * `no_grpc_proxy`, else `no_proxy`, names, as an IPv4 block or as the end of its name. The SDK never turns grpc's
+ * proxy off (`grpc.enable_http_proxy`), so where grpc would take one the probe takes it too.
+ */
+export function proxyFor(host: string, environment: NodeJS.ProcessEnv = process.env): { host: string; port: number; creds?: string } | undefined {
+  const given = environment["grpc_proxy"] || environment["https_proxy"] || environment["http_proxy"];
+  if (!given) return undefined;
+  let url: URL;
+  try {
+    url = new URL(given);
+  } catch {
+    return undefined;
+  }
+  if (url.protocol !== "http:") return undefined;
+  const none = environment["no_grpc_proxy"] || environment["no_proxy"];
+  for (const named of none ? none.split(",") : []) {
+    const [block, length, ...rest] = named.split("/");
+    const bits = Number.parseInt(length ?? "", 10);
+    if (rest.length === 0 && length !== undefined && isIPv4(block!) && isIPv4(host) && bits >= 0 && bits <= 32) {
+      const number = (ip: string) => ip.split(".").reduce((all, octet) => (all << 8) + Number.parseInt(octet, 10), 0);
+      const mask = -1 << (32 - bits);
+      if ((number(host) & mask) === (number(block!) & mask)) return undefined;
+    } else if (host.endsWith(named)) {
+      return undefined;
+    }
+  }
+  const creds = url.username ? (url.password ? decodeURIComponent(`${url.username}:${url.password}`) : url.username) : undefined;
+  // An IPv6 address is bracketed in a URL and connected to without them.
+  const at = url.hostname.startsWith("[") && url.hostname.endsWith("]") ? url.hostname.slice(1, -1) : url.hostname;
+  return { host: at, port: Number(url.port || "80"), ...(creds === undefined ? {} : { creds }) };
+}
+
+/** What a call is told once its client is closed: made after the close, or cut short by it. */
+function closedFailure(): VirtaxError {
+  return new VirtaxError({ class: "unavailable", code: "closed", message: "the client is closed" });
 }
 
 export const flowWindow = 32 << 20;
@@ -475,6 +562,8 @@ export class Wire {
   readonly #metadata: grpc.Metadata;
   readonly #clients = new Map<string, grpc.Client>();
   readonly #streams = new Set<grpc.Call>();
+  /** Aborted once the client is closed: every wait, pause and connection of its own then ends. */
+  readonly #closing = new AbortController();
   #known: string[] = [];
   #next = 0;
   #leader: string | undefined;
@@ -518,74 +607,99 @@ export class Wire {
     }
   }
 
-  async #reachable(address: string, within: number): Promise<boolean> {
-    const target = hostPort(address, dialer.port);
-    let client = this.#clients.get(target);
-    if (client === undefined) {
-      client = new grpc.Client(target, grpc.credentials.createInsecure(), channelOptions);
-      this.#clients.set(target, client);
-    }
-    const probed = client;
-    return new Promise<boolean>((resolve) => probed.waitForReady(Date.now() + within, (error) => resolve(!error)));
+  /**
+   * A node passed over is asked again with a connection of its own before its client is made anew: grpc's own attempt
+   * to reach a node gone silent could not be ended.
+   */
+  #forget(target: string): void {
+    this.#clients.get(target)?.close();
+    this.#clients.delete(target);
   }
 
-  #client(): grpc.Client {
-    if (this.#outside !== undefined) return this.#outsideClient(this.#outside);
+  /** SIGNAL, the caller's, or the client's close: whichever comes first ends a wait. */
+  #ending(signal: AbortSignal | undefined): AbortSignal {
+    return signal === undefined ? this.#closing.signal : AbortSignal.any([signal, this.#closing.signal]);
+  }
+
+  /** Whether a leader at an address of its own answers there; a grpc client is made for it only once it has. */
+  async #reachable(address: string, within: number): Promise<boolean> {
+    const target = hostPort(address, dialer.port);
+    if (this.#clients.has(target)) return true;
+    if (!(await answers(address, dialer.port, within, this.#closing.signal)) || this.#closed) return false;
+    this.#clients.set(target, new grpc.Client(target, grpc.credentials.createInsecure(), channelOptions));
+    return true;
+  }
+
+  /** Where the next call goes: its target, the host and port a connection is made to, and how a client for it is made. */
+  #way(): { target: string; host: string; port: number; make: () => grpc.Client } {
+    if (this.#outside !== undefined) {
+      const host = outside.fake ?? this.#outside;
+      const target = outside.fake !== undefined ? hostPort(outside.fake, outside.port) : outside.port === outsidePort ? this.#outside : `${this.#outside}:${outside.port}`;
+      const credentials = outside.fake !== undefined ? grpc.credentials.createInsecure() : grpc.credentials.createSsl(outside.roots ?? null);
+      return { target, host, port: outside.port, make: () => new grpc.Client(target, credentials, outsideOptions) };
+    }
     const address = this.#leader ?? this.#known[this.#next % this.#known.length];
     if (address === undefined) throw new VirtaxError({ class: "unavailable", code: "not-connected", proposed: true, message: "the client is not connected" });
     const target = hostPort(address, dialer.port);
-    let client = this.#clients.get(target);
-    if (client === undefined) {
-      client = new grpc.Client(target, grpc.credentials.createInsecure(), channelOptions);
-      this.#clients.set(target, client);
-    }
-    return client;
-  }
-
-  #outsideClient(host: string): grpc.Client {
-    const target = outside.fake !== undefined ? hostPort(outside.fake, outside.port) : outside.port === outsidePort ? host : `${host}:${outside.port}`;
-    let client = this.#clients.get(target);
-    if (client === undefined) {
-      const credentials = outside.fake !== undefined ? grpc.credentials.createInsecure() : grpc.credentials.createSsl(outside.roots ?? null);
-      client = new grpc.Client(target, credentials, outsideOptions);
-      this.#clients.set(target, client);
-    }
-    return client;
+    return { target, host: address, port: dialer.port, make: () => new grpc.Client(target, grpc.credentials.createInsecure(), channelOptions) };
   }
 
   async #ready(waiting: Waiting, signal: AbortSignal | undefined): Promise<grpc.Client> {
     let probed = false;
+    const closing = this.#closing.signal;
+    const ended = this.#ending(signal);
+    let refused: string | undefined;
     for (;;) {
-      const client = this.#client();
+      const way = this.#way();
       const slice = Math.min(waiting.left(), 1_000);
+      const started = Date.now();
+      // An address no client is made for yet is asked with a connection of its own first, one that can be ended.
+      let client = this.#clients.get(way.target);
+      if (client === undefined && (await answers(way.host, way.port, slice, ended, (why) => (refused = why))) && !this.#closed) {
+        client = this.#clients.get(way.target) ?? way.make();
+        this.#clients.set(way.target, client);
+      }
       // The wait for the connection ends as soon as the call is given up, and a call given up meanwhile goes no further.
+      const left = slice - (Date.now() - started);
+      const connected = client;
       const ready =
-        slice > 0 &&
+        connected !== undefined &&
+        left > 0 &&
         (await new Promise<boolean>((resolve) => {
           const abort = () => resolve(false);
-          signal?.addEventListener("abort", abort, { once: true });
-          client.waitForReady(Date.now() + slice, (error) => {
-            signal?.removeEventListener("abort", abort);
+          ended.addEventListener("abort", abort, { once: true });
+          connected.waitForReady(Date.now() + left, (error) => {
+            ended.removeEventListener("abort", abort);
             resolve(!error);
           });
         }));
       if (signal?.aborted) throw signal.reason;
-      if (ready) return client;
+      if (ready && connected !== undefined) return connected;
       if (this.#outside !== undefined && outside.fake === undefined && !probed) {
         probed = true;
-        const refused = await certificateOf(this.#outside, outside.port, outside.roots);
+        const refused = await certificateOf(this.#outside, outside.port, outside.roots, closing);
         if (refused !== undefined) throw this.#plain(refused);
       }
       if (signal?.aborted) throw signal.reason;
-      if (this.#closed || waiting.left() <= 0) throw this.#plain("does-not-answer");
+      if (this.#closed) throw closedFailure();
+      if (waiting.left() <= 0) throw this.#plain("does-not-answer", refused);
+      // A node is asked at most once a slice: one that refuses at once (nothing listens, a proxy that will not reach
+      // it) is asked again only once the slice has passed, as grpc's own wait for a connection does.
+      const rest = slice - (Date.now() - started);
+      if (rest > 0 && !(await pausing(rest, ended))) {
+        if (signal?.aborted) throw signal.reason;
+        if (this.#closed) throw closedFailure();
+      }
       if (this.#outside === undefined) {
+        this.#forget(way.target);
         if (this.#leader !== undefined) this.#leader = undefined;
         else this.#next += 1;
       }
     }
   }
 
-  #plain(what: "does-not-answer" | "broke" | "silent" | "untrusted" | "misnamed"): VirtaxError {
+  /** A failure of the client's own; `why`, where there is one, is what was last heard instead of an answer. */
+  #plain(what: "does-not-answer" | "broke" | "silent" | "untrusted" | "misnamed", why?: string): VirtaxError {
     const at = this.#outside === undefined ? undefined : `the API at ${this.#outside}`;
     const messages = {
       "does-not-answer": at === undefined ? "no control node of the API answers" : `${at} does not answer`,
@@ -595,7 +709,7 @@ export class Wire {
       misnamed: `${at} shows a certificate for another name`,
     };
     const codes = { "does-not-answer": "api-unreachable", broke: "connection-lost", silent: "connection-lost", untrusted: "certificate-refused", misnamed: "certificate-refused" } as const;
-    return new VirtaxError({ class: "unavailable", code: codes[what], message: messages[what] });
+    return new VirtaxError({ class: "unavailable", code: codes[what], message: why === undefined ? messages[what] : `${messages[what]}: ${why}` });
   }
 
   /** A call given up unanswered: failed as its connection lost, and the next call goes to another node, as after a
@@ -607,6 +721,8 @@ export class Wire {
 
   #moveOn(): void {
     if (this.#outside !== undefined) return;
+    const passed = this.#leader ?? this.#known[this.#next % this.#known.length];
+    if (passed !== undefined) this.#forget(hostPort(passed, dialer.port));
     if (this.#leader !== undefined) this.#leader = undefined;
     else this.#next += 1;
     if (!this.#closed) void this.findLeader();
@@ -620,7 +736,7 @@ export class Wire {
 
   /** What a call is made with; a call given a signal aborted already asks nothing, and fails at once with its reason. */
   #options(cancel?: Cancel): { call: grpc.CallOptions; signal: AbortSignal | undefined } {
-    if (this.#closed) throw new VirtaxError({ class: "unavailable", code: "closed", message: "the client is closed" });
+    if (this.#closed) throw closedFailure();
     if (cancel?.signal?.aborted) throw cancel.signal.reason;
     return { call: watcher?.opening?.() ?? {}, signal: cancel?.signal };
   }
@@ -657,7 +773,7 @@ export class Wire {
         if (signal?.aborted) return reject(signal.reason);
         // The bound is the client's own, never sent to the node as a deadline: the node goes on with a call it took.
         const silence = new Silence();
-        const call = client.makeUnaryRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options, (error, answer) => {
+        const call = this.#held(client.makeUnaryRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options, (error, answer) => {
           signal?.removeEventListener("abort", abort);
           silence.clear();
           if (error && silence.lost && !signal?.aborted) {
@@ -667,21 +783,21 @@ export class Wire {
           }
           const pause = error ? waiting.again(error) : undefined;
           if (error && pause !== undefined && !this.#closed) {
-            void pausing(pause, signal).then((going) => (going && !this.#closed ? void attempt() : give(error)));
+            void pausing(pause, this.#ending(signal)).then((going) => (going && !this.#closed ? void attempt() : give(error)));
           } else if (error) {
             give(error);
           } else {
             watching?.answered(operation, answer);
             resolve(answer);
           }
-        });
+        }));
         if (!waitsByDesign.has(operation)) silence.arm(call);
         const abort = () => call.cancel();
         signal?.addEventListener("abort", abort, { once: true });
       };
       const give = (error: grpc.ServiceError) => {
         if (signal?.aborted) return reject(signal.reason);
-        const failure = this.#failed(error);
+        const failure = this.#closed ? closedFailure() : this.#failed(error);
         watching?.failed(operation, failure);
         reject(failure);
       };
@@ -735,7 +851,7 @@ export class Wire {
         signal?.removeEventListener("abort", abort);
         silence.clear();
         if (error) {
-          const failure = silence.lost && !signal?.aborted ? this.#silent() : this.#failed(error);
+          const failure = this.#closed ? closedFailure() : silence.lost && !signal?.aborted ? this.#silent() : this.#failed(error);
           watching?.failed(operation, failure);
           reject(failure);
         } else {
@@ -870,9 +986,21 @@ export class Wire {
     const answered = new Promise<void>((resolve) => {
       headers = resolve;
     });
-    const opened = () => {
+    // Opened through a node that has answered (#ready), as every other call is; what is sent meanwhile waits for it.
+    let opening: Promise<grpc.ClientDuplexStream<unknown, unknown>> | undefined;
+    const opened = () =>
+      (opening ??= this.#ready(new Waiting(), signal).then(
+        (client) => made(client),
+        (failure: unknown) => {
+          over = true;
+          headers();
+          throw failure;
+        },
+      ));
+    const made = (client: grpc.Client) => {
       if (call === undefined) {
-        call = this.#held(this.#client().makeBidiStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, this.#metadata, options));
+        call = this.#held(client.makeBidiStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, this.#metadata, options));
+        if (closed) call.cancel();
         call.on("error", () => {});
         call.once("metadata", () => {
           silence.clear();
@@ -892,7 +1020,7 @@ export class Wire {
     return {
       // Given up, a call to a command or a guest's service fails as given up: its end is never taken for the end of
       // the command or of the answer.
-      answers: this.#answers(`${service}.${name}`, async () => opened(), signal, new Waiting(), false, quiet, quiet ? () => closed : undefined, silence, false),
+      answers: this.#answers(`${service}.${name}`, opened, signal, new Waiting(), false, quiet, quiet ? () => closed : undefined, silence, false),
       send: (request) =>
         new Promise<void>((resolve, reject) => {
           try {
@@ -901,13 +1029,19 @@ export class Wire {
             if (!written) call?.cancel();
             throw refused;
           }
-          if (!written && !over && `${service}.${name}` !== guestCall) silence.arm(opened());
+          const first = !written;
           written = true;
           if (over) return resolve();
-          void sendQuietly(opened(), request).then(resolve);
+          void opened().then(
+            (opened) => {
+              if (first && !over && `${service}.${name}` !== guestCall) silence.arm(opened);
+              return over ? undefined : sendQuietly(opened, request);
+            },
+            () => undefined,
+          ).then(() => resolve());
         }),
       end: async () => {
-        if (!over) endQuietly(opened());
+        if (!over) void opened().then((opened) => (over ? undefined : endQuietly(opened)), () => undefined);
       },
       cancel: () => {
         closed = true;
@@ -956,7 +1090,7 @@ export class Wire {
           break;
         } catch (error) {
           const pause = again && !answered && !signal?.aborted ? waiting.again(error as grpc.ServiceError) : undefined;
-          if (pause === undefined || !(await pausing(pause, signal)) || this.#closed) throw error;
+          if (pause === undefined || !(await pausing(pause, this.#ending(signal))) || this.#closed) throw error;
           call = await open();
           if (signal?.aborted) call.cancel();
           if (each) silence?.arm(call);
@@ -984,7 +1118,7 @@ export class Wire {
         if (endsWhenGivenUp) return;
         throw signal.reason;
       }
-      const failure = this.#failed(error as grpc.ServiceError);
+      const failure = this.#closed ? closedFailure() : this.#failed(error as grpc.ServiceError);
       failed = true;
       watching?.failed(operation, failure);
       throw failure;
@@ -1005,6 +1139,7 @@ export class Wire {
 
   close(): void {
     this.#closed = true;
+    this.#closing.abort();
     for (const call of this.#streams) call.cancel();
     this.#streams.clear();
     for (const client of this.#clients.values()) client.close();

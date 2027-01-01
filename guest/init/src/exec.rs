@@ -726,22 +726,28 @@ pub async fn exec(
     if first.command.is_empty() {
         return Err(Status::invalid_argument("an exec needs a command"));
     }
-    let user = users::find(Path::new("/"), first.user.as_deref()).map_err(no_such_user)?;
+    // The user, its home, the locale and the command on the PATH are all
+    // read from the machine's own files: off the runtime's threads, and
+    // answered within a while however long a mount inside takes (public 3266).
+    let (asked, env, asked_cwd) = (first.user.clone(), first.env.clone(), first.cwd.clone());
+    let (named, around) = (first.command[0].clone(), machine.variables());
+    let (user, variables, cwd, found) = crate::aside::looked_up("the exec", move || {
+        let user = users::find(Path::new("/"), asked.as_deref())?;
+        let variables = crate::environment::of_an_exec(&around, &user, env, Path::new("/"));
+        let cwd = asked_cwd.as_ref().map_or_else(
+            || {
+                Some(user.home.clone())
+                    .filter(|home| home.is_dir())
+                    .unwrap_or_else(|| PathBuf::from("/"))
+            },
+            PathBuf::from,
+        );
+        let found = machine::program(&named, &variables);
+        Ok((user, variables, cwd, found))
+    })
+    .await?
+    .map_err(no_such_user)?;
     let terminal = first.terminal;
-    let variables = crate::environment::of_an_exec(
-        &machine.variables(),
-        &user,
-        first.env.clone(),
-        Path::new("/"),
-    );
-    let cwd = first.cwd.as_ref().map_or_else(
-        || {
-            Some(user.home.clone())
-                .filter(|home| home.is_dir())
-                .unwrap_or_else(|| PathBuf::from("/"))
-        },
-        PathBuf::from,
-    );
     let (stdio, io) = match &terminal {
         Some(size) => {
             let pty = nix::pty::openpty(Some(&window(size)), None)
@@ -796,7 +802,7 @@ pub async fn exec(
         }
     }
     let mut unheld = Unheld(Some(Arc::clone(&command)));
-    let plan = match machine::plan(&first.command, &variables, &cwd, user, stdio) {
+    let plan = match machine::plan_found(&found, &first.command, &variables, &cwd, user, stdio) {
         Ok(plan) => plan,
         Err(error) => {
             command.forget();

@@ -214,7 +214,12 @@ message StopRequest {
   optional double grace = 1;
 }
 
-message PauseRequest {}
+message PauseRequest {
+  // The machine is held still for a moment (a point taken of it, a move):
+  // it is running to whoever calls it, so a call asked until its resume
+  // waits for it and is carried then, never refused for its phase.
+  bool still = 1;
+}
 
 message ResumeRequest {}
 

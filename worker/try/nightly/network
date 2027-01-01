@@ -798,7 +798,8 @@ def net_paths(stage, iperf, hostname, cert, conditions, removing):
     repeats = REPEATS if budget_left > 900 else "1"
     env = dict(os.environ, **sized, VX=str(vx_wrapper(stage, stage.out)), NET_IPERF3=str(iperf), NET_LABEL=stage.label,
                NET_PASSES="1", NET_SECONDS=seconds, NET_REPEATS=repeats, NET_OMIT=OMIT, NET_OUTSIDE_RETRANS="figure",
-               NET_EGRESS_RETRANS="figure", NET_DNS_RATE=DNS_RATE, TRY_BESIDE_OTHERS="1", NET_BESIDE="1")
+               NET_EGRESS_RETRANS="figure", NET_DNS_RATE=DNS_RATE, TRY_BESIDE_OTHERS="1", NET_BESIDE="1",
+               NET_DNS_ZONE=ZONE)
     if cert:
         env.update(NET_HOST=hostname, NET_HOST_CERTIFICATE=cert)
     stage.figure("client_cpus", float(os.cpu_count() or 0), "", None)

@@ -1346,7 +1346,7 @@ fn a_volume_taken_over_for_a_machine_that_does_not_run_there_is_left_as_it_was_l
             );
         })
     };
-    thread::sleep(Duration::from_millis(200));
+    until_a_write_waits(&taken);
     destination.drop_volume(&volume).expect("dropped");
     assert!(destination.disk(&volume).is_none());
     assert!(
@@ -1567,7 +1567,7 @@ fn a_write_waiting_on_a_held_layer_ends_when_it_is_given_up() {
             let _ = done.send(taken.write(0, &pattern(79, 4096)).is_err());
         })
     };
-    thread::sleep(Duration::from_millis(300));
+    until_a_write_waits(&taken);
     let ended = Instant::now();
     taken.end_waiting();
     assert_eq!(
@@ -4245,27 +4245,17 @@ fn a_take_over_whose_segment_has_no_place_in_the_first_answers_opens_once_a_late
     let (model, source, destination, released, lost, usage) = followed_then_let_go(&place);
     record_at(&place, &lost, Use::Free);
     let asked = place.record.state.lock().expect("record").volume_asks;
-    let giving = {
-        let state = Arc::clone(&place.record.state);
-        let lost = lost.clone();
-        thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while state.lock().expect("record").volume_asks == asked {
-                assert!(Instant::now() < deadline, "the volume is asked");
-                thread::sleep(Duration::from_millis(5));
-            }
-            let mut state = state.lock().expect("record");
-            for segment in &mut state.segments {
-                if segment.on == lost.0 && segment.at == lost.1 {
-                    segment.usage = usage.clone();
-                }
-            }
-        })
-    };
+    // Named by the record as it answers the first ask, for the ask after
+    // it: not by a thread that must come before the take-over's own bound
+    // on asking again, however loaded the host.
+    name_after_the_next_ask(&place, lost.clone(), usage);
     let taken = destination
         .take_over(&VolumeName::from("v"), &released.tail, false)
         .expect("taken over once the place is named");
-    giving.join().expect("the place given in a later answer");
+    assert!(
+        place.record.state.lock().expect("record").volume_asks > asked + 1,
+        "asked again"
+    );
     model.check(&taken);
     source
         .give_up_volume(&VolumeName::from("v"))
@@ -4383,27 +4373,13 @@ fn a_take_over_whose_frozen_layer_lacks_a_place_learns_it_from_a_later_answer() 
     let (model, source, destination, released, lost, usage) =
         followed_with_a_frozen_layer_lacking(&place);
     let asked = place.record.state.lock().expect("record").volume_asks;
-    let giving = {
-        let state = Arc::clone(&place.record.state);
-        let lost = lost.clone();
-        thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while state.lock().expect("record").volume_asks == asked {
-                assert!(Instant::now() < deadline, "the volume is asked");
-                thread::sleep(Duration::from_millis(5));
-            }
-            let mut state = state.lock().expect("record");
-            for segment in &mut state.segments {
-                if segment.on == lost.0 && segment.at == lost.1 {
-                    segment.usage = usage.clone();
-                }
-            }
-        })
-    };
+    // Named by the record as it answers the first ask, for the ask after
+    // it: not by a thread that must come before the take-over's own bound
+    // on asking again, however loaded the host.
+    name_after_the_next_ask(&place, lost.clone(), usage);
     let taken = destination
         .take_over(&VolumeName::from("v"), &released.tail, false)
         .expect("taken over once the place is named");
-    giving.join().expect("the place given in a later answer");
     assert!(
         place.record.state.lock().expect("record").volume_asks > asked + 1,
         "asked again"
@@ -4771,4 +4747,34 @@ fn a_write_waiting_for_a_held_layer_whose_session_ends_is_not_written() {
     source.give_up_volume(&volume).expect("given up");
     let _ = destination.stop();
     let _ = source.stop();
+}
+
+/// Waits until a write to `disk` has begun to wait for its live layer to
+/// take writes: as long as a loaded host takes the writer to get there.
+fn until_a_write_waits(disk: &Disk) {
+    let since = Instant::now();
+    while !disk.a_write_waits() {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "a write to the volume waits for its live layer, within a minute"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Has the record give `lost` its `usage` back once it has answered the next
+/// ask of a volume: that answer lacks the place, the one after names it.
+fn name_after_the_next_ask(place: &Place, lost: (PoolName, u64), usage: Use) {
+    place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .after_next_volume_ask = Some(Box::new(move |state: &mut State| {
+        for segment in &mut state.segments {
+            if segment.on == lost.0 && segment.at == lost.1 {
+                segment.usage = usage.clone();
+            }
+        }
+    }));
 }

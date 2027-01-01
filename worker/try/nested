@@ -148,6 +148,8 @@ machines=()
 disks=()
 points=()
 tunnel=""
+# What a console showed, read once it has ended; made once the cleanup that removes it is set.
+shown=""
 if [ -z "${VX:-}" ]; then
     (cd "$repository" && cargo build -q --release --package virtax-cli) || { echo "virtax-try nested: FAIL (vx does not build)"; exit 1; }
     VX=$repository/target/release/vx
@@ -174,8 +176,12 @@ on() { json machine get "$1" | jq -r .on; }
 console() {
     local machine=$1 seconds=$2 input=${3:-}
     # The console does not end when its input does: timeout ends it, with 124, which under pipefail would fail
-    # every `console | grep` however its lines read. Only what it shows is the answer.
-    { sleep 1; printf '%s' "$input"; sleep "$seconds"; } | timeout $((seconds + 5)) "${VX_CONSOLE:-$VX}" machine console "$machine" 2>&1 || true
+    # every `console | grep` however its lines read. Only what it shows is the answer. What it shows goes to a
+    # file, read once it has ended: a process the console leaves behind holding its output (an ssh master that
+    # shares its connection keeps the output of a client that timeout ended) holds no reader waiting.
+    { sleep 1; printf '%s' "$input"; sleep "$seconds"; } |
+        timeout $((seconds + 5)) "${VX_CONSOLE:-$VX}" machine console "$machine" >"$shown" 2>&1 || true
+    cat "$shown"
 }
 
 # The counter MACHINE's guest last printed, once it is past PAST; empty when it is not within the patience.
@@ -214,12 +220,14 @@ cleanup() {
     for point in "${points[@]}"; do vx point remove "$point" >/dev/null 2>&1; done
     for disk in "${disks[@]}"; do vx disk remove "$disk" >/dev/null 2>&1; done
     [ -n "$tunnel" ] && kill "$tunnel" 2>/dev/null
+    [ -n "$shown" ] && rm -f "$shown"
     unlock
     ended
 }
 . "$here/alone.sh"
 alone_or_refuse nested json machine list
 trap cleanup EXIT
+shown=$(mktemp -t virtax-try-nested-console.XXXXXX)
 trap 'fail "interrupted"; exit 1' INT TERM
 
 # Logs MACHINE in on its console, gives it KVM, types the guest in and starts it; leaves its first counter in reached.
@@ -245,7 +253,11 @@ machine=$(json machine create "$disk" --kind efi --name "$tag" --memory 2G "${pl
 [ -n "$machine" ] && [ "$machine" != null ] || { fail "no efi machine from $disk"; exit 1; }
 machines+=("$machine")
 # A console shows what comes after it is opened: Enter asks the login prompt again.
-for _ in $(seq "$patience"); do console "$machine" 2 $'\n' | grep -q 'login:' && break; done
+login=$((SECONDS + patience))
+until console "$machine" 2 $'\n' | grep -q 'login:'; do
+    [ $SECONDS -lt $login ] || { fail "$machine's console shows no login within $patience s"; exit 1; }
+done
+say "login: $machine's console asks for it, in $(since "$started") s"
 started_inside "$machine" || exit 1
 say "booted: $machine on $(on "$machine"), its guest counting at $reached, in $(since "$started") s"
 

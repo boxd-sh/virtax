@@ -1008,21 +1008,28 @@ async fn run_loaded(
                 real.keeps(away::keep(put_away, measure::host_memory()));
             }
             let network = match flags.network {
-                true => Some(Networked {
-                    said: endpoint.as_ref().map(|configured| {
-                        let (said, saying) = tokio::sync::watch::channel(None);
-                        real.speaks(saying, configured.clone());
-                        said
-                    }),
-                    network: Arc::new(std::sync::Mutex::new(network(
+                true => {
+                    let network = network(
                         &flags,
                         &own,
                         addresses.as_str(),
                         &answered_from,
                         &public,
                         endpoint.as_ref(),
-                    )?)),
-                }),
+                    )?;
+                    let carrying = match network.carries_connected() {
+                        true => speaker::Carrying::Connected,
+                        false => speaker::Carrying::OwnAlone,
+                    };
+                    Some(Networked {
+                        said: endpoint.as_ref().map(|configured| {
+                            let (said, saying) = tokio::sync::watch::channel(None);
+                            real.speaks(saying, configured.clone(), carrying);
+                            said
+                        }),
+                        network: Arc::new(std::sync::Mutex::new(network)),
+                    })
+                }
                 false => None,
             };
             let nodes = real.clone();

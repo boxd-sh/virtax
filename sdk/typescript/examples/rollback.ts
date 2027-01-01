@@ -1,4 +1,5 @@
 import type { Client, Device, OciMachine, OciPoint } from "virtax";
+import { arrived } from "./arrived.js";
 
 export async function rollback(client: Client, current: OciMachine, point: OciPoint): Promise<OciMachine> {
   const { device } = client.machine;
@@ -16,8 +17,9 @@ export async function rollback(client: Client, current: OciMachine, point: OciPo
     }
   }
 
-  await client.machine.stop(current);
+  // A machine is removed once it has stopped: while it stops, it refuses to be removed.
+  arrived(await client.machine.stop(current, { wait: true }));
   await client.machine.remove(current);
 
-  return client.machine.create({ name: current.name, labels: current.labels, tags: current.tags, from, devices });
+  return arrived<OciMachine>(await client.machine.create({ name: current.name, labels: current.labels, tags: current.tags, from, devices }, { wait: true }));
 }

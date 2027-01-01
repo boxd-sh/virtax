@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { connect, VirtaxError, type Client } from "virtax";
-import { waitForLeaderUpTo } from "../src/internal/wire.js";
+import { dialWith, waitForLeaderUpTo } from "../src/internal/wire.js";
 import { control, type Control } from "../src/testing/control.js";
 import type { Handlers } from "../src/testing/fake.js";
 
@@ -9,6 +9,7 @@ let client: Client | undefined;
 
 afterEach(async () => {
   waitForLeaderUpTo(undefined);
+  dialWith(undefined);
   await client?.close();
   await cluster?.close();
   cluster = undefined;
@@ -168,7 +169,11 @@ test("a license's text is never in an error, nor written anywhere, whatever the 
   try {
     errors.push(await refusal(c.license.install({ text })));
     errors.push(await refusal(c.license.install({ text: `  ${text.replace("virtax-lic1_", "")}  ` })));
+    const gone = cluster!.server.port;
     await cluster!.close();
+    // The API gone: its node's own port, where nothing listens now, and not the default control port, where a node of
+    // the machine the tests run on may answer.
+    dialWith({ resolve: async () => ["127.0.0.1"], port: gone });
     waitForLeaderUpTo(300);
     errors.push(await refusal(c.license.install({ text })));
   } finally {

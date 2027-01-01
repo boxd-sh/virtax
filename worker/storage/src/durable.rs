@@ -73,7 +73,7 @@ pub fn wrote(_path: &std::path::Path, _at: u64, _len: u64) {}
 pub use model::{
     PowerLoss, copy_syncs, copy_waits, dir_removed, dir_synced, fail_records, fail_syncs, reclaims,
     record_fails, removed, slow_copies, slow_starts, slow_syncs, start_waits, sync_begins,
-    sync_fails, sync_waits, synced, watch, wrote,
+    sync_fails, sync_waits, synced, syncs_failed, watch, wrote,
 };
 
 #[cfg(feature = "testing")]
@@ -88,6 +88,8 @@ mod model {
         safe: HashMap<PathBuf, Vec<u8>>,
         /// Where syncs fail, for now.
         failing: Vec<PathBuf>,
+        /// Each file a sync failed of, once for each failure, so far.
+        failures: Vec<PathBuf>,
         /// Where the pages a failed sync lost are reclaimed at once: read
         /// back from then on as they were last made safe, as the kernel
         /// hands them back once it has dropped them from its cache.
@@ -159,6 +161,18 @@ mod model {
             .get_or_insert_with(Watched::default)
             .roots
             .push(root.to_path_buf());
+    }
+
+    /// How many syncs of files under `under` have failed, as syncs were
+    /// made to fail.
+    pub fn syncs_failed(under: &Path) -> usize {
+        watched().as_ref().map_or(0, |watched| {
+            watched
+                .failures
+                .iter()
+                .filter(|path| path.starts_with(under))
+                .count()
+        })
     }
 
     /// Syncs of files under `root` fail from now on, or no more.
@@ -279,6 +293,7 @@ mod model {
         if !watched.failing.iter().any(|root| path.starts_with(root)) {
             return false;
         }
+        watched.failures.push(path.to_path_buf());
         let key = (path.to_path_buf(), std::thread::current().id());
         match watched.pages.get_mut(path) {
             // The pages the sync was to write out are lost, as the kernel

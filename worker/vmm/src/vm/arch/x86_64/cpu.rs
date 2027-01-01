@@ -13,6 +13,13 @@ const HTT: u32 = 1 << 28;
 const OSXSAVE: u32 = 1 << 27;
 const APIC: u32 = 1 << 9;
 const OSPKE: u32 = 1 << 4;
+/// Leaf 7's shadow stacks (ECX) and indirect-branch tracking (EDX), leaf
+/// 7.1's supervisor shadow stacks (EDX), and the CET states leaf 0xd.1 says
+/// XSAVES keeps (ECX: CET_U, CET_S).
+const CET_SS: u32 = 1 << 7;
+const CET_IBT: u32 = 1 << 20;
+const CET_SSS: u32 = 1 << 18;
+const XSS_CET: u32 = (1 << 11) | (1 << 12);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Register {
@@ -94,8 +101,48 @@ pub(super) fn width(count: u32) -> u32 {
 /// cores, a thread each).
 pub fn cpuid(kvm: &Kvm, id: u32, count: u32) -> anyhow::Result<CpuId> {
     let supported = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
-    CpuId::from_entries(&shown(supported.as_slice(), id, count))
-        .map_err(|error| anyhow::anyhow!("{error:?}"))
+    let mut entries = shown(supported.as_slice(), id, count);
+    carried_only(&mut entries, super::state::carried());
+    CpuId::from_entries(&entries).map_err(|error| anyhow::anyhow!("{error:?}"))
+}
+
+/// `entries` without a feature whose state `carried` says this host does
+/// not carry in a machine's state: a machine shown it would lose that state
+/// at its first save. Leaves the CET states XSAVES keeps only while a
+/// feature that keeps them is shown.
+pub(super) fn carried_only(entries: &mut [kvm_cpuid_entry2], carried: super::state::Carried) {
+    for entry in entries.iter_mut() {
+        match (entry.function, entry.index) {
+            (7, 0) => {
+                if !carried.shadow_stacks {
+                    entry.ecx &= !CET_SS;
+                }
+                if !carried.indirect_branches {
+                    entry.edx &= !CET_IBT;
+                }
+            }
+            (7, 1) if !carried.shadow_stacks => entry.edx &= !CET_SSS,
+            _ => {}
+        }
+    }
+    let kept = entries.iter().any(|entry| {
+        (entry.function, entry.index) == (7, 0)
+            && (entry.ecx & CET_SS != 0 || entry.edx & CET_IBT != 0)
+    });
+    if !kept {
+        for entry in entries.iter_mut() {
+            if (entry.function, entry.index) == (0xd, 1) {
+                entry.ecx &= !XSS_CET;
+            }
+        }
+    }
+}
+
+/// Whether `entries`, a machine's CPUID, shows it shadow stacks.
+pub(super) fn shows_shadow_stacks(entries: &[kvm_cpuid_entry2]) -> bool {
+    entries
+        .iter()
+        .any(|entry| (entry.function, entry.index) == (7, 0) && entry.ecx & CET_SS != 0)
 }
 
 /// What processor `id` of `count` is shown of a host whose KVM supports
@@ -443,6 +490,57 @@ pub fn local_interrupts(vcpu: &VcpuFd) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A feature whose state this host does not carry in a machine's state
+    /// is not shown: shadow stacks without their pointer (a register of
+    /// KVM's own) or their MSRs, indirect-branch tracking without U_CET and
+    /// S_CET; and the CET states XSAVES keeps only while one of them is.
+    #[test]
+    fn a_feature_whose_state_is_not_carried_is_not_shown() {
+        let leaf = |function: u32, index: u32, ecx: u32, edx: u32| kvm_cpuid_entry2 {
+            function,
+            index,
+            ecx,
+            edx,
+            ..Default::default()
+        };
+        let offered = || {
+            vec![
+                leaf(7, 0, CET_SS | 1, CET_IBT | 2),
+                leaf(7, 1, 0, CET_SSS | 4),
+                leaf(0xd, 1, XSS_CET | 8, 0),
+            ]
+        };
+        let carried = |shadow_stacks: bool, indirect_branches: bool| super::super::state::Carried {
+            shadow_stacks,
+            indirect_branches,
+        };
+        let mut all = offered();
+        carried_only(&mut all, carried(true, true));
+        assert_eq!(all, offered(), "all carried, all shown");
+        assert!(shows_shadow_stacks(&all));
+
+        let mut without_pointer = offered();
+        carried_only(&mut without_pointer, carried(false, true));
+        assert_eq!(without_pointer[0].ecx, 1, "no shadow stacks");
+        assert_eq!(
+            without_pointer[0].edx,
+            CET_IBT | 2,
+            "indirect branches kept"
+        );
+        assert_eq!(without_pointer[1].edx, 4, "nor supervisor shadow stacks");
+        assert_eq!(
+            without_pointer[2].ecx,
+            XSS_CET | 8,
+            "CET states kept for IBT"
+        );
+        assert!(!shows_shadow_stacks(&without_pointer));
+
+        let mut neither = offered();
+        carried_only(&mut neither, carried(false, false));
+        assert_eq!((neither[0].ecx, neither[0].edx), (1, 2));
+        assert_eq!(neither[2].ecx, 8, "no CET state either");
+    }
 
     #[test]
     fn a_topology_field_is_wide_enough_for_every_processor() {

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -11,19 +12,32 @@ use prost_reflect::{
 };
 use serde_json::{Map, Number, Value};
 
+static DECODED: AtomicUsize = AtomicUsize::new(0);
+
 static POOL: LazyLock<DescriptorPool> = LazyLock::new(|| {
+    DECODED.fetch_add(1, Ordering::Relaxed);
     DescriptorPool::decode(include_bytes!(concat!(env!("OUT_DIR"), "/api.bin")).as_slice())
         .expect("the control API's descriptors are compiled into this crate")
 });
 
-/// Whether a method of the control API, named by its path, takes many messages and whether it answers many.
+/// How many times this process has decoded the control API's descriptors: once at most, and never for a call alone,
+/// since decoding them costs milliseconds that every call of a short-lived program would pay.
+#[doc(hidden)]
+pub fn decoded() -> usize {
+    DECODED.load(Ordering::Relaxed)
+}
+
+include!(concat!(env!("OUT_DIR"), "/streaming.rs"));
+
+/// Whether a method of the control API, named by its path, takes many messages and whether it answers many: from a
+/// table made at build time, so that choosing a call's bound decodes nothing.
 pub(crate) fn streaming(path: &str) -> Option<(bool, bool)> {
-    let (service, method) = path.strip_prefix('/')?.split_once('/')?;
-    let method = POOL
-        .get_service_by_name(service)?
-        .methods()
-        .find(|found| found.name() == method)?;
-    Some((method.is_client_streaming(), method.is_server_streaming()))
+    let at = STREAMING
+        .binary_search_by(|(found, ..)| (*found).cmp(path))
+        .ok()?;
+    STREAMING
+        .get(at)
+        .map(|&(_, many_sent, many_answered)| (many_sent, many_answered))
 }
 
 /// Every method of the control API: its path, whether it takes many messages and whether it answers many, in order.

@@ -7,6 +7,7 @@ static BUILT: &str = include_str!(concat!(env!("OUT_DIR"), "/built"));
 #[allow(dead_code)]
 mod abi;
 mod afresh;
+mod aside;
 mod channel;
 mod children;
 mod comeback;

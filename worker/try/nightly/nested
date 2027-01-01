@@ -47,9 +47,11 @@ FIGURES = (
 
 
 def console_program(stage, directory):
-    """DIRECTORY/vx-console: vx's console on the control host, its input passed on (vx_program reads none)."""
+    """DIRECTORY/vx-console: vx's console on the control host, its input passed on (vx_program reads none). Each
+    console has an ssh connection of its own, never the night's shared one: a client of a shared connection that
+    timeout ends leaves its console running on the control host, and the connection's master holding its output."""
     program = Path(directory) / "vx-console"
-    ssh_words = " ".join(shlex.quote(word) for word in nightly.SSH)
+    ssh_words = " ".join(shlex.quote(word) for word in nightly.ssh_alone())
     program.write_text(f"""#!/bin/bash
 exec {ssh_words} {shlex.quote(nightly.CONTROL)} "source ~/virtax-env && exec {shlex.quote(stage.vx_path)} $(printf '%q ' "$@")"
 """)

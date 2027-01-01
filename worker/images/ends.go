@@ -111,3 +111,31 @@ func (e *endNoting) Read(b []byte) (int, error) {
 	}
 	return n, err
 }
+
+// sayingCuts is a transport whose answers' bodies say an end before their
+// length as [cutShort]: the HTTP client's io.ErrUnexpectedEOF for a body
+// shorter than its Content-Length is a cut connection, which asking again
+// may mend. JSON the registry client parses from a body that came whole,
+// and that ends early, gives io.ErrUnexpectedEOF too, bare: the image's
+// own fault, which cannot get better. The cut still is io.ErrUnexpectedEOF
+// to errors.Is, so the registry client asks again as it would.
+type sayingCuts struct{ inner http.RoundTripper }
+
+func (s sayingCuts) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := s.inner.RoundTrip(request)
+	if err != nil || response == nil || response.Body == nil {
+		return response, err
+	}
+	response.Body = &cutSaying{ReadCloser: response.Body}
+	return response, err
+}
+
+type cutSaying struct{ io.ReadCloser }
+
+func (c *cutSaying) Read(b []byte) (int, error) {
+	n, err := c.ReadCloser.Read(b)
+	if err == io.ErrUnexpectedEOF {
+		return n, &cutShort{err}
+	}
+	return n, err
+}

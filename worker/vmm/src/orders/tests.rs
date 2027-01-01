@@ -576,7 +576,7 @@ async fn a_stop_or_start_in_the_instant_a_machine_ends_itself_waits_until_its_di
             .await
     });
     let paused = orders
-        .pause(Request::new(crate::proto::PauseRequest {}))
+        .pause(Request::new(crate::proto::PauseRequest::default()))
         .await
         .expect_err("a machine that is ending is not paused");
     assert!(
@@ -705,13 +705,13 @@ fn a_host_that_shows_less_than_the_machine_was_shown_refuses_it_naming_what_it_l
 }
 
 #[cfg(target_arch = "x86_64")]
-const SHOWN: &str = "leaf 0x7.0 Ecx 0x80, leaf 0x80000008.0 Ebx 0x100000";
+const SHOWN: &str = "leaf 0x7.0 Ecx 0x40, leaf 0x80000008.0 Ebx 0x100000";
 #[cfg(target_arch = "x86_64")]
 const MORE: &str = "leaf 0x7.0 Ecx 0xff, leaf 0x80000008.0 Ebx 0x300000";
 #[cfg(target_arch = "x86_64")]
 const LESS: &str = "leaf 0x80000008.0 Ebx 0x100000";
 #[cfg(target_arch = "x86_64")]
-const LACKS: &str = "leaf 0x7.0 Ecx 0x80 (bit 7)";
+const LACKS: &str = "leaf 0x7.0 Ecx 0x40 (bit 6)";
 #[cfg(target_arch = "aarch64")]
 const SHOWN: &str = "MIDR_EL1 0x411fd401, ID_AA64ISAR0_EL1 0x20";
 #[cfg(target_arch = "aarch64")]
@@ -965,6 +965,11 @@ fn a_machine_is_said_to_be_saved_in_the_version_with_its_hypervisor_once_one_was
         saved_in("leaf 0x1.0 Ecx 0x20", false),
         1,
         "shown VMX, never seen"
+    );
+    assert_eq!(
+        saved_in("leaf 0x7.0 Ecx 0x80", false),
+        3,
+        "shown shadow stacks, whose pointer its state may hold"
     );
     assert_eq!(saved_in("", true), 0, "built without processors yet");
 }
@@ -1289,4 +1294,94 @@ fn a_register_this_host_does_not_take_is_said_as_such_and_any_other_failure_cann
         )
         .is_some()
     );
+}
+
+/// Sets the taken machine's phase and whether its pause holds it still, and
+/// tells whoever watches the holding.
+fn phase_of(orders: &Orders, phase: Phase, still: bool) {
+    let mut holding = lock(&orders.shared.holding);
+    let Holding::Busy(held) = &mut *holding else {
+        panic!("the machine is taken");
+    };
+    held.phase = phase;
+    held.still = still;
+    held.run = 1;
+    orders.shared.publish(&holding);
+    orders.shared.still.notify_waiters();
+}
+
+/// A call asked while its machine is held still for a moment waits for the
+/// hold to end and goes on then, never refused for the paused phase; a
+/// machine paused otherwise refuses it at once, and one stopped while a call
+/// waits ends the call as a stopped machine does (control/inside).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_asked_while_its_machine_is_held_still_waits_for_the_resume() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let orders = Arc::new(orders_in(cache.path()));
+    orders
+        .take(Request::new(taking(&two.first, None, None)))
+        .await
+        .expect("taken");
+
+    phase_of(&orders, Phase::Paused, false);
+    let refused = orders
+        .callable(crate::call::Kind::Calls)
+        .await
+        .expect_err("a machine paused, not held still, refuses a call");
+    assert_eq!(refused.details(), wrong_phase(Phase::Paused).details());
+
+    phase_of(&orders, Phase::Paused, true);
+    let asking = Arc::clone(&orders);
+    let asked = tokio::spawn(async move { asking.callable(crate::call::Kind::Calls).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !asked.is_finished(),
+        "a call into a machine held still is refused, not waited for"
+    );
+    // Resumed: the call goes on to what a running machine is checked for.
+    // This one has no processors to call into, so it is refused for that,
+    // and never for the paused phase.
+    phase_of(&orders, Phase::Running, false);
+    let after = tokio::time::timeout(Duration::from_secs(5), asked)
+        .await
+        .expect("the call goes on once the hold ends")
+        .expect("its task");
+    let Err(after) = after else {
+        panic!("a machine with no processors is called into");
+    };
+    assert_eq!(after.details(), wrong_phase(Phase::Running).details());
+
+    // A hold that leaves its machine paused lets go of its moment: what
+    // waited on it is answered as a paused machine answers, at once.
+    phase_of(&orders, Phase::Paused, true);
+    let asking = Arc::clone(&orders);
+    let asked = tokio::spawn(async move { asking.callable(crate::call::Kind::Calls).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    orders
+        .pause(Request::new(crate::proto::PauseRequest { still: false }))
+        .await
+        .expect("the hold lets go of its moment");
+    let let_go = tokio::time::timeout(Duration::from_secs(5), asked)
+        .await
+        .expect("a call waiting on a hold that stays paused is answered at once")
+        .expect("its task");
+    let Err(let_go) = let_go else {
+        panic!("a paused machine is called into");
+    };
+    assert_eq!(let_go.details(), wrong_phase(Phase::Paused).details());
+
+    phase_of(&orders, Phase::Paused, true);
+    let asking = Arc::clone(&orders);
+    let asked = tokio::spawn(async move { asking.callable(crate::call::Kind::Calls).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    phase_of(&orders, Phase::Stopped, false);
+    let ended = tokio::time::timeout(Duration::from_secs(5), asked)
+        .await
+        .expect("a call waiting on a machine stopped while held still ends with it")
+        .expect("its task");
+    let Err(ended) = ended else {
+        panic!("a stopped machine is called into");
+    };
+    assert_eq!(ended.details(), wrong_phase(Phase::Stopped).details());
 }

@@ -102,6 +102,13 @@ impl Shown {
         false
     }
 
+    /// An arm64 machine's state needs no newer version for a shadow stack:
+    /// every register KVM names, a guarded control stack's pointer among them
+    /// where it is shown one, is in every arm64 state, read by every build.
+    pub fn shows_shadow_stacks(&self) -> bool {
+        false
+    }
+
     /// Each thing this shows that `host` cannot, named so that a person can
     /// look it up; empty when `host` can show all of it.
     pub fn lacks(&self, host: &Self) -> Vec<String> {

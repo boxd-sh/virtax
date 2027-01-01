@@ -66,6 +66,53 @@ fn both_slots_placed_and_all_pushed(source: &Arc<Engine>) {
     }
 }
 
+/// Waits until a layer written over and over holds only the segment its
+/// newest write lies in: every one below given back. On a loaded host a
+/// checkpoint, or its copy into the other slot, may still be under way once
+/// everything is pushed, and what it gives back would come later, after a
+/// test holds checkpoints and writes on: room from outside a loan.
+fn the_rest_given_back(source: &Arc<Engine>) {
+    let mut moving = Moving::traced(source, "v-0");
+    loop {
+        let now = stats(source, "v-0");
+        let newest = now.live.keys().next().copied().unwrap_or_default();
+        if now.live.len() == 1 && (0..newest).all(|segment| now.given_back.contains(&segment)) {
+            return;
+        }
+        moving.goes_on("all but the newest write's segment given back", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits until the record holds no more places for `layer` than the layer
+/// holds itself: its log's and its checkpoints' slots'. A layer counts a
+/// segment given back in its stats before it tells the record, so a fill of
+/// the pool in between leaves the place outside it, and the tell then frees
+/// it above the reserve: room from outside for whatever waits next.
+fn given_back_in_the_record(place: &Place, source: &Arc<Engine>, layer: &str) {
+    let name = AnyLayer::Disk(LayerName::from(layer));
+    let mut moving = Moving::traced(source, layer);
+    loop {
+        let now = stats(source, layer);
+        let holds =
+            source.log_places(&LayerName::from(layer)).len() as u64 + now.checkpoint_segments;
+        let recorded = place
+            .record
+            .state
+            .lock()
+            .expect("record")
+            .segments
+            .iter()
+            .filter(|segment| segment.layer() == Some(&name))
+            .count() as u64;
+        if recorded <= holds {
+            return;
+        }
+        moving.goes_on("every place given back told to the record", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Another layer takes every free segment but `leave`: room that never
 /// comes back from outside.
 fn fill_to(place: &Place, leave: usize) {
@@ -1899,6 +1946,8 @@ fn a_tail_the_map_mostly_no_longer_reaches_is_lent() {
     disk.flush().expect("a flush");
     settle(&source);
     both_slots_placed_and_all_pushed(&source);
+    the_rest_given_back(&source);
+    given_back_in_the_record(&place, &source, "v-0");
     source.hold_checkpoints(true);
     // The tail: four segments more, the push held in the first of them.
     held.hold();
@@ -1909,20 +1958,25 @@ fn a_tail_the_map_mostly_no_longer_reaches_is_lent() {
     fill_to(&place, KEPT);
     source.hold_checkpoints(false);
     held.let_go();
-    let since = Instant::now();
+    let mut moving = Moving::traced(&source, "v-0");
     loop {
         let now = stats(&source, "v-0");
         if now.borrowed > 0 {
             break;
         }
-        assert!(
-            since.elapsed() < Duration::from_secs(30),
-            "a tail the map mostly no longer reaches is lent: {now:?}"
-        );
+        moving.goes_on("a tail the map mostly no longer reaches is lent", &now);
         fill_to(&place, KEPT);
         thread::sleep(Duration::from_millis(20));
     }
-    let now = repaid(&source, "v-0");
+    let mut moving = Moving::traced(&source, "v-0");
+    let now = loop {
+        let now = stats(&source, "v-0");
+        if now.owed == 0 && now.pushed >= now.end {
+            break now;
+        }
+        moving.goes_on("the loan repaid and everything pushed", &now);
+        thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(now.pushed, now.end, "everything written is pushed: {now:?}");
     assert_eq!(now.owed, 0, "and all it borrowed given back: {now:?}");
     assert!(reserve_whole(&place), "the reserve is whole again: {now:?}");
@@ -1959,6 +2013,8 @@ fn the_segment_a_lent_tail_ends_in_is_not_counted_on() {
     disk.flush().expect("a flush");
     settle(&source);
     both_slots_placed_and_all_pushed(&source);
+    the_rest_given_back(&source);
+    given_back_in_the_record(&place, &source, "v-0");
     source.hold_checkpoints(true);
     held.hold();
     for round in 0..4u64 {
@@ -1970,16 +2026,13 @@ fn the_segment_a_lent_tail_ends_in_is_not_counted_on() {
     fill_to(&place, KEPT);
     source.hold_checkpoints(false);
     held.let_go();
-    let since = Instant::now();
+    let mut moving = Moving::traced(&source, "v-0");
     loop {
         let now = stats(&source, "v-0");
         if now.borrowed > 0 {
             break;
         }
-        assert!(
-            since.elapsed() < Duration::from_secs(30),
-            "the tail is lent: {now:?}"
-        );
+        moving.goes_on("the tail is lent", &now);
         fill_to(&place, KEPT);
         thread::sleep(Duration::from_millis(20));
     }
@@ -2009,7 +2062,15 @@ fn the_segment_a_lent_tail_ends_in_is_not_counted_on() {
     // A write into the segment the log ends in: reached again.
     model.write(&disk, 4 * MIB, &pattern(77, MIB as usize));
     disk.flush().expect("a flush");
-    let now = repaid(&source, "v-0");
+    let mut moving = Moving::traced(&source, "v-0");
+    let now = loop {
+        let now = stats(&source, "v-0");
+        if now.owed == 0 && now.pushed >= now.end {
+            break now;
+        }
+        moving.goes_on("the loan repaid and everything pushed", &now);
+        thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(now.pushed, now.end, "everything written is pushed: {now:?}");
     assert_eq!(now.owed, 0, "and all it borrowed given back: {now:?}");
     assert!(reserve_whole(&place), "the reserve is whole again: {now:?}");
@@ -3139,6 +3200,7 @@ fn unwritten_slots(
             moving.goes_on("segment 1 given back", &now);
             thread::sleep(Duration::from_millis(5));
         }
+        given_back_in_the_record(&place, &source, "v-0");
         fill_to(&place, KEPT);
     } else {
         // The end segment's pieces with the cluster's answers held, the look
@@ -4487,7 +4549,9 @@ fn a_write_waiting_behind_the_longest_backoff_goes_on_once_its_layer_gives_back(
     let (next, _) = stats(&source, "v-0").room_asked;
     let due = std::time::SystemTime::now() + next;
     source.hold_give_back(false);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // Waited for as long as a loaded host takes to trace them: what is
+    // timed is between the two traces, below.
+    let deadline = Instant::now() + Duration::from_secs(60);
     let name = LayerName::from("v-0");
     // The trace's own times. What the rule says is the ask: made right
     // after the give-back, not at the backoff's next step. The write goes on
@@ -5435,7 +5499,15 @@ fn a_write_waiting_for_room_whose_session_ends_is_not_written_and_others_wait_on
                 .expect("a write of no session");
         })
     };
-    thread::sleep(Duration::from_millis(300));
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.waiters >= 2 {
+            break;
+        }
+        moving.goes_on("the write of no session waits too", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
     assert!(
         !ending.is_finished() && !going_on.is_finished(),
         "both writes wait"
@@ -5445,8 +5517,8 @@ fn a_write_waiting_for_room_whose_session_ends_is_not_written_and_others_wait_on
     let since = Instant::now();
     while !ending.is_finished() {
         assert!(
-            since.elapsed() < Duration::from_secs(1),
-            "the write whose session ended waits no more"
+            since.elapsed() < Duration::from_secs(60),
+            "the write whose session ended waits no more, within a minute"
         );
         thread::sleep(Duration::from_millis(5));
     }
@@ -5584,7 +5656,9 @@ fn a_write_waiting_for_room_asks_at_once_when_another_layer_gives_room_back() {
     let (next, _) = stats(&source, "v-0").room_asked;
     let due = std::time::SystemTime::now() + next;
     source.hold_give_back(false);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // Waited for as long as a loaded host takes to trace them: what is
+    // timed is between the two traces, below.
+    let deadline = Instant::now() + Duration::from_secs(60);
     let (given_back, asked) = loop {
         let theirs = source.traced(&LayerName::from("w-0"));
         let given = theirs

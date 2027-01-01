@@ -80,4 +80,20 @@ for (let tries = 0; tries < 10; tries += 1) {
 }
 await client.close();
 server.forceShutdown();
+
+// A closed client holds nothing open, in node: each process ends within two seconds of its client's close, and holds
+// no connection still being made (see closed.test.ts for bun).
+const { afterClose, modes } = await import("./closed/closed.mjs");
+const closed = await afterClose(process.execPath);
+for (const mode of modes) {
+  assert.equal(closed[mode]?.code, 0, `${mode}: ${JSON.stringify(closed[mode])}`);
+  assert.ok(closed[mode].after < 2_000, `${mode} went on ${closed[mode].after} ms after close`);
+}
+assert.ok(closed["proxied"].answered && closed["proxied"].proxied > 0, `behind a proxy: ${JSON.stringify(closed["proxied"])}`);
+// An address that refuses at once is asked at most once a slice, directly and through a proxy (see closed.test.ts).
+const { asked } = await import("./closed/asked.mjs");
+const paced = await asked(process.execPath);
+assert.ok(paced.direct > 0 && paced.direct <= 4, `asked directly ${paced.direct} times in ${paced.within} ms`);
+assert.ok(paced.proxied > 0 && paced.proxied <= 4, `asked through the proxy ${paced.proxied} times in ${paced.within} ms`);
+assert.ok(paced.directBusy < 1_000 && paced.proxiedBusy < 1_000, `busy ${paced.directBusy} and ${paced.proxiedBusy} ms`);
 console.log("node: ok");

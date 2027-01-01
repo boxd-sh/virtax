@@ -120,9 +120,12 @@ func (s *stalled) Error() string { return s.what }
 
 // passing says whether err may go another way when asked again: a
 // registry's or a server's too many requests, request timeout or error of
-// its own (a 5xx), a timeout, a stall, a connection cut or refused, or a
-// layer's download cut short (see [wire]). No such repository or tag, not
-// allowed, and an image for another architecture cannot get better.
+// its own (a 5xx), a timeout, a stall, a connection cut or refused, one the
+// server ended before it answered (reset or closed in order), a name server
+// that could not find out now, a manifest's body or a layer's download cut
+// short (see [wire]). No such repository or tag, not allowed, a name that
+// does not exist, a certificate not trusted and an image for another
+// architecture cannot get better.
 func passing(err error) bool {
 	var registry *transport.Error
 	if errors.As(err, &registry) {
@@ -145,6 +148,20 @@ func passing(err error) bool {
 		return true
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	// The client's own error around the end of its connection, before or
+	// while it read the answer's head: the server closed it in order. An
+	// end of a body read after the answer is no such error, and is passing
+	// only as [cutShort] or [cutLayer] say.
+	var asked *neturl.Error
+	if errors.As(err, &asked) && (errors.Is(asked.Err, io.EOF) || errors.Is(asked.Err, io.ErrUnexpectedEOF)) {
+		return true
+	}
+	// A name server that could not find out now (SERVFAIL, or one that does
+	// not answer), as against one that says the name does not exist.
+	var lookup *net.DNSError
+	if errors.As(err, &lookup) && lookup.IsTemporary && !lookup.IsNotFound {
 		return true
 	}
 	for _, errno := range []syscall.Errno{syscall.ECONNRESET, syscall.ECONNREFUSED, syscall.ECONNABORTED, syscall.EPIPE, syscall.ETIMEDOUT, syscall.EHOSTUNREACH, syscall.ENETUNREACH} {
@@ -269,7 +286,7 @@ func fetch(ctx context.Context, reference name.Reference, username, password str
 func asking(ctx context.Context, reference name.Reference, username, password string, r *reach) []remote.Option {
 	return []remote.Option{
 		remote.WithContext(ctx),
-		remote.WithTransport(keptFor(notingEnds{notingRetryAfter{r.transport()}}, reference, username != "" || password != "", r.anyTokenHost)),
+		remote.WithTransport(keptFor(notingEnds{notingRetryAfter{sayingCuts{r.transport()}}}, reference, username != "" || password != "", r.anyTokenHost)),
 		remote.WithAuth(authenticator(username, password)),
 	}
 }

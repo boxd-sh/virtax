@@ -16,7 +16,8 @@ function sequence(bytes: Uint8Array, at: number): number {
   return 0;
 }
 
-const decoder = new TextDecoder();
+// Each character as its bytes say it: a byte-order mark is one like any other, shown and read back wherever it stands.
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 const encoder = new TextEncoder();
 
 export function shown(path: Path | Uint8Array): string {

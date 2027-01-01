@@ -544,6 +544,10 @@ pub struct LayerStore {
     have_file: Mutex<Option<File>>,
     fetching: Mutex<HashMap<u64, Arc<Fetch>>>,
     fetched: Condvar,
+    /// For a test: how many reads joined a fetch another began, counted
+    /// as each joins, before it waits for the fetch.
+    #[cfg(feature = "testing")]
+    joined: AtomicU64,
     /// Set while a drop lets go of local copies: a chunk that comes whole is
     /// handed to its readers and not kept.
     dropping: std::sync::atomic::AtomicBool,
@@ -898,6 +902,13 @@ pub fn link_into_record(root: &Path, name: &str) -> io::Result<bool> {
 }
 
 impl LayerStore {
+    /// For a test: how many reads of this store joined a fetch another
+    /// began, each counted as it joined.
+    #[cfg(feature = "testing")]
+    pub fn joined(&self) -> u64 {
+        self.joined.load(Ordering::Acquire)
+    }
+
     pub fn open(
         root: &Path,
         name: &str,
@@ -1012,6 +1023,8 @@ impl LayerStore {
             have_file: Mutex::new(None),
             fetching: Mutex::new(HashMap::new()),
             fetched: Condvar::new(),
+            #[cfg(feature = "testing")]
+            joined: AtomicU64::new(0),
             dropping: std::sync::atomic::AtomicBool::new(false),
             closed: std::sync::atomic::AtomicBool::new(false),
             sync_failed: std::sync::atomic::AtomicBool::new(false),
@@ -2122,6 +2135,10 @@ impl LayerStore {
             true => Came::Fetched(asked.elapsed()),
             false => Came::Joined,
         };
+        #[cfg(feature = "testing")]
+        if !started {
+            self.joined.fetch_add(1, Ordering::AcqRel);
+        }
         if let Some(whole) = fetch.whole.get() {
             whole.copy(within, into);
             return Ok(came);

@@ -36,8 +36,8 @@
 #   says what its runner holds before it builds, and on main refuses one that
 #   holds a build's output (release/fresh-runner): a check of what is
 #   visible, not a proof the runner is fresh;
-# - each read token is written to a file in the step right before its one
-#   user, which reads and removes it, and the job fails if the file is left.
+# - no read token is in this workflow: boxd-sh's Go modules are public, and
+#   the builds fetch them with no credentials.
 name: Release
 
 on:
@@ -166,9 +166,8 @@ jobs:
     timeout-minutes: 150
     permissions:
       contents: read
-    # The read token of boxd-sh's Go modules may be a repository secret or a
-    # secret of the environment release-build: a job in an environment reads
-    # that environment's secrets first and the repository's otherwise.
+    # The job reads no secret of the environment release-build, nor of the
+    # repository.
     environment: release-build
     steps:
       # release/build fetches the commit of the release before from origin,
@@ -189,29 +188,12 @@ jobs:
             release/fresh-runner
           fi
 
-      # Everything but the Go modules: their read token is not here while
-      # rustup's, bun's and apt's scripts run.
+      # Everything but the Go modules, which the step after fetches alone.
       - name: Install build toolchain
         run: ./setup --without-go-modules
 
-      - name: Keep the read token for boxd-sh's Go modules
-        env:
-          MODULES_TOKEN: ${{ secrets.BOXD_SH_READ_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "$MODULES_TOKEN" ]; then
-            echo "::error::the secret BOXD_SH_READ_TOKEN is not set: the build fetches boxd-sh's private Go modules with it" >&2
-            exit 1
-          fi
-          umask 077
-          mkdir -p "$RUNNER_TEMP/read"
-          printf '%s' "$MODULES_TOKEN" >"$RUNNER_TEMP/read/modules"
-          echo "VIRTAX_MODULES_TOKEN_FILE=$RUNNER_TEMP/read/modules" >> "$GITHUB_ENV"
-
       - name: Fetch the Go modules
-        run: |
-          ./setup --go-modules
-          [ ! -e "$VIRTAX_MODULES_TOKEN_FILE" ] || { rm -f "$VIRTAX_MODULES_TOKEN_FILE"; echo "::error::./setup --go-modules left the read token's file behind" >&2; exit 1; }
+        run: ./setup --go-modules
 
       # Sticky disks keep the whole target directory between runs (the
       # workspace's crates, and release/build's guest kernel and firmware), and
@@ -291,9 +273,8 @@ jobs:
     timeout-minutes: 150
     permissions:
       contents: read
-    # The read token of boxd-sh's Go modules may be a repository secret or a
-    # secret of the environment release-build: a job in an environment reads
-    # that environment's secrets first and the repository's otherwise.
+    # The job reads no secret of the environment release-build, nor of the
+    # repository.
     environment: release-build
     steps:
       # release/build fetches the commit of the release before from origin,
@@ -314,31 +295,14 @@ jobs:
             release/fresh-runner
           fi
 
-      # Everything but the Go modules: their read token is not here while
-      # rustup's, bun's and apt's scripts run.
+      # Everything but the Go modules, which the step after fetches alone.
       # What a release's build needs alone: none of the check's emulators
       # and test tools, nothing of another architecture.
       - name: Install build toolchain
         run: ./setup --release --without-go-modules
 
-      - name: Keep the read token for boxd-sh's Go modules
-        env:
-          MODULES_TOKEN: ${{ secrets.BOXD_SH_READ_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "$MODULES_TOKEN" ]; then
-            echo "::error::the secret BOXD_SH_READ_TOKEN is not set: the build fetches boxd-sh's private Go modules with it" >&2
-            exit 1
-          fi
-          umask 077
-          mkdir -p "$RUNNER_TEMP/read"
-          printf '%s' "$MODULES_TOKEN" >"$RUNNER_TEMP/read/modules"
-          echo "VIRTAX_MODULES_TOKEN_FILE=$RUNNER_TEMP/read/modules" >> "$GITHUB_ENV"
-
       - name: Fetch the Go modules
-        run: |
-          ./setup --go-modules
-          [ ! -e "$VIRTAX_MODULES_TOKEN_FILE" ] || { rm -f "$VIRTAX_MODULES_TOKEN_FILE"; echo "::error::./setup --go-modules left the read token's file behind" >&2; exit 1; }
+        run: ./setup --go-modules
 
       # Sticky disks keep the whole target directory between runs (the
       # workspace's crates, and release/build's guest kernel and firmware), and

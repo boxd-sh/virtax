@@ -293,14 +293,21 @@ TIMED_OUT = object()
 Item = TypeVar("Item")
 
 
+_OVER = object()
+"""Put back in a Pending's queue by whoever took the stream's end or failure, for any other reader waiting on it."""
+
+
 class Pending(Generic[Item]):
     """The next item of a stream, waited for at most a while: a thread of its own reads the stream, and an item that
-    has not come yet is there for the next wait."""
+    has not come yet is there for the next wait. Once the stream has given its end or its failure, every read after
+    it ends at once, as the asyncio client's does: the end reaches each reader, and none is left waiting on a queue
+    that nothing fills any more."""
 
     def __init__(self, items: Iterator[Item]) -> None:
         self._items = items
-        self._read: queue.Queue[tuple[bool, Item | None] | BaseException] = queue.Queue()
+        self._read: queue.Queue[tuple[bool, Item | None] | BaseException | object] = queue.Queue()
         self._reader: threading.Thread | None = None
+        self._over = False
 
     def _reading(self) -> None:
         try:
@@ -311,6 +318,8 @@ class Pending(Generic[Item]):
             self._read.put(failed)
 
     def next(self, within: float | None) -> Item | object:
+        if self._over:
+            raise StopIteration
         if self._reader is None:
             self._reader = threading.Thread(target=self._reading, daemon=True)
             self._reader.start()
@@ -318,10 +327,17 @@ class Pending(Generic[Item]):
             got = self._read.get(timeout=within)
         except queue.Empty:
             return TIMED_OUT
+        if got is _OVER:
+            self._read.put(_OVER)
+            raise StopIteration
         if isinstance(got, BaseException):
+            self._over = True
+            self._read.put(_OVER)
             raise got
-        more, item = got
+        more, item = cast(tuple[bool, Item | None], got)
         if not more:
+            self._over = True
+            self._read.put(_OVER)
             raise StopIteration
         return item
 

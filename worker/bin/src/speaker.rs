@@ -89,14 +89,27 @@ pub struct Said {
     pub networks: Vec<virtax_cluster::proto::NetworkSeen>,
 }
 
+/// Whether the worker's kernel took the programs for nets of connected
+/// networks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Carrying {
+    /// It did: the worker carries nets of connected networks too.
+    Connected,
+    /// It refused them: the worker carries the cluster's own nets alone.
+    OwnAlone,
+}
+
 /// What the worker reports of its host's endpoint: what the speaker said
 /// last, its links in the configuration's order, or, while it does not
 /// answer, the endpoint as configured with no session up and no numbers,
 /// never what it said before. A speaker that names no endpoint has none
-/// reported.
+/// reported. A worker that carries the cluster's own nets alone reports no
+/// session up on any link, whatever the speaker says, so that no machine of
+/// a connected network is placed on it.
 pub fn reported(
     said: Option<&Said>,
     configured: &virtax_cluster::configuration::Endpoint,
+    carrying: Carrying,
 ) -> (
     Option<virtax_cluster::proto::EndpointSeen>,
     Vec<virtax_cluster::proto::NetworkSeen>,
@@ -107,15 +120,25 @@ pub fn reported(
             .iter()
             .map(virtax_cluster::configuration::Link::as_str)
     };
-    match said {
-        Some(said) => (
+    match (said, carrying) {
+        (Some(said), Carrying::OwnAlone) => (
+            said.endpoint.clone().map(|mut endpoint| {
+                in_order(&mut endpoint.links, order());
+                for link in &mut endpoint.links {
+                    link.up = false;
+                }
+                endpoint
+            }),
+            said.networks.clone(),
+        ),
+        (Some(said), Carrying::Connected) => (
             said.endpoint.clone().map(|mut endpoint| {
                 in_order(&mut endpoint.links, order());
                 endpoint
             }),
             said.networks.clone(),
         ),
-        None => (
+        (None, _) => (
             Some(unanswered(
                 configured.number.get(),
                 configured.address,

@@ -1,0 +1,127 @@
+#!/bin/bash
+# worker/try/tap-roots whole, against stand-ins made here, so that nothing reaches a cluster or a host: vx answers
+# as a cluster's vx does (the answer on stdout as JSON), a machine's command runs here (iperf3 a stand-in that gives
+# iperf3's JSON, nc a stand-in that answers), and ssh answers a worker's taps, its roots and its counters from the
+# case's files, keeping every `tc qdisc replace` it is asked.
+#
+# Cases, each with what tap-roots must end with:
+#   pass       three machines, each a new tap: every run has its line and figures (the programs' drops of both
+#              workers' log lines summed), every root was put on each of the three taps in each round; then two
+#              spare machines, each root on both their taps in each of three turns, the memory said by root with
+#              mq's children; each of the five taps' root put back as found (mq) at the end, and everything removed
+#   untapped   no tap is new once the server runs: it stops, names the machine, puts nothing on any tap, and
+#              removes what it made
+#
+# usage: tap-roots-test [CASE...]        prints one line per case, then PASS or FAIL
+set -uo pipefail
+tool=$(cd "$(dirname "$0")" && pwd)
+here=$(mktemp -d)
+trap '[ "${ROOTS_TEST_KEEP:-0}" = 1 ] && echo "kept: $here" || rm -rf "$here"' EXIT
+bin=$here/bin
+mkdir -p "$bin"
+
+cat >"$bin/vx" <<'EOF'
+#!/bin/bash
+[ "$1" = --json ] && shift
+log() { echo "$*" >>"$STAND/vx.log"; }
+case "$1 $2" in
+"machine list") echo '{"machines":[]}' ;;
+"network create") log "made network net_1"; echo '{"id":"net_1"}' ;;
+"disk from-image") log "made disk dsk_base"; echo '{"id":"dsk_base"}' ;;
+"disk wait") ;;
+"disk copy") name=$4; log "made disk dsk_${name%-disk}"; echo "{\"id\":\"dsk_${name%-disk}\"}" ;;
+"machine create")
+    name=$4 on=
+    for ((i = 1; i <= $#; i++)); do [ "${!i}" = --on ] && { j=$((i + 1)); on=${!j}; }; done
+    log "made machine mch_$name"
+    [ -e "$STAND/untapped" ] || echo "vx${name#tr-}0" >>"$STAND/taps.$on"
+    echo "{\"id\":\"mch_$name\"}" ;;
+"machine get") echo "{\"shape\":{\"devices\":[{\"kind\":\"net\",\"address\":\"10.64.0.$((RANDOM % 200 + 2))\"}]}}" ;;
+"machine exec")
+    shift 2
+    while [ "$1" != -- ]; do shift; done
+    shift
+    exec "$@" ;;
+"machine stop") ;;
+"machine remove") log "removed machine $3" ;;
+"disk remove") log "removed disk $3" ;;
+"network remove") log "removed network $3" ;;
+*) echo "the stand-in vx does not know: $*" >&2; exit 1 ;;
+esac
+EOF
+
+cat >"$bin/ssh" <<'EOF'
+#!/bin/bash
+while [ "$1" = -o ]; do shift 2; done
+host=$1
+shift
+command="$*"
+case "$command" in
+*"sudo -n true"*) exit 0 ;;
+*"dropped packets since the last look"*)
+    echo "2026-12-31T17:00:00.000000Z  INFO worker: the packet programs dropped packets since the last look drops=spoofed=2 not-ipv4=1" ;;
+*"stat -c %s"*) echo 0 ;;
+*default_qdisc*) echo fq_codel ;;
+*tun_flags*) cat "$STAND/taps.$host" 2>/dev/null; exit 0 ;;
+*"tc qdisc replace"*) echo "$host ${command#*tc qdisc replace }" >>"$STAND/tc.log"; exit 0 ;;
+*"tc qdisc show dev"*root*) echo "qdisc mq 0: root" ;;
+*"tc qdisc show dev"*) printf 'qdisc mq 0: root\nqdisc fq_codel 0: parent :2 limit 10240p\nqdisc fq_codel 0: parent :1 limit 10240p\n' ;;
+*tx_dropped*) for t in ${command#*for t in }; do [ "$t" = ";" ] && break; case $t in vx*) echo "0 0 0 0" ;; esac; done; echo "0 0 0 7" ;;
+*SUnreclaim*) echo 123456 ;;
+*) echo "the stand-in ssh does not know: $command" >&2; exit 1 ;;
+esac
+EOF
+
+cat >"$bin/iperf3" <<'EOF'
+#!/bin/bash
+echo '{"end":{"sum_received":{"bits_per_second":9400000000}}}'
+EOF
+
+cat >"$bin/nc" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+chmod +x "$bin"/*
+
+failed=0
+run_case() {
+    local case=$1 stand=$here/$1 status
+    mkdir -p "$stand"
+    [ "$case" = untapped ] && touch "$stand/untapped"
+    PATH=$bin:$PATH STAND=$stand ROOTS_IMAGE=stand-in ROOTS_ROUNDS=1 ROOTS_SECONDS=1 ROOTS_FLOWS=1 ROOTS_SETTLE=0 ROOTS_SPARES=2 \
+        "$tool/tap-roots" w0 w1 "$stand/out" >"$stand/said" 2>&1
+    status=$?
+    local made removed
+    made=$(grep -c '^made' "$stand/vx.log" 2>/dev/null)
+    removed=$(grep -c '^removed' "$stand/vx.log" 2>/dev/null)
+    case $case in
+    pass)
+        local runs puts back spared memory children
+        runs=$(awk -F '\t' 'NR > 1 && $7 == 9400 && $16 == 6' "$stand/out/runs.tsv" 2>/dev/null | wc -l)
+        puts=$(grep -cE 'root (pfifo limit 1000|noqueue)$' "$stand/tc.log" 2>/dev/null)
+        spared=$(grep -cE 'root (mq|pfifo limit 1000|noqueue) \|\| exit 1; done$' "$stand/tc.log" 2>/dev/null)
+        back=$(tail -5 "$stand/tc.log" 2>/dev/null | grep -c 'root mq$')
+        memory=$(grep -cE '^[123]	(mq|pfifo|noqueue)	123456$' "$stand/out/memory-spares.tsv" 2>/dev/null)
+        children=$(grep -c "mq's children on a spare tap: fq_codel x2" "$stand/said")
+        if [ $status = 0 ] && [ "$runs" = 24 ] && [ "$puts" = 6 ] && [ "$spared" = 9 ] && [ "$back" = 5 ] && [ "$memory" = 9 ] &&
+            [ "$children" = 1 ] && [ "$made" = 12 ] && [ "$removed" = 12 ] && [ "$(grep -c . "$stand/out/summary.tsv")" = 25 ]; then
+            echo "pass: ok (24 runs with the programs' drops, each root on each tap, 9 turns on the spares, the five put back, 12 made and removed)"
+        else
+            echo "pass: FAILED: status $status, runs $runs, puts $puts, spared $spared, back $back, memory $memory, children $children, made $made, removed $removed; $(tail -3 "$stand/said" | tr '\n' ' ')"
+            failed=1
+        fi ;;
+    untapped)
+        if [ $status = 1 ] && grep -q "tr-s: not one new tap" "$stand/said" && [ ! -s "$stand/tc.log" ] && [ "$made" = "$removed" ]; then
+            echo "untapped: ok (stopped naming tr-s, no root touched, $made made and removed)"
+        else
+            echo "untapped: FAILED: status $status, tc $(wc -l <"$stand/tc.log" 2>/dev/null), made $made, removed $removed; $(tail -3 "$stand/said" | tr '\n' ' ')"
+            failed=1
+        fi ;;
+    esac
+}
+
+for case in "${@:-pass untapped}"; do
+    for one in $case; do run_case "$one"; done
+done
+[ $failed = 0 ] && echo PASS || echo FAIL
+[ $failed = 0 ]
