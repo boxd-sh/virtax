@@ -179,12 +179,15 @@ async fn root<A: Message + Default>(
 /// told to use it, and the next library is asked which it is until it
 /// answers. The machine runs on and nothing in it is ended. Calls into it
 /// wait from `checking` on, until the library was found the same or the
-/// next has answered. Says whether the library was replaced.
+/// next has answered. Says whether the library was replaced; the replace is
+/// said at debug alone where the machine's boot was `counted`, a restart the
+/// rule for restarts only counts.
 pub async fn ensure(
     machine: &MachineId,
     orders: &mut Orders,
     library: &Library,
     checking: Checking,
+    counted: bool,
 ) -> anyhow::Result<bool> {
     let which: init::WhichAnswer = root(orders, WHICH, init::WhichRequest {}).await?;
     if which.library == library.name {
@@ -217,7 +220,14 @@ pub async fn ensure(
     )
     .await?;
     answered_by(orders, &replaced.library).await?;
-    tracing::info!(%machine, from = which.library, to = replaced.library, "the machine's init uses this worker's library now");
+    match counted {
+        true => {
+            tracing::debug!(%machine, from = which.library, to = replaced.library, "the machine's init uses this worker's library now")
+        }
+        false => {
+            tracing::info!(%machine, from = which.library, to = replaced.library, "the machine's init uses this worker's library now")
+        }
+    }
     drop(checking);
     Ok(true)
 }

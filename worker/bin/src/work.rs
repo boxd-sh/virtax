@@ -821,6 +821,9 @@ struct Running {
     /// from then, as init forgets the ends of another machine whose point
     /// this one was made from only as it hears this machine's Begin.
     told_begin: Arc<AtomicBool>,
+    /// Whether the run began by a restart only counted (the rule for
+    /// restarts): what its begin says is said at debug alone.
+    counted: bool,
     /// How many times the machine's init library was replaced: an init that
     /// did not know how the command ended is asked again once it is.
     replaced: Arc<std::sync::atomic::AtomicU64>,
@@ -2716,6 +2719,7 @@ fn found_running(
         given: Given::default(),
         after: After::default(),
         library_checked: Arc::default(),
+        counted: false,
         outlived: true,
         ends: None,
         told_begin: Arc::default(),
@@ -10038,11 +10042,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 say_reset(id, &reset);
                 if boots != running.boots {
                     let restarted = boots.saturating_sub(running.boots).max(1);
-                    said_restarted(
-                        id,
-                        boots,
-                        running.restarts.seen(std::time::Instant::now(), restarted),
-                    );
+                    let said = running.restarts.seen(std::time::Instant::now(), restarted);
+                    said_restarted(id, boots, said);
+                    running.counted = !said.each();
                     running.boots = boots;
                     running.telling = None;
                     running.begun = Arc::new(AtomicBool::new(false));
@@ -11322,6 +11324,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .map(|_| crate::services::library::Checking::begin(&running.socket));
         let socket = running.socket.clone();
         let library_checked = Arc::clone(&running.library_checked);
+        let counted = running.counted;
         let replaced = Arc::clone(&running.replaced);
         let begun = Arc::clone(&running.begun);
         let told_begin = Arc::clone(&running.told_begin);
@@ -11375,6 +11378,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         checking,
                         &replaced,
                         &library_checked,
+                        counted,
                     )
                     .await;
                 }
@@ -11401,6 +11405,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         crate::services::library::Checking::begin(&socket),
                         &replaced,
                         &library_checked,
+                        counted,
                     )
                     .await;
                 }
@@ -12733,6 +12738,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             )),
             after: After::default(),
             library_checked: Arc::default(),
+            counted: false,
             outlived: false,
             ends: None,
             told_begin: Arc::default(),
@@ -12877,6 +12883,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 )),
                 after: After::default(),
                 library_checked: Arc::default(),
+                counted: false,
                 outlived: false,
                 ends: None,
                 told_begin: Arc::default(),
@@ -15765,8 +15772,9 @@ async fn library_ensured(
     checking: crate::services::library::Checking,
     replaced: &std::sync::atomic::AtomicU64,
     checked: &AtomicBool,
+    counted: bool,
 ) {
-    match crate::services::library::ensure(machine, orders, library, checking).await {
+    match crate::services::library::ensure(machine, orders, library, checking, counted).await {
         Ok(swapped) => {
             if swapped {
                 replaced.fetch_add(1, Ordering::AcqRel);

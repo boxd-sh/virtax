@@ -114,10 +114,10 @@ mod known_store;
 mod machines;
 #[path = "server/pin.rs"]
 mod pin;
-#[path = "server/short_disk.rs"]
-mod short_disk;
 #[path = "server/restarts_said.rs"]
 mod restarts_said;
+#[path = "server/short_disk.rs"]
+mod short_disk;
 #[path = "server/stop_stall.rs"]
 mod stop_stall;
 

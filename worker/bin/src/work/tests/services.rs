@@ -21,6 +21,8 @@ struct Seen {
     library: Option<String>,
     asked_which: usize,
     replaced: Vec<String>,
+    /// How many times the machine booted, as the vmm answers it.
+    boots: u64,
     /// The library init used when each begin came, in order.
     begun_under: Vec<String>,
     /// The machine's init is the build before's: it answers with that proto,
@@ -81,7 +83,7 @@ impl ServicesVmm {
                 ..Default::default()
             }),
             phase,
-            boots: 0,
+            boots: seen.boots,
             ..Default::default()
         }))
     }
@@ -1012,6 +1014,122 @@ async fn a_running_machine_whose_init_is_another_version_gains_this_workers_libr
     tokio::time::sleep(Duration::from_millis(200)).await;
     let (_, replaced, asked) = seen(&processes).unwrap();
     assert_eq!((replaced.len(), asked), (1, 2));
+    trial.end(working).await;
+}
+
+/// What the worker wrote at info and above while `doing` ran, on this
+/// thread alone, as a current-thread test's tasks are.
+#[derive(Clone, Default)]
+struct Written(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Written {
+    type Writer = Written;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// A machine whose init comes back on another library at each restart, as
+/// one built before this worker's library came does, restarts itself thirty
+/// times: its init is given this worker's library again each time, and the
+/// worker writes so at info only for the first ten restarts, as the rule for
+/// restarts says them.
+#[tokio::test]
+async fn a_machine_whose_init_comes_back_on_another_library_at_thirty_restarts_is_said_replaced_at_the_first_ten_alone()
+ {
+    let written = Written::default();
+    let _logs = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(written.clone())
+            .finish(),
+    );
+    let trial = Trial::new(Vec::new());
+    let processes = Arc::new(ServicesProcesses::default());
+    want(
+        &trial.local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    trial.create("m", "m.root", Some("/assets".into())).await;
+    begin(&trial.local, "m", &[]);
+    let library = crate::services::library::Library::in_assets(Path::new("/assets"), "init-new");
+    let worker = trial
+        .worker(
+            &processes,
+            FakeMemory::default(),
+            None,
+            crate::services::Guests::default(),
+        )
+        .with_library(Some(library));
+    let working = tokio::spawn(worker.work(trial.stop.clone()));
+    want(&trial.local, phase_of("m", Phase::Running)).await;
+    let vmm = || {
+        processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, vmm)| vmm.0.clone())
+            .find(|seen| seen.lock().unwrap().holding.is_some())
+    };
+    let replaced = |times: usize| async move {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while vmm().is_none_or(|seen| seen.lock().unwrap().replaced.len() < times) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the library is replaced {times} times"));
+    };
+    replaced(1).await;
+    let each = virtax_program::restarts::EACH as usize;
+    for restart in 1..=3 * each {
+        {
+            let seen = vmm().expect("m has a vmm");
+            let mut seen = seen.lock().unwrap();
+            seen.boots += 1;
+            seen.library = None;
+        }
+        // A change in the cluster: the worker looks at its machines now.
+        want(
+            &trial.local,
+            Want::Volume {
+                volume: format!("poke-{restart}.root").as_str().into(),
+                size: MIB,
+                over: Vec::new(),
+            },
+        )
+        .await;
+        replaced(restart + 1).await;
+    }
+    let lines = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+    let said = lines
+        .lines()
+        .filter(|line| line.contains("the machine's init uses this worker's library now"))
+        .count();
+    assert_eq!(
+        said,
+        1 + each,
+        "at the first boot and the first ten restarts alone, of thirty: {lines}"
+    );
     trial.end(working).await;
 }
 
