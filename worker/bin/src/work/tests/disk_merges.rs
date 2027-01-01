@@ -442,9 +442,11 @@ async fn a_reader_with_no_volume_here_that_names_the_merge_lets_the_run_go() {
 }
 
 /// A merge the record refuses is given up by an OrderForget of its layer,
-/// its loan ended, and its disk merged again at a later pass.
+/// its loan ended, and its disk left for MERGE_AGAIN, as after a failure: a
+/// refusal that stands (a namer pinned elsewhere) is not a loan and a
+/// refusal at every pass.
 #[tokio::test]
-async fn a_merge_the_record_refuses_is_forgotten_and_the_disk_merged_again() {
+async fn a_merge_the_record_refuses_is_forgotten_and_its_disk_left_a_while() {
     let bench = Bench::prepared(Silences::default(), |_, local, here| {
         local.at_rules(virtax_cluster::rules::SEVENTEENTH);
         let mut here = here.lock().unwrap();
@@ -457,10 +459,12 @@ async fn a_merge_the_record_refuses_is_forgotten_and_the_disk_merged_again() {
     bench.local.change(two_small_frozen).unwrap();
     let (_, _, into) = the_merge();
     eventually("the refused merge is forgotten", || forgets(&bench, &into)).await;
-    eventually("and the disk merged again", || {
-        bench.here.lock().unwrap().merged.len() >= 2
-    })
-    .await;
+    tokio::time::sleep(crate::work::TICK + Duration::from_secs(1)).await;
+    assert_eq!(
+        bench.here.lock().unwrap().merged.len(),
+        1,
+        "not merged again at once"
+    );
     assert!(
         bench.local.state().volumes[&VolumeName::from("m.root")].frozen
             == [LayerName::from("m.root.a"), LayerName::from("m.root.b")],
@@ -635,5 +639,35 @@ async fn with_no_merge_under_way_a_let_go_is_said_at_once() {
         let_go_and_merged(&bench, "m.root", "none").0.is_some(),
         "said as it is heard"
     );
+    bench.end().await;
+}
+
+/// A merge under way, not answered, whose disk stops being its run's
+/// decider (a copy of a smaller name opened on another worker, as a fork
+/// started): given up, its loan ended, so that two loans of the run are out
+/// only for a round.
+#[tokio::test]
+async fn a_merge_whose_disk_is_no_longer_its_runs_decider_is_given_up() {
+    let (bench, _, run, into) = a_merge_held().await;
+    bench
+        .local
+        .change(|state| {
+            let mut copy = state.volumes[&VolumeName::from("m.root")].clone();
+            copy.open = Some("worker-1".into());
+            copy.held = None;
+            copy.live = Some(LayerName::from("a-copy.live"));
+            copy.frozen = run
+                .iter()
+                .map(|layer| LayerName::from(layer.as_str()))
+                .collect();
+            state.volumes.insert(VolumeName::from("a-copy"), copy);
+        })
+        .unwrap();
+    eventually(
+        "the merge of a disk no longer its run's decider is given up",
+        || forgets(&bench, &into),
+    )
+    .await;
+    eventually("its loan ended", || bench.local.state().merging.is_empty()).await;
     bench.end().await;
 }

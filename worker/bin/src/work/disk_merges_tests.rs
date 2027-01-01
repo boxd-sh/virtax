@@ -235,3 +235,40 @@ fn a_run_shared_with_a_copy_elsewhere_is_merged_by_one_namer_alone() {
         "once the copy is neither open nor held, the disk's worker merges it"
     );
 }
+
+/// A disk marked lost, or one held by a worker that is no longer a member,
+/// is never its run's decider: it is never merged where it is, and a run it
+/// would decide would be merged by no one.
+#[test]
+fn a_disk_lost_or_held_by_no_member_is_never_its_runs_decider() {
+    let mut state = disk(&[("a", 2), ("b", 2)]);
+    let mut copy = volume(["a", "b"]);
+    copy.open = None;
+    copy.held = Some("worker-1".into());
+    state.volumes.insert(VolumeName::from("c"), copy);
+    state.members = Some(BTreeSet::from(["worker-0".into(), "worker-1".into()]));
+    let d = |state: &State| {
+        chosen(
+            state,
+            &OnceCell::new(),
+            &VolumeName::from("d"),
+            &BTreeSet::new(),
+            PLENTY,
+        )
+    };
+    assert_eq!(d(&state), Choice::Nothing, "c, held by a member, decides");
+    let c = VolumeName::from("c");
+    state.volumes.get_mut(&c).unwrap().lost = Some("worker-1".into());
+    assert_eq!(
+        merged(d(&state)),
+        (names(&["a", "b"]), Rule::Small),
+        "c marked lost decides nothing: d merges"
+    );
+    state.volumes.get_mut(&c).unwrap().lost = None;
+    state.members = Some(BTreeSet::from(["worker-0".into()]));
+    assert_eq!(
+        merged(d(&state)),
+        (names(&["a", "b"]), Rule::Small),
+        "c held by a worker no longer a member decides nothing: d merges"
+    );
+}

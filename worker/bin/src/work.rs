@@ -7593,8 +7593,29 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             // no more; what no longer lies in its chain as it was is given
             // up.
             let mut over = Vec::new();
+            // One whose volume is no longer its run's decider (a namer with
+            // a smaller name opened, as a fork started) is given up while
+            // the server has not answered it: the new decider's merge is the
+            // one to take, and two loans are out only for a round.
+            let namers =
+                (!lock(&self.disk_merges).is_empty()).then(|| disk_merges::Namers::of(state));
+            let decides = |volume: &VolumeName, run: &[LayerName], into: &LayerName| {
+                let answered = self
+                    .parts
+                    .link
+                    .heard
+                    .unanswered(&|order| matches!(order, Order::Merge { into: ordered, .. } if ordered == into))
+                    .is_empty();
+                answered
+                    || namers.as_ref().is_none_or(|namers| {
+                        run.first().is_none_or(|bottom| {
+                            namers.decider(state, bottom).as_ref() == Some(volume)
+                        })
+                    })
+            };
             lock(&self.disk_merges).retain(|volume, (run, into)| {
                 let on = !taken(volume, into)
+                    && decides(volume, run, into)
                     && state.volumes.get(volume).is_some_and(|found| {
                         found
                             .frozen
@@ -7625,8 +7646,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .map(|(volume, (_, into))| (volume.clone(), into.clone()))
             .collect();
         for (volume, into) in refused {
-            tracing::warn!(%volume, %into, "the record refused a merge of a disk's frozen layers: it is given up, and the disk merged again");
+            tracing::warn!(%volume, %into, "the record refused a merge of a disk's frozen layers: it is given up, and the disk merged again once MERGE_AGAIN has passed");
             lock(&self.disk_merges).remove(&volume);
+            // A refusal that stands (a namer pinned elsewhere) would be a
+            // loan and a refusal at every pass: it waits, as a failure does.
+            lock(&self.disk_merges_failed).insert(volume.clone(), Instant::now());
             self.give_up_merge(&volume, &into);
         }
     }

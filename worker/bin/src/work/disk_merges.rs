@@ -118,13 +118,24 @@ impl Namers {
     /// has one open, each lent places out of what is kept. A volume stays
     /// held while its let-go waits for its merge, so its worker stays the
     /// one that merges until the merge is over.
-    fn decider(&self, state: &State, bottom: &LayerName) -> Option<VolumeName> {
+    pub(super) fn decider(&self, state: &State, bottom: &LayerName) -> Option<VolumeName> {
         let naming = self.by_layer.get(bottom)?;
-        let used = |volume: &VolumeName| {
+        // A disk open or held by a worker that can merge it: not one marked
+        // lost (held by its worker until it is removed, never served), nor
+        // one held by a worker that is no longer a member. Either would be
+        // its run's decider for good, and the run merged by no one.
+        let member = |node: &NodeName| {
             state
-                .volumes
-                .get(volume)
-                .is_some_and(|found| found.open.is_some() || found.held.is_some())
+                .members
+                .as_ref()
+                .is_none_or(|members| members.contains(node))
+        };
+        let used = |volume: &VolumeName| {
+            state.volumes.get(volume).is_some_and(|found| {
+                found.lost.is_none()
+                    && (found.open.as_ref().is_some_and(member)
+                        || found.held.as_ref().is_some_and(member))
+            })
         };
         naming
             .iter()
