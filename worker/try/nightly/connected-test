@@ -3,8 +3,10 @@
 # here against stand-ins of ip, sudo and vtysh that answer as a lab host of fabric/try/lab answers (its own addresses);
 # the lab read from it (two VPCs, their VNIs, route targets, hosts, gateways, sessions up); a lab with a leaf's
 # sessions down, and no lab at all, each ending the stage as one that could not run (exit 2, BROKEN in its notes,
-# nothing made); the machines' range a /26 clear of the VPC's gateway and host; and the ping's longest gap and
-# losses read from `ping -D`.
+# nothing made); the machines' ranges, blocks of their own outside the VPCs' and the cluster's; a lab whose VPC
+# blocks lie in the cluster's machines' addresses, and a range the cluster refuses as sharing them, each ending the
+# stage as one that could not run (exit 2, BROKEN, nothing made, nothing left); and the ping's longest gap and losses
+# read from `ping -D`.
 #
 #   worker/try/nightly/connected-test
 set -uo pipefail
@@ -25,6 +27,13 @@ case "$command" in
     *"zone list"*) echo '{"zones":[{"id":"zon_1","domain":"zone.example"}]}' ;;
     *"zone unset"*) echo "$command" >>"$STAND/unset.log"; echo '{}' ;;
     *"zone get"*) echo '{"records":[]}' ;;
+    *"network create"*)
+        if [ -e "$STAND/mark-refused" ]; then
+            echo '{"addresses":"10.64.0.0/10","failure":"invalid","range":"10.51.8.0/24","reason":"the range of a connected network shares addresses with the addresses the cluster gives its own machines"}'
+            exit 1
+        fi
+        echo '{"id":"net_1"}' ;;
+    *"network remove"*) echo "$command" >>"$STAND/removed.log"; echo '{}' ;;
     *) echo '{}' ;;
     esac
     exit 0 ;;
@@ -39,12 +48,13 @@ exec "$@"
 SUDO
 cat >"$here/bin/ip" <<'IP'
 #!/bin/bash
+# The VPC hosts' blocks: fabric/try/lab's (172.16.N.0/24), or those of a lab made inside the cluster's (10.80.N.0/24).
+block() { if [ -e "$STAND/mark-inside" ]; then echo 10.80.; else echo 172.16.; fi; }
 case "$*" in
 "netns list") [ -e "$STAND/mark-nolab" ] || printf 'lab4242-vpc2\nlab4242-vpc1\nlab4242-l2 (id: 6)\nlab4242-l1 (id: 5)\n' ;;
-"-n lab4242-vpc1 -br -4 addr show eth0") echo "eth0@if8         UP             172.16.1.10/24" ;;
-"-n lab4242-vpc2 -br -4 addr show eth0") echo "eth0@if8         UP             172.16.2.10/24" ;;
-"-n lab4242-vpc1 route") printf 'default via 172.16.1.1 dev eth0 \n172.16.1.0/24 dev eth0 proto kernel scope link src 172.16.1.10\n' ;;
-"-n lab4242-vpc2 route") printf 'default via 172.16.2.1 dev eth0 \n' ;;
+"-n lab4242-vpc"[12]" -br -4 addr show eth0") k=${2#lab4242-vpc}; echo "eth0@if8         UP             $(block)$k.10/24" ;;
+"-n lab4242-vpc1 route") printf 'default via %s1.1 dev eth0 \n%s1.0/24 dev eth0 proto kernel scope link src %s1.10\n' "$(block)" "$(block)" "$(block)" ;;
+"-n lab4242-vpc2 route") printf 'default via %s2.1 dev eth0 \n' "$(block)" ;;
 *) echo "the stand-in ip does not know: $*" >&2; exit 1 ;;
 esac
 IP
@@ -82,7 +92,9 @@ lab = c.looked(out)
 print("lab", lab["id"], len(lab["vpcs"]))
 for v in lab["vpcs"]:
     print("vpc", v["n"], v["vni"], v["rt"], v["host"], v["prefix"], v["gateway"], v["up"])
-print("range", c.range_in("172.16.1.0/24", "172.16.1.10", "172.16.1.1"), c.range_in("172.16.2.0/24", "172.16.2.250", "172.16.2.1"))
+print("range", c.range_for(lab["vpcs"][0]), c.range_for(lab["vpcs"][1]), len(c.shared_addresses(lab["vpcs"])))
+inside = [dict(v, prefix=v["prefix"].replace("172.16.", "10.80.")) for v in lab["vpcs"]]
+print("inside", " | ".join(c.shared_addresses(inside)))
 lines = ["PING 172.16.1.70 (172.16.1.70) 56(84) bytes of data."] + [
     f"[1767232800.{t:06d}] 64 bytes from 172.16.1.70: icmp_seq={s} ttl=63 time=0.5 ms"
     for s, t in ((1, 0), (2, 100000), (3, 200000), (9, 900000))] + [
@@ -102,7 +114,8 @@ PY
 expect "the lab's id and its two VPCs are read" "$(holds grep -qx 'lab lab4242 2' <<<"$said")" "$said"
 expect "VPC 1: its VNI, route target, host, block, gateway and sessions" "$(holds grep -qx 'vpc 1 5001 65100:5001 172.16.1.10 172.16.1.0/24 172.16.1.1 2' <<<"$said")" "$said"
 expect "VPC 2 the same" "$(holds grep -qx 'vpc 2 5002 65100:5002 172.16.2.10 172.16.2.0/24 172.16.2.1 2' <<<"$said")" "$said"
-expect "the machines' range is a /26 clear of the gateway and the host" "$(holds grep -qx 'range 172.16.1.192/26 172.16.2.128/26' <<<"$said")" "$said"
+expect "the machines' ranges are blocks of their own, sharing nothing" "$(holds grep -qx 'range 10.51.8.0/24 10.52.8.0/24 0' <<<"$said")" "$said"
+expect "VPC blocks in the cluster's machines' addresses are said, each" "$(holds grep -qx "inside VPC 1's block 10.80.1.0/24 shares addresses with the cluster's machines' 10.64.0.0/10 | VPC 2's block 10.80.2.0/24 shares addresses with the cluster's machines' 10.64.0.0/10" <<<"$said")" "$said"
 expect "the longest gap and the pings lost are read from ping -D" "$(holds grep -qx 'gaps 700 5' <<<"$said")" "$said"
 expect "no answer at all: no gap, every ping lost" "$(holds grep -qx 'none (None, 9)' <<<"$said")" "$said"
 expect "no lab is read as none" "$(holds grep -qx 'nolab None' <<<"$said")" "$said"
@@ -127,6 +140,20 @@ expect "and its check names the leaf" "$(holds jq -e '.checks[] | select(.detail
 expect "and nothing is made" "$(none_of virtax-env "$here/ssh.log")" "$(cat "$here/ssh.log")"
 
 rm -f "$here/mark-down"
+touch "$here/mark-inside"
+run_stage inside
+status=$?
+expect "a lab inside the cluster's machines' addresses: it could not run (exit 2)" "$(holds [ "$status" = 2 ])" "exit $status"
+expect "and its check says which block shares them" "$(holds jq -e '.checks[] | select(.name == "the lab fabric is there to judge by" and (.detail | test("10.80.1.0/24 shares addresses")))' "$here/out-inside/result.json")" "$(cat "$here/out-inside/result.json" 2>/dev/null)"
+expect "and nothing is made" "$(none_of virtax-env "$here/ssh.log")" "$(cat "$here/ssh.log" 2>/dev/null)"
+rm -f "$here/mark-inside"
+touch "$here/mark-refused"
+run_stage refused
+status=$?
+expect "the cluster refuses the range as its machines': it could not run (exit 2), not a fail" "$(holds [ "$status" = 2 ])" "exit $status"
+expect "and BROKEN says the cluster's refusal" "$(holds jq -e '(.notes | test("BROKEN")) and (.checks[] | select(.name == "the lab fabric is there to judge by" and (.detail | test("refuses the range 10.51.8.0/24"))))' "$here/out-refused/result.json")" "$(cat "$here/out-refused/result.json" 2>/dev/null)"
+expect "and nothing else is made: no disk before the networks" "$(none_of "disk from-image" "$here/ssh.log")" "$(cat "$here/ssh.log" 2>/dev/null)"
+rm -f "$here/mark-refused"
 ZONE='' run_stage nozone
 status=$?
 expect "no zone given: it could not run, saying so" "$(holds [ "$status" = 2 ])" "exit $status"

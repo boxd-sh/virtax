@@ -6,12 +6,15 @@ with "answer X" on UDP and TCP 7777). The lab is found on the host by its namesp
 -vpc2), each leaf's VNI and route target read from its FRR, each VPC host's address and gateway from its namespace.
 
 When there is no lab, or a leaf's EVPN sessions to every worker are not up, the stage makes nothing and exits 2:
-the runner says it could not run (BROKEN), never that the product failed. The lab lives in /run on its host, so a
-reboot of the host takes it; fabric/try/lab makes it again.
+the runner says it could not run (BROKEN), never that the product failed. The same when the lab's VPC blocks, or the
+ranges the stage would give, share addresses with those the cluster gives its own machines (NIGHTLY_MACHINE_ADDRESSES,
+10.64.0.0/10 unless given), or the cluster refuses a range for it: seen before anything is made, or at the networks,
+made first. The lab lives in /run on its host, so a reboot of the host takes it; fabric/try/lab makes it again.
 
 For each VPC: a network connected to its routed network (--evpn-vni, --evpn-import and --evpn-export its route
-target, --range a /26 of the VPC's own addresses clear of its gateway and its host), and a machine on it on
-NIGHTLY_HOME (the last of the run's workers unless given), known as cN.connected.test. Checked, for each:
+target, --range a block of its own outside the VPC's and the cluster's, 10.5N.8.0/24 for VPC N, as fabric/try/lab
+suggests: the VPC's host reaches it through its gateway, the leaf having learned it from the fabric), and a machine
+on it on NIGHTLY_HOME (the last of the run's workers unless given), known as cN.connected.test. Checked, for each:
   - the machine reaches its own VPC's host: ping, a question over UDP and one over TCP answered;
   - the VPC's host reaches the machine: ping;
   - neither reaches the other VPC's host, nor it them (the routed networks kept apart).
@@ -47,6 +50,10 @@ HOME = os.environ.get("NIGHTLY_HOME", nightly.WORKERS[-1])
 ZONE = os.environ.get("NIGHTLY_ZONE", "")
 QUESTIONS = int(os.environ.get("NIGHTLY_CONNECTED_QUESTIONS", "200"))
 GAP_MS = float(os.environ.get("NIGHTLY_CONNECTED_GAP_MS", "5000"))
+# The addresses the cluster gives its own machines: a connected network's range may share none of them.
+MACHINE_ADDRESSES = ipaddress.ip_network(os.environ.get("NIGHTLY_MACHINE_ADDRESSES", "10.64.0.0/10"))
+# The cluster's words when it refuses a connected network's range for sharing the addresses of its own machines.
+IN_OWN_ADDRESSES = "shares addresses with the addresses the cluster gives its own machines"
 # net-paths' own image: ping, python3 and nc in it.
 IMAGE = os.environ.get("NET_IMAGE", "docker.io/nicolaka/netshoot@sha256:"
                                     "7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a")
@@ -220,14 +227,27 @@ def moved_under_ping(move, ping, seconds, targets, lead=3, pause=5):
     return moves, pinged.get("lines")
 
 
-def range_in(prefix, host, gateway):
-    """A /26 of PREFIX that holds neither HOST nor GATEWAY, the highest such: the machines' addresses."""
-    net = ipaddress.ip_network(prefix)
-    taken = {ipaddress.ip_address(host), ipaddress.ip_address(gateway)}
-    for sub in reversed(list(net.subnets(new_prefix=26))):
-        if not any(address in sub for address in taken):
-            return str(sub)
-    raise nightly.Failed(f"no /26 of {prefix} is clear of {host} and {gateway}")
+def range_for(vpc):
+    """The machines' range on VPC's connected network: 10.5N.8.0/24 for VPC N, a block of its own, as fabric/try/lab
+    suggests."""
+    return str(ipaddress.ip_network(f"10.{50 + vpc['n']}.8.0/24"))
+
+
+def shared_addresses(vpcs):
+    """Why the lab's VPCs and the ranges for them cannot be judged on this cluster: each VPC block, and each range,
+    that shares addresses with the cluster's own machines', and each range that shares a VPC's block; [] when none."""
+    why = []
+    blocks = {v["n"]: ipaddress.ip_network(v["prefix"]) for v in vpcs}
+    for v in vpcs:
+        block, given = blocks[v["n"]], ipaddress.ip_network(range_for(v))
+        if block.overlaps(MACHINE_ADDRESSES):
+            why.append(f"VPC {v['n']}'s block {block} shares addresses with the cluster's machines' {MACHINE_ADDRESSES}")
+        if given.overlaps(MACHINE_ADDRESSES):
+            why.append(f"the range {given} for VPC {v['n']} shares addresses with the cluster's machines' "
+                       f"{MACHINE_ADDRESSES}")
+        why.extend(f"the range {given} for VPC {v['n']} shares addresses with VPC {n}'s block {b}"
+                   for n, b in blocks.items() if given.overlaps(b))
+    return why
 
 
 def gaps(lines):
@@ -258,6 +278,8 @@ def broken(stage, why):
     """The lab is not there to judge anything by: said, and the stage ends as one that could not run."""
     stage.notes.append(f"BROKEN, not judged: {why}.")
     stage.check("the lab fabric is there to judge by", False, why)
+    if stage.made:
+        stage.remove_made()
     stage.finish()
     sys.exit(2)
 
@@ -278,13 +300,24 @@ def body(stage):
         broken(stage, f"the lab {lab['id']}'s EVPN sessions are not all up ({'; '.join(down)})")
     stage.say(f"the lab {lab['id']}: " + "; ".join(f"VPC {v['n']} VNI {v['vni']} {v['rt']} host {v['host']}"
                                                     for v in vpcs))
+    shared = shared_addresses(vpcs)
+    if shared:
+        broken(stage, f"the lab {lab['id']} cannot be judged on this cluster: {'; '.join(shared)}")
+    nets = {}
+    for v in vpcs:
+        try:
+            nets[v["n"]] = stage.make("network", "network", "create", "--name", f"nightly-connected-{v['n']}",
+                                      "--evpn-vni", str(v["vni"]), "--evpn-import", v["rt"], "--evpn-export",
+                                      v["rt"], "--range", range_for(v), timeout=120)
+        except nightly.Failed as error:
+            if IN_OWN_ADDRESSES in str(error):
+                broken(stage, f"the cluster refuses the range {range_for(v)} for VPC {v['n']}: {error}")
+            raise
     image = stage.make("disk", "disk", "from-image", IMAGE, "--name", "nightly-connected-image", timeout=600)
     stage.vx("disk", "wait", image, timeout=600, as_json=False)
     machines = {}
     for v in vpcs:
-        net = stage.make("network", "network", "create", "--name", f"nightly-connected-{v['n']}",
-                         "--evpn-vni", str(v["vni"]), "--evpn-import", v["rt"], "--evpn-export", v["rt"],
-                         "--range", range_in(v["prefix"], v["host"], v["gateway"]), timeout=120)
+        net = nets[v["n"]]
         disk = stage.make("disk", "disk", "copy", "--name", f"nightly-connected-{v['n']}-boot", image, timeout=120)
         stage.vx("disk", "wait", disk, timeout=300, as_json=False)
         made = stage.make("machine", "machine", "create", "--name", f"nightly-connected-{v['n']}", "--on", HOME,
