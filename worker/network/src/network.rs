@@ -1005,8 +1005,10 @@ impl Network {
 
     /// Writes the outside card's translation for every net it has and every
     /// one of `routes` it lacks, the cluster's own alone, when any is lacking:
-    /// before the apply carries them. Gives the nets it could not take, to be
-    /// held back from the apply; none when it wrote them, or had them.
+    /// before the apply carries them. Gives the nets it could not take that
+    /// the programs do not carry yet, to be held back from the apply; none
+    /// when it wrote them, or had them. A net the programs carry already,
+    /// as over their pinned maps at a start, is never held back.
     fn translate_first(&mut self, routes: &[NetRoute]) -> BTreeSet<Ipv4Addr> {
         let Some(outside) = &self.settings.outside else {
             return BTreeSet::new();
@@ -1041,8 +1043,22 @@ impl Network {
             }
             Err(error) => {
                 self.translation_failed = true;
-                warn!(card = %outside.card, error = %error, held = ?new, "the outside card's translation cannot take the nets new here: they are not carried until it can, at the next look");
-                new
+                let card = outside.card.clone();
+                // What the programs carry already, as after a start over their
+                // pinned maps, they go on carrying: only what they do not yet
+                // carry waits for its translation.
+                let carried: BTreeSet<Ipv4Addr> =
+                    table::<Address, maps::Net>(&mut self.ebpf, names::NETS)
+                        .map(|map| {
+                            map.keys()
+                                .filter_map(Result::ok)
+                                .map(Ipv4Addr::from)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                let held: BTreeSet<Ipv4Addr> = new.difference(&carried).copied().collect();
+                warn!(%card, error = %error, held = ?held, "the outside card's translation cannot take the nets new here: they are not carried until it can, at the next look");
+                held
             }
         }
     }

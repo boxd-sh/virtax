@@ -7146,6 +7146,7 @@ fn tcp_seen(frame: &[u8]) -> Option<(Ipv4Addr, u8)> {
 /// apply; a host far outside is reached by the card. Gives the network, the
 /// machine's queue, the far end's index, the card's address and the far host.
 struct Carded {
+    settings: Settings,
     network: Network,
     machine: std::fs::File,
     peer: u32,
@@ -7165,7 +7166,7 @@ fn carded(mut settings: Settings, name: &TapName) -> Carded {
         public_ports: Vec::new(),
         kept_for_boot: kept_for_boot(),
     });
-    let mut network = Network::open(settings).expect("the network opens");
+    let mut network = Network::open(settings.clone()).expect("the network opens");
     network
         .tap(name, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
         .expect("the tap");
@@ -7222,6 +7223,7 @@ fn carded(mut settings: Settings, name: &TapName) -> Carded {
     }
     let machine = system::queue(name).expect("a queue of the tap, as a vmm opens it");
     Carded {
+        settings,
         network,
         machine,
         peer,
@@ -7441,5 +7443,102 @@ fn a_wiped_table_before_an_apply_that_adds_a_net_is_put_back() {
             [here, new].into_iter().collect(),
             "the new net carried once it is translated"
         );
+    });
+}
+
+/// A worker that starts again over its programs' pinned maps, with machines
+/// running, the outside table taken away meanwhile, and finds the host's nft
+/// refusing both the listing of the translation and its write: the nets the
+/// programs carried they go on carrying, a machine's tracked connection is
+/// not forgotten, and the look puts the translation back.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_start_whose_translation_cannot_be_written_goes_on_carrying_what_the_programs_carried() {
+    isolated("translated-start", |settings| {
+        let name = tap("vx-start");
+        let Carded {
+            settings,
+            mut network,
+            machine: queue,
+            peer,
+            near,
+            far,
+        } = carded(settings, &name);
+        let machine = Ipv4Addr::new(10, 1, 2, 3);
+        let given = routes(&name);
+        network.apply(&given).expect("apply");
+        let frame = tcp_frame((machine, 40020), (far, 443), SYN);
+        let heard = sources_heard(peer, || {
+            std::io::Write::write_all(&mut &queue, &frame).expect("the machine sends");
+        });
+        assert!(heard.contains(&(near, SYN)), "out, translated: {heard:?}");
+        // Where the host's kernel answers its tracking over netlink: here and
+        // not, this part says it lacks it, and in-stock-vm runs it whole.
+        let reads = crate::conntrack::answers();
+        if !reads {
+            eprintln!(
+                "LACKING {}: this host's kernel answers no tracking over netlink (no nf_conntrack_netlink), so a forgotten connection is not looked for: worker/kernel/try/in-stock-vm runs it",
+                std::thread::current().name().unwrap_or("a test")
+            );
+        }
+        let tracked = |of: Ipv4Addr| {
+            !reads
+                || crate::conntrack::tracked()
+                    .expect("the tracking read")
+                    .contains(&(of, far))
+        };
+        assert!(tracked(machine), "the machine's connection is tracked");
+        drop(network);
+        // Something on the host took the table away meanwhile: the start
+        // makes it anew and cannot write its set.
+        let taken = std::process::Command::new("nft")
+            .args(["delete", "table", "ip", "virtax-net"])
+            .status()
+            .expect("nft runs");
+        assert!(taken.success(), "the table taken away");
+        let refusing = std::env::temp_dir().join(format!("vx-nft-start-{}", std::process::id()));
+        std::fs::write(
+            &refusing,
+            "#!/bin/sh\n\
+             case \"$*\" in *'list set ip virtax-net nets'*) echo 'refused, as a test asks' >&2; exit 1 ;; esac\n\
+             [ \"$1\" = -f ] || exec nft \"$@\"\n\
+             in=$(cat)\n\
+             case \"$in\" in *'add element ip virtax-net nets'*) echo 'refused, as a test asks' >&2; exit 1 ;; esac\n\
+             printf '%s\\n' \"$in\" | nft \"$@\"\n",
+        )
+        .expect("the refusing nft");
+        std::fs::set_permissions(
+            &refusing,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+        )
+        .expect("runnable");
+        crate::outside::NFT.with(|nft| *nft.borrow_mut() = Some(refusing.clone()));
+        let mut network = Network::open(settings).expect("the network opens again");
+        network.take_the_taps(&[crate::FoundTap {
+            tap: name.clone(),
+            scope: crate::Scope::Cluster,
+            address: machine,
+            coming: false,
+        }]);
+        network
+            .apply(&given)
+            .expect("the first apply, the translation refused");
+        crate::outside::NFT.with(|nft| *nft.borrow_mut() = None);
+        assert!(
+            carried(&mut network).contains(&machine),
+            "the net the programs carried is carried still"
+        );
+        assert!(tracked(machine), "its connection is not forgotten");
+        let (card, nets, unanswered) = network.outside_written().expect("known");
+        assert!(
+            !crate::outside_holds(&card, &nets, unanswered).expect("nft runs"),
+            "the look finds the translation not as meant"
+        );
+        network.outside_again().expect("written again");
+        assert!(
+            crate::outside_holds(&card, &nets, unanswered).expect("nft runs"),
+            "and puts it back"
+        );
+        drop(std::fs::remove_file(&refusing));
     });
 }
