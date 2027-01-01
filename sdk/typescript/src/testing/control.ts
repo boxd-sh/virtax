@@ -116,7 +116,8 @@ function limited(described: W | null | undefined): void {
 }
 
 function pems(bytes: Uint8Array): { label: string; der: Buffer }[] | undefined {
-  const lines = new TextDecoder().decode(bytes).split(/\r?\n/);
+  // As its bytes say, a byte-order mark kept: as control reads a PEM, a line that begins with one begins no block.
+  const lines = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes).split(/\r?\n/);
   const found: { label: string; der: Buffer }[] = [];
   for (let at = 0; at < lines.length; at += 1) {
     if (!lines[at]!.startsWith("-----BEGIN ")) continue;
@@ -300,7 +301,8 @@ function missing(kind: string, id: string, reason = `no such ${kind}`): Failed {
 }
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+// Paths are kept as their bytes say them, a byte-order mark at the start kept: two files whose names differ by one are two.
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 export interface FakeEntry {
   type: "ENTRY_TYPE_FILE" | "ENTRY_TYPE_DIRECTORY" | "ENTRY_TYPE_SYMLINK";

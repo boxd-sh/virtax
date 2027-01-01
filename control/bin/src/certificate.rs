@@ -353,6 +353,15 @@ mod tests {
         assert!(super::read(b"nonsense", KEY).is_err());
     }
 
+    /// A byte-order mark before `-----BEGIN` leaves that line no block's start: a certificate or a key that begins
+    /// with one holds none, and is refused, as the SDKs' fakes judge it.
+    #[test]
+    fn a_certificate_or_a_key_that_begins_with_a_byte_order_mark_is_refused() {
+        let marked = |pem: &[u8]| [b"\xef\xbb\xbf".as_slice(), pem].concat();
+        assert!(super::read(&marked(CERTIFICATE), KEY).is_err());
+        assert!(super::read(CERTIFICATE, &marked(KEY)).is_err());
+    }
+
     macro_rules! given {
         ($name:literal) => {
             include_bytes!(concat!("../tests/fixtures/given/", $name, ".pem")).as_slice()

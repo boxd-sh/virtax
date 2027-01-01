@@ -10,7 +10,9 @@ import type { Wire } from "./wire.js";
 type W = Record<string, any>;
 type Inside = OciMachine | MachineId;
 
-const utf8 = new TextDecoder();
+// A byte-order mark is a character of the text like any other, kept wherever it stands, as codec.ts keeps it: text
+// written back is then the bytes read, and two names that differ in their bytes are never the same text.
+const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
 
 function pathIn(path: FsPath): Uint8Array {
   return bytes(path);

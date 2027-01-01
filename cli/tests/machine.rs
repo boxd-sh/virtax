@@ -800,6 +800,18 @@ impl f::fs_server::Fs for Fake {
         request: Request<f::ReadRequest>,
     ) -> Result<Response<BoxStream<f::Read>>, Status> {
         let path = request.into_inner().path;
+        if path == b"marked.csv" {
+            let answers = vec![
+                read(f::read::Read::Entry(entry(
+                    "marked.csv",
+                    f::EntryType::File,
+                    7,
+                ))),
+                read(f::read::Read::Bytes(b"\xef\xbb\xbfa,b\n".to_vec())),
+                read(f::read::Read::End(f::End { sent: 7 })),
+            ];
+            return Ok(Response::new(Box::pin(tokio_stream::iter(answers))));
+        }
         let short = path == b"short.txt";
         let name = match path.strip_prefix(b"named:") {
             Some(name) => String::from_utf8(name.to_vec()).expect("a name"),
@@ -821,7 +833,15 @@ impl f::fs_server::Fs for Fake {
         &self,
         request: Request<f::ListRequest>,
     ) -> Result<Response<BoxStream<f::Entry>>, Status> {
-        if request.into_inner().path == b"/hostile" {
+        let path = request.into_inner().path;
+        if path == b"/marked" {
+            let answers = vec![
+                Ok(entry("a.txt", f::EntryType::File, 2048)),
+                Ok(entry("\u{feff}a.txt", f::EntryType::File, 2048)),
+            ];
+            return Ok(Response::new(Box::pin(tokio_stream::iter(answers))));
+        }
+        if path == b"/hostile" {
             let answers = vec![
                 Ok(entry(&format!("a{TITLE}"), f::EntryType::File, 2048)),
                 Ok(entry("plain.txt", f::EntryType::File, 2048)),
@@ -2721,4 +2741,37 @@ async fn a_wait_for_a_phase_nothing_brings_ends_only_when_interrupted() {
     let output = child.wait_with_output().await.expect("vx to end");
     assert_eq!(output.status.code(), Some(130), "{}", text(&output.stderr));
     assert!(output.stdout.is_empty());
+}
+
+/// A byte-order mark (EF BB BF) at the start of a file's contents and of a name is kept: a read writes the file's
+/// bytes as they are, and a list shows the name with its mark, never as the same name without it.
+#[tokio::test]
+async fn a_byte_order_mark_at_the_start_of_a_files_contents_and_of_a_name_is_kept() {
+    let api = serve(89).await;
+    let output = vx(api, &["machine", "fs", "read", "m-1", "marked.csv"], b"").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(output.stdout, b"\xef\xbb\xbfa,b\n");
+
+    let output = vx(api, &["machine", "fs", "list", "m-1", "/marked"], b"").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let shown = text(&output.stdout);
+    assert!(shown.contains("\na.txt "), "{shown}");
+    assert!(shown.contains("\n\u{feff}a.txt "), "{shown}");
+
+    let output = vx(
+        api,
+        &["machine", "fs", "list", "m-1", "/marked", "--json"],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
+    // Names are their bytes in JSON, as base64: EF BB BF "a.txt" is 77u/YS50eHQ=.
+    let names: Vec<&str> = json["entries"]
+        .as_array()
+        .expect("the entries")
+        .iter()
+        .map(|one| one["name"].as_str().expect("a name"))
+        .collect();
+    assert_eq!(names, ["YS50eHQ=", "77u/YS50eHQ="]);
 }

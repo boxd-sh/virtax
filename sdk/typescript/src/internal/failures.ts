@@ -337,7 +337,8 @@ function fieldsOf(raw: Record<string, unknown>): Record<string, unknown> {
       );
       if (lacks.length > 0) fields["lacks"] = lacks;
     } else if (name === "path" && value instanceof Uint8Array) {
-      fields[name] = new TextDecoder().decode(value);
+      // A path as its bytes say it, a byte-order mark at its start kept: it is the path a caller acts on.
+      fields[name] = new TextDecoder("utf-8", { ignoreBOM: true }).decode(value);
     } else if (value !== "" && value !== null && value !== undefined) {
       fields[name.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase())] = value;
     }
