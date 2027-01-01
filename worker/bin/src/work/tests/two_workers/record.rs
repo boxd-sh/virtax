@@ -38,6 +38,7 @@ pub(super) struct Journal(
 pub(super) type Gap = (u64, u64, &'static str);
 
 /// Why the journal may have missed what came before its next change.
+const STARTED_AGAIN: &str = "the control node started again, and skipped more than its new leader's blank entry before the journal heard it";
 const FELL_BEHIND: &str =
     "the journal fell behind the control node's changes, which let the oldest go";
 
@@ -178,14 +179,7 @@ impl Journal {
         if last.is_some_and(|last| last >= applied.at.0) {
             return;
         }
-        if self.5.swap(false, std::sync::atomic::Ordering::Relaxed)
-            && let Some(last) = last
-        {
-            eprintln!(
-                "the journal follows the control node started again from #{}, after #{last}",
-                applied.at.0
-            );
-        }
+        self.after_a_restart(applied.at.0);
         if let Some(why) = behind.take()
             && let Some(last) = last
             && applied.at.0 > last + 1
@@ -210,6 +204,31 @@ impl Journal {
                     Some(layer.clone()),
                 ));
             }
+        }
+    }
+
+    /// At the first change taken after the control node started again, at
+    /// index `first`: the new leader's blank entry takes the first index of
+    /// its term and is told to no one, so one index skipped is that and no
+    /// gap. Any more may be an entry the old node agreed and did not tell
+    /// before it stopped, which the new one applied as it started, before it
+    /// was followed: a gap, from after the last change kept to before
+    /// `first`.
+    fn after_a_restart(&self, first: u64) {
+        if !self.5.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let Some(last) = self.0.lock().unwrap().last().map(|(at, _, _)| *at) else {
+            return;
+        };
+        eprintln!(
+            "the journal follows the control node started again from #{first}, after #{last}"
+        );
+        if first > last + 2 {
+            self.2
+                .lock()
+                .unwrap()
+                .push((last + 1, first - 1, STARTED_AGAIN));
         }
     }
 
@@ -1050,4 +1069,33 @@ fn other_of(
         };
     }
     Other::Gone
+}
+
+/// At a restart the journal takes one index skipped for the new leader's
+/// blank entry, and records any more as a gap naming both its ends.
+#[test]
+fn a_restart_that_skips_more_than_the_blank_entry_is_a_gap() {
+    let journal = Journal::default();
+    journal
+        .0
+        .lock()
+        .unwrap()
+        .push((10, String::from("kept"), BTreeSet::new()));
+    journal.5.store(true, std::sync::atomic::Ordering::Relaxed);
+    journal.after_a_restart(12);
+    assert_eq!(
+        journal.gaps(),
+        Vec::new(),
+        "one index skipped: the blank entry"
+    );
+    journal.5.store(true, std::sync::atomic::Ordering::Relaxed);
+    journal.after_a_restart(13);
+    assert_eq!(
+        journal.gaps(),
+        vec![(11, 12, STARTED_AGAIN)],
+        "two skipped: a gap from after the last kept to before the first heard"
+    );
+    journal.5.store(true, std::sync::atomic::Ordering::Relaxed);
+    journal.after_a_restart(11);
+    assert_eq!(journal.gaps().len(), 1, "none skipped: no more gaps");
 }
