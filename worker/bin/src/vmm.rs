@@ -238,6 +238,14 @@ impl Processes for Program {
                 }
                 _ => {}
             }
+            // What a vmm before kept aside at the same name goes too: what
+            // this vmm keeps aside is its own.
+            match std::fs::remove_file(virtax_program::bounded_log::aside(&log)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
             std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -312,10 +320,12 @@ impl Processes for Program {
     async fn end_as_asked(&self, socket: &Path, within: Duration) -> anyhow::Result<()> {
         if end(socket, within).await? == Ended::Here {
             let log = log_of(socket);
-            if let Err(error) = std::fs::remove_file(&log)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(log = %log.display(), %error, "the log of a vmm ended as asked stays");
+            for path in [virtax_program::bounded_log::aside(&log), log.clone()] {
+                if let Err(error) = std::fs::remove_file(&path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(log = %path.display(), %error, "the log of a vmm ended as asked stays");
+                }
             }
         }
         Ok(())
@@ -549,7 +559,23 @@ pub fn sweep_logs(vmms: &Path, now: std::time::SystemTime) -> usize {
     for (at, (written, log)) in ended.iter().enumerate() {
         let old = now.duration_since(*written).unwrap_or_default() > LOGS_KEPT_FOR;
         if (at >= LOGS_KEPT || old) && std::fs::remove_file(log).is_ok() {
+            let _ = std::fs::remove_file(virtax_program::bounded_log::aside(log));
             gone += 1;
+        }
+    }
+    // What a vmm kept aside of its log goes with the log: one whose log is
+    // gone is taken away too.
+    if let Ok(entries) = std::fs::read_dir(vmms) {
+        for aside in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+            let Some(name) = aside.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if let Some(log) = name.strip_suffix(".log.1")
+                && log.starts_with("vmm")
+                && !vmms.join(format!("{log}.log")).exists()
+            {
+                let _ = std::fs::remove_file(&aside);
+            }
         }
     }
     if gone > 0 {
@@ -670,6 +696,33 @@ mod tests {
             sweep_logs(vmms.path(), std::time::SystemTime::now()),
             0,
             "and again nothing"
+        );
+    }
+
+    /// What a vmm kept aside of its log goes with its log, and one whose
+    /// log is gone already goes too; a vmm listening keeps both.
+    #[test]
+    fn what_a_vmm_kept_aside_of_its_log_goes_with_it() {
+        let vmms = tempfile::tempdir().expect("a directory");
+        let gone = log(vmms.path(), "vmm.gone", 8 * DAY);
+        let gone_aside = virtax_program::bounded_log::aside(&gone);
+        std::fs::write(&gone_aside, b"kept aside").expect("aside");
+        let left_alone = vmms.path().join("vmm.earlier.log.1");
+        std::fs::write(&left_alone, b"kept aside, its log gone").expect("aside");
+        let live = log(vmms.path(), "vmm.live", 30 * DAY);
+        let live_aside = virtax_program::bounded_log::aside(&live);
+        std::fs::write(&live_aside, b"kept aside").expect("aside");
+        let _listening = std::os::unix::net::UnixListener::bind(vmms.path().join("vmm.live.sock"))
+            .expect("a vmm listening");
+        assert_eq!(sweep_logs(vmms.path(), std::time::SystemTime::now()), 1);
+        assert!(
+            !gone.exists() && !gone_aside.exists(),
+            "the log and its part aside go"
+        );
+        assert!(!left_alone.exists(), "a part aside whose log is gone goes");
+        assert!(
+            live.exists() && live_aside.exists(),
+            "a vmm listening keeps both"
         );
     }
 
