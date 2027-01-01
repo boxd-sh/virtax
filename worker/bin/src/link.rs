@@ -1165,6 +1165,16 @@ impl Hearing {
         taken
     }
 
+    /// For tests: whether the word that `volume` is let go is held here for
+    /// a merge of it under way.
+    #[cfg(test)]
+    pub fn holds_let_go(&self, volume: &VolumeName) -> bool {
+        self.held_lets_go
+            .lock()
+            .expect("the held lets-go are not poisoned")
+            .contains_key(volume)
+    }
+
     /// Whether a merge of `volume` ordered here waits for its answer.
     fn merge_under_way(&self, volume: &VolumeName) -> bool {
         !self
