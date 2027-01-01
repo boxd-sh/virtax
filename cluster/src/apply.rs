@@ -620,7 +620,7 @@ type Pass = fn(&mut State);
 
 /// What follows every change that is applied, in order, each pass by its
 /// name.
-const SETTLE: [(&str, Pass); 10] = [
+const SETTLE: [(&str, Pass); 11] = [
     ("hosts", |state| public::settle_hosts(state)),
     ("copies", |state| settle_copies(state)),
     ("unplaced", |state| settle_unplaced(state)),
@@ -630,6 +630,7 @@ const SETTLE: [(&str, Pass); 10] = [
     ("asked on", |state| forget_asked_on(state)),
     ("called off", |state| forget_called_off(state)),
     ("disks waiting", |state| forget_disks_waiting(state)),
+    ("claims", |state| merged::forget_unnamed_claims(state)),
     ("pool", |state| {
         pool::collect(state);
     }),

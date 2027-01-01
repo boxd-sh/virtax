@@ -384,6 +384,32 @@ pub fn let_go(state: &mut State, into: &str, by: &str) -> Applied {
     noted()
 }
 
+/// The claims whose run no chain names any more, as when the disk and every
+/// copy of it were removed while the merge was under way, taken out: none
+/// could ever be merged, and none may rest on a worker that can be down for
+/// good while still a member. A claim whose run some chain still names in
+/// part stands until its worker's word that it merged is refused and it
+/// gives the claim up.
+pub fn forget_unnamed_claims(state: &mut State) {
+    if state.table::<Mergings>().is_empty() {
+        return;
+    }
+    let unnamed: Vec<String> = state
+        .table::<Mergings>()
+        .in_order()
+        .filter(|claim| {
+            claim
+                .run
+                .iter()
+                .all(|layer| namers(state, layer).is_empty())
+        })
+        .map(|claim| claim.into.clone())
+        .collect();
+    for into in unnamed {
+        state.delete::<Mergings>(&into);
+    }
+}
+
 /// A worker has left the cluster: no row waits for it any more, and its
 /// claims are given up.
 pub fn worker_left(state: &mut State, worker: &str) {

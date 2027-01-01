@@ -1023,3 +1023,48 @@ fn a_claim_goes_when_its_worker_gives_it_up_or_leaves() {
     );
     taken(claim(&mut state, "w1", &["a", "b"], "D.mab"));
 }
+
+/// A claim whose run no chain names any more, the disk and its copy removed
+/// while the merge was under way, is taken out by the record at the change
+/// that takes the last namer away: its worker may never come to give it up.
+/// A let-go for a merged layer with neither a claim nor a row is noted,
+/// changing nothing, so that the give-up of a refused merge is never itself
+/// refused.
+#[test]
+fn a_claim_whose_run_no_chain_names_goes_and_a_let_go_of_nothing_is_noted() {
+    let mut state = shared();
+    taken(claim(&mut state, "w1", &["a", "b"], "D.mab"));
+    state.delete::<Machines>(&String::from("m2"));
+    state.delete::<Volumes>(&String::from("C"));
+    noted_by(&mut state, "w2", Reported::LetGo(String::from("nothing")));
+    assert_eq!(claims(&state).len(), 1, "D still names the run");
+    state.delete::<Machines>(&String::from("m1"));
+    state.delete::<Volumes>(&String::from("D"));
+    noted_by(&mut state, "w2", Reported::LetGo(String::from("nothing")));
+    assert!(
+        claims(&state).is_empty(),
+        "the change after the last namer went takes the claim out"
+    );
+
+    let before = state.clone();
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let (mut said, mut twin) = (before.clone(), before);
+    assert!(matches!(
+        report_at(
+            &mut said,
+            "w1",
+            Some(Reported::LetGo(String::from("never-claimed"))),
+            sequence
+        ),
+        Outcome::Done(_)
+    ));
+    assert!(matches!(
+        report_at(&mut twin, "w1", None, sequence),
+        Outcome::Refused(_)
+    ));
+    assert_eq!(
+        said.encode(),
+        twin.encode(),
+        "a let-go of a merged layer with no claim and no row is noted, changing nothing but the report's number"
+    );
+}

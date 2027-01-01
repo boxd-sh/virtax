@@ -4445,6 +4445,7 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         .map(|image| image.layer.as_str().into())
         .collect();
     state.replaced = replaced_of(agreed);
+    state.claims = claims_of(agreed);
     state.asked_on = asked_on_of(agreed);
     state.making = makings_of(agreed, &state, &secrets);
     state
@@ -4460,6 +4461,27 @@ fn asked_on_of(agreed: &Agreed) -> BTreeMap<MachineId, NodeName> {
             (
                 MachineId::from(asked.machine.as_str()),
                 NodeName::from(asked.worker.as_str()),
+            )
+        })
+        .collect()
+}
+
+/// From rules 17: the merges claimed in the record, by the merged layer.
+pub(crate) fn claims_of(agreed: &Agreed) -> BTreeMap<LayerName, state::Claim> {
+    agreed
+        .table::<virtax_cluster::state::Mergings>()
+        .in_order()
+        .map(|claim| {
+            (
+                LayerName::from(claim.into.as_str()),
+                state::Claim {
+                    run: claim
+                        .run
+                        .iter()
+                        .map(|layer| LayerName::from(layer.as_str()))
+                        .collect(),
+                    by: NodeName::from(claim.by.as_str()),
+                },
             )
         })
         .collect()

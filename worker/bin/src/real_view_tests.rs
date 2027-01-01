@@ -315,3 +315,57 @@ fn from_the_fifth_rules_a_view_ties_a_taken_point_to_its_machine_in_the_taken_or
     );
     follows_as_made_whole(states);
 }
+
+fn claimed(into: &str, run: &[&str], by: &str) -> cluster::Claimed {
+    cluster::Claimed {
+        into: into.into(),
+        run: run.iter().map(|layer| String::from(*layer)).collect(),
+        by: by.into(),
+    }
+}
+
+/// From rules 17 the view carries the merges claimed in the record, followed
+/// as made whole: a claim taken, another, one ended.
+#[test]
+fn a_view_followed_through_claims_of_merges_is_the_view_made_whole() {
+    let mut start = Agreed::default();
+    let Ok(_) = start.put::<virtax_cluster::state::Volumes>(volume("d-a", &["a-0", "a-1"], "a-2"));
+    let _ = start.take_touched();
+    let mut states = vec![(start.clone(), Touched::default())];
+    let steps: Vec<Step<'_>> = vec![
+        Box::new(|state| {
+            let Ok(_) = state.put::<virtax_cluster::state::Mergings>(claimed(
+                "a.m1",
+                &["a-0", "a-1"],
+                "worker-0",
+            ));
+        }),
+        Box::new(|state| {
+            let Ok(_) = state.put::<virtax_cluster::state::Mergings>(claimed(
+                "b.m1",
+                &["b-0", "b-1"],
+                "worker-1",
+            ));
+        }),
+        Box::new(|state| {
+            state.delete::<virtax_cluster::state::Mergings>(&String::from("a.m1"));
+        }),
+    ];
+    let mut last = start;
+    for step in steps {
+        let (next, touched) = written(&last, |state| step(state));
+        states.push((next.clone(), touched));
+        last = next;
+    }
+    let whole = from_cluster(&last, &fitted());
+    assert_eq!(
+        whole
+            .claims
+            .keys()
+            .map(|into| into.0.clone())
+            .collect::<Vec<_>>(),
+        ["b.m1"],
+        "the view made whole carries the claims"
+    );
+    follows_as_made_whole(states);
+}

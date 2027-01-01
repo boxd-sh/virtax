@@ -45,6 +45,13 @@ impl Layer {
     }
 }
 
+/// A merge a worker claimed in the record: its run, and the worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claim {
+    pub run: Vec<LayerName>,
+    pub by: NodeName,
+}
+
 /// The layers a merge replaced, kept while a worker may still read them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Replaced {
@@ -359,6 +366,10 @@ pub struct State {
     /// with the workers that may still read them.
     #[serde(default)]
     pub replaced: BTreeMap<LayerName, Replaced>,
+    /// From rules 17: the merges a worker claimed and has not said merged or
+    /// given up, by the merged layer.
+    #[serde(default)]
+    pub claims: BTreeMap<LayerName, Claim>,
     #[serde(default)]
     pub occupied: BTreeSet<(PoolVolumeName, u64)>,
     /// The pieces of the pool the cluster has handed each worker.
@@ -830,6 +841,7 @@ impl State {
             counter: 0,
             volumes: BTreeMap::new(),
             replaced: BTreeMap::new(),
+            claims: BTreeMap::new(),
             layers: BTreeMap::new(),
             memory: BTreeMap::new(),
             points: BTreeMap::new(),

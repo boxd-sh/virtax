@@ -395,6 +395,12 @@ impl Index {
         let places = touched::<PoolPlaces>(since);
         let images = touched::<Images>(since);
         let replaced = touched::<virtax_cluster::state::Replacements>(since);
+        // Few, and read whole again when any of them changed or the kind was
+        // taken in whole.
+        let claims = !matches!(
+            since.keys::<virtax_cluster::state::Mergings>(),
+            TouchedKeys::Some(keys) if keys.is_empty()
+        );
         let asked_on = touched::<virtax_cluster::state::AskedOn>(since);
         let makings = touched::<Makings>(since);
         let disks = touched::<Disks>(since);
@@ -517,6 +523,9 @@ impl Index {
         // Few, and read whole again when any of them changed.
         if !replaced.is_empty() {
             state.replaced = super::replaced_of(agreed);
+        }
+        if claims {
+            state.claims = super::claims_of(agreed);
         }
         if !asked_on.is_empty() {
             state.asked_on = super::asked_on_of(agreed);
