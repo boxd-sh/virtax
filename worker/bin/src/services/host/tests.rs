@@ -16,6 +16,10 @@ if [ -n "$SETUID" ]; then "$SETUID" -u > "$OUT/setuid.$$" 2>&1; fi
 if [ -n "$FUSE" ]; then mkdir "$OUT/m.$$"; python3 "$FUSE" "$OUT/m.$$" > "$OUT/fuse.$$" 2>&1; fi
 printf '%s\n' "$@" > "$OUT/.args.$$"
 mv "$OUT/.args.$$" "$OUT/args.$$"
+if [ -n "$HELPER" ]; then
+  ( if [ -n "$HELPER_STUBBORN" ]; then trap '' TERM; fi; exec sleep 600 ) &
+  echo "$!" > "$OUT/helper.$$"
+fi
 if [ -n "$END" ]; then exit 3; fi
 exec sleep 600
 "#;
@@ -2705,4 +2709,112 @@ async fn as_root_a_service_reaches_what_is_its_own_and_no_other_user_enters_its_
         "the directory of them all is not listed, and the service's own is not entered"
     );
     stop.cancel();
+}
+
+impl Trial {
+    /// The helpers each copy started, oldest first.
+    fn helpers(&self) -> Vec<u32> {
+        let mut found: Vec<(std::time::SystemTime, u32)> = fs::read_dir(&self.out)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("helper."))
+            .filter_map(|entry| {
+                let made = entry.metadata().ok()?.modified().ok()?;
+                let pid = fs::read_to_string(entry.path()).ok()?.trim().parse().ok()?;
+                Some((made, pid))
+            })
+            .collect();
+        found.sort();
+        found.into_iter().map(|(_, pid)| pid).collect()
+    }
+
+    async fn until_helpers(&self, count: usize) -> Vec<u32> {
+        for _ in 0..500 {
+            let found = self.helpers();
+            if found.len() >= count {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{count} helpers are started: {:?}", self.helpers());
+    }
+}
+
+/// A service that ends again and again, each copy leaving a helper of its
+/// group running: each copy's helper is ended before the next copy starts,
+/// so after three starts only the last copy's can be left.
+#[tokio::test]
+async fn a_service_that_keeps_ending_leaves_no_helper_of_a_copy_before() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let stop = CancellationToken::new();
+    trial
+        .hosts()
+        .keep(&[trial.service(r#", END = "yes", HELPER = "yes""#)], &stop);
+    trial.until_ran(3).await;
+    let helpers = trial.until_helpers(3).await;
+    let (last, before) = helpers.split_last().expect("helpers");
+    let left: Vec<&u32> = before.iter().filter(|pid| runs(**pid)).collect();
+    assert!(
+        left.is_empty(),
+        "the helpers of the copies before run on: {left:?} of {before:?}"
+    );
+    stop.cancel();
+    kill(*last);
+}
+
+/// A service the configuration no longer lists whose helper ignores the ask
+/// to end: its program ends at once, and the helper is killed once the
+/// patience is over.
+#[tokio::test]
+async fn a_service_no_longer_listed_has_its_stubborn_helper_killed_after_the_patience() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let old = trial
+        .started_by_a_worker_before(&trial.service(r#", HELPER = "yes", HELPER_STUBBORN = "yes""#))
+        .await;
+    let [helper] = trial.until_helpers(1).await[..] else {
+        panic!("one helper");
+    };
+    let since = Instant::now();
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[], &again);
+    until_ended(old).await;
+    tokio::time::sleep(PATIENCE / 2).await;
+    assert!(
+        runs(helper),
+        "it ignores the ask, so it runs until the patience is over"
+    );
+    until_ended(helper).await;
+    assert!(since.elapsed() >= PATIENCE);
+    again.cancel();
+}
+
+/// A copy whose program ended while the worker was down left its helper
+/// running: the worker, started again, ends the helper before it starts
+/// another copy.
+#[tokio::test]
+async fn a_helper_left_by_a_copy_that_ended_while_the_worker_was_down_is_ended_first() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let service = trial.service(r#", HELPER = "yes""#);
+    let old = trial.started_by_a_worker_before(&service).await;
+    let [helper] = trial.until_helpers(1).await[..] else {
+        panic!("one helper");
+    };
+    kill(old);
+    until_ended(old).await;
+    assert!(runs(helper), "the helper outlives its program");
+    let again = CancellationToken::new();
+    trial.hosts().keep(std::slice::from_ref(&service), &again);
+    until_ended(helper).await;
+    let started = trial.until_started(2).await;
+    assert_eq!(started.len(), 2, "another copy starts");
+    again.cancel();
+    if let Some(pid) = trial.pid() {
+        kill(pid);
+    }
+    for pid in trial.helpers() {
+        kill(pid);
+    }
 }

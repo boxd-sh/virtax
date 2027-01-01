@@ -346,30 +346,137 @@ fn stat(pid: u32) -> Option<Stat> {
     })
 }
 
+/// The copy a group's processes are of: the group its program led, the
+/// program's start, and the user it runs as when it has one of its own.
+#[derive(Clone, Copy)]
+struct Copy {
+    group: u32,
+    started: u64,
+    uid: Option<u32>,
+}
+
+impl Copy {
+    /// Whether the group is still this copy's: never the worker's own group
+    /// or itself, and its leader either the copy's program (by its start) or
+    /// no process at all. A group's number is not handed to a new process
+    /// while any process of the group lives, so a group whose leader is gone
+    /// is the same group; one whose leader is another process is another's.
+    fn still_ours(&self) -> bool {
+        let me = std::process::id();
+        let mine = u32::try_from(nix::unistd::getpgrp().as_raw()).unwrap_or(0);
+        if self.group <= 1 || self.group == me || self.group == mine {
+            return false;
+        }
+        stat(self.group).is_none_or(|leader| leader.started == self.started)
+    }
+
+    /// The live processes of the copy's group: of its group, started no
+    /// sooner than its program, of its user when it has one, and never the
+    /// worker itself.
+    fn members(&self) -> Vec<u32> {
+        use std::os::unix::fs::MetadataExt;
+        let me = std::process::id();
+        fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+                let found = stat(pid)?;
+                let owner = entry.metadata().ok()?.uid();
+                (pid != me
+                    && found.group == self.group
+                    && found.started >= self.started
+                    && !matches!(found.state, 'Z' | 'X')
+                    && self.uid.is_none_or(|uid| uid == owner))
+                .then_some(pid)
+            })
+            .collect()
+    }
+
+    /// Sends `signal` to the copy's group, checked again just before: only
+    /// while it is still the copy's and some process of it lives.
+    fn signal(&self, signal: nix::sys::signal::Signal) -> bool {
+        let Ok(raw) = i32::try_from(self.group) else {
+            return false;
+        };
+        if !self.still_ours() || self.members().is_empty() {
+            return false;
+        }
+        nix::sys::signal::killpg(nix::unistd::Pid::from_raw(raw), signal).is_ok()
+    }
+
+    /// Waits while some process of the group lives, until `until` has passed
+    /// since `since`: whether all of it ended.
+    fn gone_within(&self, since: Instant, until: Duration) -> bool {
+        while self.still_ours() && !self.members().is_empty() {
+            if since.elapsed() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    }
+}
+
+/// The user a service's processes run as, when it has one of its own: the
+/// owner of its directory to keep things in, which is the service's.
+fn user_of(root: &Path, service: &str) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = fs::symlink_metadata(root.join(service).join(DATA))
+        .ok()?
+        .uid();
+    let worker = fs::metadata("/proc/self").ok()?.uid();
+    (owner != worker).then_some(owner)
+}
+
 /// Whether the process `pid` that started at `started` still runs: not gone,
 /// not another that took its number, not a zombie waiting to be reaped.
 fn alive(pid: u32, started: u64) -> bool {
     stat(pid).is_some_and(|stat| stat.started == started && !matches!(stat.state, 'Z' | 'X'))
 }
 
-/// Ends a copy as a stop ends a process: its group is asked to end, given
-/// PATIENCE, and killed if it is still there.
-fn end(service: &str, pid: u32, started: u64) {
-    let Some(stat) = stat(pid).filter(|stat| stat.started == started) else {
+/// Ends a copy as a stop ends a process: all of its group is asked to end,
+/// given PATIENCE, and what is left of it killed. The program may be gone
+/// already, its helpers not: a group that outlives its program is ended all
+/// the same. A copy whose program leads no group of its own (one found from
+/// before the groups) is ended alone, as before.
+fn end(service: &str, pid: u32, started: u64, uid: Option<u32>) {
+    if let Some(leader) = stat(pid).filter(|found| found.started == started)
+        && leader.group != pid
+    {
+        end_alone(service, pid, started);
         return;
+    }
+    let copy = Copy {
+        group: pid,
+        started,
+        uid,
     };
+    if !copy.signal(nix::sys::signal::Signal::SIGTERM) {
+        return;
+    }
+    let since = Instant::now();
+    if !copy.gone_within(since, PATIENCE) {
+        tracing::warn!(
+            service,
+            pid,
+            left = copy.members().len(),
+            "a host service did not end in time, all of it; what is left of it is killed"
+        );
+        copy.signal(nix::sys::signal::Signal::SIGKILL);
+        copy.gone_within(since, PATIENCE * 2);
+    }
+    tracing::info!(service, pid, "a host service is ended, all of it");
+}
+
+/// Ends a copy's program alone: asked to end, given PATIENCE, then killed.
+fn end_alone(service: &str, pid: u32, started: u64) {
     let Ok(raw) = i32::try_from(pid) else {
         return;
     };
     let target = nix::unistd::Pid::from_raw(raw);
-    let send = |signal| {
-        let _ = if stat.group == pid {
-            nix::sys::signal::killpg(target, signal)
-        } else {
-            nix::sys::signal::kill(target, signal)
-        };
-    };
-    send(nix::sys::signal::Signal::SIGTERM);
+    let _ = nix::sys::signal::kill(target, nix::sys::signal::Signal::SIGTERM);
     let since = Instant::now();
     while alive(pid, started) && since.elapsed() < PATIENCE {
         std::thread::sleep(Duration::from_millis(50));
@@ -380,7 +487,7 @@ fn end(service: &str, pid: u32, started: u64) {
             pid,
             "a host service did not end in time; it is killed"
         );
-        send(nix::sys::signal::Signal::SIGKILL);
+        let _ = nix::sys::signal::kill(target, nix::sys::signal::Signal::SIGKILL);
         while alive(pid, started) && since.elapsed() < PATIENCE * 2 {
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -437,13 +544,13 @@ impl Hosts {
                 .collect()
         };
         for (name, pidfile) in unlisted(&self.pids) {
-            if let Some((pid, started)) = found(&pidfile) {
+            if let Some((pid, started)) = recorded(&pidfile) {
                 tracing::info!(
                     service = name,
                     pid,
-                    "a host service the configuration no longer lists is ended"
+                    "a host service the configuration no longer lists is ended, all it started with it"
                 );
-                end(&name, pid, started);
+                end(&name, pid, started, user_of(&self.root, &name));
             }
             if let Err(error) = fs::remove_file(&pidfile) {
                 tracing::warn!(service = name, "its pid file cannot be removed: {error}");
@@ -689,12 +796,19 @@ impl Hosts {
                     // its pid file holds once the new one is ready to start.
                     continue;
                 };
+                // What the copy started is the service's too and ends with
+                // it, before the next copy starts.
+                if let Some((pid, started)) = recorded(&place.pid) {
+                    let (service, uid) = (name.clone(), user_of(&self.root, &name));
+                    let _ =
+                        tokio::task::spawn_blocking(move || end(&service, pid, started, uid)).await;
+                }
                 let _ = fs::remove_file(&place.pid);
                 tracing::warn!(
                     service = name,
                     pid = process.pid(),
                     ended,
-                    "a host service ended; it is started again"
+                    "a host service ended, and all it started with it; it is started again"
                 );
                 if since.elapsed() >= STEADY {
                     pause = FIRST_PAUSE;
@@ -720,6 +834,14 @@ impl Hosts {
         private_directory(&self.pids)?;
         private_directory(&self.pids.join(STARTED))?;
         let mut replacing = None;
+        // A copy whose program ended while the worker was down may have left
+        // what it started running: it is ended before another copy starts.
+        if let Some((pid, started)) = recorded(&place.pid)
+            && !alive(pid, started)
+        {
+            end(name, pid, started, user.map(|(uid, _)| uid));
+            let _ = fs::remove_file(&place.pid);
+        }
         if let Some((pid, started)) = found(&place.pid) {
             let process = Process::Found { pid, started };
             match self.compare(service) {
@@ -907,7 +1029,7 @@ impl Hosts {
             });
         }
         if let Some((pid, started)) = replacing {
-            end(name, pid, started);
+            end(name, pid, started, user.map(|(uid, _)| uid));
             let _ = fs::remove_file(&place.pid);
         }
         let child = command
@@ -1056,10 +1178,15 @@ fn on_this_worker(service: &HostService) -> anyhow::Result<()> {
 /// The process named in `pidfile`, when it still runs: the same process, with
 /// the start the file recorded, and not another that took its number since.
 fn found(pidfile: &Path) -> Option<(u32, u64)> {
+    recorded(pidfile).filter(|(pid, started)| alive(*pid, *started))
+}
+
+/// The process `pidfile` names and the start it recorded, whether it still
+/// runs or not: what is left of its group is ended by it.
+fn recorded(pidfile: &Path) -> Option<(u32, u64)> {
     let text = fs::read_to_string(pidfile).ok()?;
     let (pid, started) = text.trim().split_once(' ')?;
-    let (pid, started): (u32, u64) = (pid.parse().ok()?, started.parse().ok()?);
-    alive(pid, started).then_some((pid, started))
+    Some((pid.parse().ok()?, started.parse().ok()?))
 }
 
 /// `directory`, made when it is not there, open to the worker's user alone
