@@ -647,6 +647,9 @@ pub struct VhostUserBlock {
     changes: Option<Changes>,
     ready: Ready,
     leaving: Arc<Leaving>,
+    /// Whether what it says of its joins is said at debug: a block of a
+    /// machine booted by a restart only counted.
+    quiet: Arc<std::sync::atomic::AtomicBool>,
     /// What the guest was last shown, kept when its link is let go: a link
     /// joined again at another size is told the guest ([`Self::joined`]).
     shown: Option<Arc<Shown>>,
@@ -657,6 +660,13 @@ impl VhostUserBlock {
     #[must_use]
     pub fn leaving_with(mut self, leaving: Arc<Leaving>) -> Self {
         self.leaving = leaving;
+        self
+    }
+
+    /// Shares with the machine whether its devices' lines are quiet.
+    #[must_use]
+    pub fn quiet_with(mut self, quiet: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.quiet = quiet;
         self
     }
 
@@ -681,6 +691,7 @@ impl VhostUserBlock {
             changes: None,
             ready: Ready::default(),
             leaving: Arc::default(),
+            quiet: Arc::default(),
             shown: None,
         })
     }
@@ -712,6 +723,7 @@ impl VhostUserBlock {
             changes: None,
             ready: Ready::default(),
             leaving: Arc::default(),
+            quiet: Arc::default(),
             shown: None,
         }
     }
@@ -743,7 +755,7 @@ impl VhostUserBlock {
             tracing::warn!(volume = %self.volume, error = format!("{error:#}"), "cannot listen for the block's changes");
         }
         let took_us = started.elapsed().as_micros();
-        if crate::vm::restart_only_counted() {
+        if self.quiet.load(std::sync::atomic::Ordering::Relaxed) {
             tracing::debug!(volume = %self.join.volume, took_us, "a block is joined to the storage server");
         } else {
             tracing::info!(volume = %self.join.volume, took_us, "a block is joined to the storage server");

@@ -1444,27 +1444,3 @@ fn a_machine_restarting_itself_hundreds_of_times_is_said_a_bounded_number_of_tim
         "600 s of restarts: ten, then one line a minute"
     );
 }
-
-/// What the devices say of a restart (a block joined at the new boot, the
-/// tap's frames at the old machine's drop) follows the restart: of 300
-/// restarts 30 ms apart, the first ten are said at info and the rest only
-/// at debug; a boot by order says them again.
-#[test]
-fn what_devices_say_of_restarts_beyond_the_first_ten_is_said_at_debug_alone() {
-    let mut restarts = virtax_program::restarts::Restarts::default();
-    let mut now = std::time::Instant::now();
-    let mut said = 0;
-    for _ in 0..300 {
-        now += Duration::from_millis(30);
-        crate::vm::restart_counted(!restarts.seen(now, 1).each());
-        if !crate::vm::restart_only_counted() {
-            said += 1;
-        }
-    }
-    assert_eq!(said, 10);
-    crate::vm::restart_counted(false);
-    assert!(
-        !crate::vm::restart_only_counted(),
-        "a boot by order says its devices again"
-    );
-}

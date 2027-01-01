@@ -106,36 +106,6 @@ pub struct Setup<'a> {
     pub endings: UnboundedSender<Ending>,
 }
 
-/// When the machine's last restart that was only counted, not said, came, in
-/// milliseconds since the vmm began (0: none): for a minute after it, what its
-/// letting go and its boot say of its devices is said at debug, so that a
-/// restart beyond the first writes nothing but the count. A vmm holds one
-/// machine, so this is the vmm's.
-static RESTART_COUNTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn since_the_vmm_began() -> u64 {
-    static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let began = *BEGAN.get_or_init(std::time::Instant::now);
-    u64::try_from(began.elapsed().as_millis())
-        .unwrap_or(u64::MAX)
-        .max(1)
-}
-
-/// Says whether the machine's restart now under way is only counted.
-pub fn restart_counted(counted: bool) {
-    let at = if counted { since_the_vmm_began() } else { 0 };
-    RESTART_COUNTED.store(at, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether what a device says now is of a restart only counted: one within
-/// the minute after it.
-pub fn restart_only_counted() -> bool {
-    let at = RESTART_COUNTED.load(std::sync::atomic::Ordering::Relaxed);
-    at != 0
-        && since_the_vmm_began().saturating_sub(at)
-            < u64::try_from(virtax_program::restarts::SINCE.as_millis()).unwrap_or(u64::MAX)
-}
-
 pub enum Beginning<'a> {
     Boot,
     /// A boot of a machine that restarted itself: as [`Beginning::Boot`],
@@ -279,6 +249,10 @@ pub struct Maker {
     joins: Arc<Joins>,
     /// How the machine's disks end with it (`vhost_user::Leaving`).
     leaving: Arc<virtio::vhost_user::Leaving>,
+    /// Whether the machine's devices say at debug what they say of a
+    /// restart: set for a machine booted by a restart only counted, and for
+    /// one let go at such a restart.
+    quiet: Arc<std::sync::atomic::AtomicBool>,
     routes: Arc<Routes>,
     windows: Arc<Windows>,
     guest: vm_memory::GuestMemoryMmap,
@@ -552,7 +526,8 @@ impl Maker {
                     self.queues(),
                     queues,
                 )
-                .leaving_with(self.leaving.clone()),
+                .leaving_with(self.leaving.clone())
+                .quiet_with(self.quiet.clone()),
             ),
             (None, None) => {
                 let lease = storage.attach(&block.volume, &block.name)?;
@@ -568,7 +543,8 @@ impl Maker {
                             block.name
                         )
                     })?
-                    .leaving_with(self.leaving.clone()),
+                    .leaving_with(self.leaving.clone())
+                    .quiet_with(self.quiet.clone()),
                 )
             }
         };
@@ -607,7 +583,8 @@ impl Maker {
             virtio::net::Unmade::Owned { path, error } => {
                 anyhow::anyhow!("cannot set up {path} for the net {}: {error:#}", net.name)
             }
-        })?;
+        })?
+        .quiet_with(self.quiet.clone());
         Ok((
             Label {
                 kind: saved::Kind::Net,
@@ -1337,6 +1314,7 @@ impl Built {
         let maker = Arc::new(Maker {
             joins: Arc::default(),
             leaving: Arc::default(),
+            quiet: Arc::default(),
             routes: routes.clone(),
             windows,
             guest: guest.clone(),
@@ -1887,6 +1865,14 @@ impl Vm {
         self.maker.leaving.clone()
     }
 
+    /// Has what the machine's devices say as it is let go said at debug:
+    /// a machine whose restart is only counted.
+    pub fn quiet(&self) {
+        self.maker
+            .quiet
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn start(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
         Self::start_as(setup, beginning, Wanted::Run)
     }
@@ -1904,7 +1890,12 @@ impl Vm {
             Beginning::Boot | Beginning::Restart { .. } => {
                 let shape = Shape::of_machine(setup.machine)?;
                 let mut built = Built::make(setup, shape, false)?;
-                built.steps.quiet = matches!(beginning, Beginning::Restart { said: false });
+                let quiet = matches!(beginning, Beginning::Restart { said: false });
+                built.steps.quiet = quiet;
+                built
+                    .maker
+                    .quiet
+                    .store(quiet, std::sync::atomic::Ordering::Relaxed);
                 comeback::booted(&built.guest)?;
                 let entry = arch::boot(
                     &built.guest,

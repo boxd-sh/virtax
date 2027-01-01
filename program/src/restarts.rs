@@ -40,6 +40,22 @@ pub struct Restarts {
 }
 
 impl Restarts {
+    /// None seen yet.
+    pub const fn new() -> Self {
+        Self {
+            each: 0,
+            untold: 0,
+            last: None,
+            told: None,
+        }
+    }
+
+    /// The restarts counted and not yet said, taken: said with the line of
+    /// the machine's end, so that none goes unsaid.
+    pub fn untold(&mut self) -> u64 {
+        std::mem::take(&mut self.untold)
+    }
+
     /// `count` restarts seen at `now` (more than one where several came
     /// between two looks): what is said of them.
     pub fn seen(&mut self, now: Instant, count: u64) -> Said {
@@ -56,9 +72,10 @@ impl Restarts {
         if self.each < EACH {
             self.each += 1;
             self.told = Some(now);
-            return Said::Each {
-                untold: std::mem::take(&mut self.untold),
-            };
+            // Several seen at once are said as one; the rest are counted.
+            let untold = std::mem::take(&mut self.untold);
+            self.untold = count - 1;
+            return Said::Each { untold };
         }
         self.untold += count;
         let since = self.told.unwrap_or(now);
@@ -72,6 +89,32 @@ impl Restarts {
             over,
         }
     }
+}
+
+/// Says a line a machine can cause at will as the rule for restarts says it:
+/// each of the first [`EACH`] after a minute without it, and beyond them only
+/// how many more there were (`repeated`, over `over_s` seconds), at most once
+/// a [`SINCE`]. The count is kept per place it is written from: in a vmm,
+/// which holds one machine, per machine and per line. The same arguments as
+/// `tracing`'s, its level first: `sparingly!(warn, device = %name, "…")`.
+#[macro_export]
+macro_rules! sparingly {
+    ($level:ident, $($arg:tt)+) => {{
+        static SAID: ::std::sync::Mutex<$crate::restarts::Restarts> =
+            ::std::sync::Mutex::new($crate::restarts::Restarts::new());
+        let said = SAID
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
+            .seen(::std::time::Instant::now(), 1);
+        match said {
+            $crate::restarts::Said::Each { untold: 0 } => ::tracing::$level!($($arg)+),
+            $crate::restarts::Said::Each { untold } => ::tracing::$level!(untold, $($arg)+),
+            $crate::restarts::Said::Since { restarts, over } => {
+                ::tracing::$level!(repeated = restarts, over_s = over.as_secs(), $($arg)+)
+            }
+            $crate::restarts::Said::Nothing => {}
+        }
+    }};
 }
 
 #[cfg(test)]
@@ -145,10 +188,29 @@ mod tests {
     }
 
     #[test]
-    fn several_restarts_seen_at_once_are_said_once() {
+    fn several_restarts_seen_at_once_are_said_once_and_the_rest_counted() {
         let mut restarts = Restarts::default();
         let now = Instant::now();
         assert_eq!(restarts.seen(now, 300), Said::Each { untold: 0 });
         assert_eq!(restarts.seen(now, 0), Said::Nothing);
+        assert_eq!(
+            restarts.untold(),
+            299,
+            "the rest are counted, for the end's line"
+        );
+        assert_eq!(restarts.untold(), 0, "and taken");
+    }
+
+    /// 500 restarts and then the machine's end: the 490 not said one by one
+    /// are there for the end's line, whether a minute passed or not.
+    #[test]
+    fn restarts_not_said_one_by_one_are_left_for_the_end() {
+        let mut restarts = Restarts::default();
+        let mut now = Instant::now();
+        for _ in 0..500 {
+            now += Duration::from_millis(30);
+            restarts.seen(now, 1);
+        }
+        assert_eq!(restarts.untold(), 490);
     }
 }

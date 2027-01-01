@@ -10023,6 +10023,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 says_how_it_arrived(here && without, id);
                 running.phase = phase;
                 running.has = has;
+                if !matches!(phase, Phase::Running | Phase::Paused) {
+                    let untold = running.restarts.untold();
+                    if untold > 0 {
+                        tracing::info!(%id, untold, "the machine restarted itself {untold} more times, not said one by one, before it ended");
+                    }
+                }
                 self.why_ended = why_ended;
                 self.faulted = faulted;
                 if phase == Phase::Paused {

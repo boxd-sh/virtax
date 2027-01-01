@@ -167,6 +167,9 @@ struct Pair {
 type Device = Vhost<Arc<GuestMemoryMmap>>;
 
 pub struct Net {
+    /// Whether what it says as the vmm lets it go is said at debug: a net of
+    /// a machine whose restart is only counted.
+    quiet: Arc<std::sync::atomic::AtomicBool>,
     mac: Mac,
     largest: u16,
     tap: String,
@@ -180,6 +183,13 @@ pub struct Net {
 }
 
 impl Net {
+    /// Shares with the machine whether its devices' lines are quiet.
+    #[must_use]
+    pub fn quiet_with(mut self, quiet: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.quiet = quiet;
+        self
+    }
+
     /// A net of `pairs` queue pairs on `tap`, each served through a device
     /// of [`VHOST_NET`] opened and owned now, as the machine is built: a host
     /// that cannot give them fails the machine's start, and never leaves a
@@ -201,6 +211,7 @@ impl Net {
             .collect::<Result<Vec<_>, Unmade>>()?;
         let taps = Arc::new(Queues::open(tap, pairs).map_err(Unmade::Tap)?);
         Ok(Self {
+            quiet: Arc::default(),
             mac,
             largest,
             tap: tap.to_owned(),
@@ -505,7 +516,7 @@ impl Drop for Net {
             std::fs::read_to_string(format!("/sys/class/net/{}/statistics/tx_dropped", self.tap))
                 .ok()
                 .and_then(|text| text.trim().parse::<u64>().ok());
-        if crate::vm::restart_only_counted() {
+        if self.quiet.load(std::sync::atomic::Ordering::Relaxed) {
             tracing::debug!(tap = %self.tap, unread, ?dropped, changes, "the frames left unread on the tap as the vmm lets it go, those it dropped, and the tap's queues attached or detached");
         } else {
             tracing::info!(tap = %self.tap, unread, ?dropped, changes, "the frames left unread on the tap as the vmm lets it go, those it dropped, and the tap's queues attached or detached");

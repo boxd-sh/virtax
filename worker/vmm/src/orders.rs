@@ -187,7 +187,16 @@ const SWITCHED_OFF: &str = "the machine switched itself off";
 /// The machine of `held` stopped by its own `ending`, which restarts it only
 /// while it runs: why it ended, by a fault or by switching itself off, is
 /// kept until it boots again.
+/// Says the restarts of `held` counted and not yet said, at its end.
+fn said_untold(held: &mut Held) {
+    let untold = held.restarts.untold();
+    if untold > 0 {
+        tracing::info!(machine = %held.machine.id, untold, "the machine restarted itself {untold} more times, not said one by one, before it ended");
+    }
+}
+
 fn stopped_by(held: &mut Held, ending: Ending) {
+    said_untold(held);
     match ending {
         Ending::Reset => {
             tracing::info!(machine = %held.machine.id, "the machine restarted itself as it was being stopped; it stays stopped");
@@ -925,9 +934,6 @@ impl Shared {
         paused: bool,
         restart: Option<bool>,
     ) -> anyhow::Result<()> {
-        if restart.is_none() {
-            crate::vm::restart_counted(false);
-        }
         let named: Vec<&str> = held
             .fittings
             .taps
@@ -1135,7 +1141,11 @@ impl Shared {
             let said =
                 (vm.is_some() && matches!(ending, Ending::Reset) && held.phase == Phase::Running)
                     .then(|| held.restarts.seen(std::time::Instant::now(), 1));
-            crate::vm::restart_counted(said.is_some_and(|said| !said.each()));
+            if said.is_some_and(|said| !said.each())
+                && let Some(vm) = &vm
+            {
+                vm.quiet();
+            }
             (vm, said)
         };
         let (Some(vm), said) = vm else {
@@ -1175,6 +1185,7 @@ impl Shared {
                 let why = format!(
                     "it restarted itself, and the storage server of its disk {disks} did not let go of its memory in time: it is not started again over memory a request from before the restart could still be answered into"
                 );
+                said_untold(held);
                 tracing::error!(machine = %held.machine.id, %why, "the machine does not start again");
                 held.why_ended = Some(why);
                 held.faulted = true;
@@ -1718,6 +1729,7 @@ impl vmm_server::Vmm for Orders {
                 vm.going();
             }
             held.vm = None;
+            said_untold(held);
             held.phase = Phase::Stopped;
             let reply = busy(held);
             shared.publish(&holding);

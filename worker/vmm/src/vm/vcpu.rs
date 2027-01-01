@@ -328,7 +328,10 @@ impl Hypervisor {
     /// Keeps that a hypervisor was seen, where `seen`.
     pub fn saw(&self, seen: bool) {
         if seen && !self.seen.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::info!(
+            // Seen anew at every boot: a guest that runs a hypervisor and
+            // restarts itself has it said within the bound of its restarts.
+            virtax_program::sparingly!(
+                info,
                 "the machine runs a hypervisor of its own: it is kept so, and moves only to a worker whose vmm reads its nested state"
             );
         }
@@ -707,3 +710,66 @@ mod settle_tests;
 #[cfg(test)]
 #[path = "vcpu_alone_tests.rs"]
 mod alone_tests;
+
+#[cfg(test)]
+mod hypervisor_said_tests {
+    use super::Hypervisor;
+
+    #[derive(Clone, Default)]
+    struct Kept(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Kept {
+        type Writer = Kept;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn kept_logs() -> (Kept, tracing::subscriber::DefaultGuard, tracing::Dispatch) {
+        let kept = Kept::default();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(kept.clone())
+                .finish(),
+        );
+        (
+            kept,
+            guard,
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+        )
+    }
+
+    /// A guest that runs a hypervisor and restarts itself a thousand times
+    /// has a new Hypervisor seen at each boot: the line says it a bounded
+    /// number of times.
+    #[test]
+    fn a_hypervisor_seen_at_a_thousand_boots_is_said_a_bounded_number_of_times() {
+        let (kept, _logs, _not_alone) = kept_logs();
+        for _ in 0..1000 {
+            Hypervisor::new(true, false).saw(true);
+        }
+        let lines = String::from_utf8(kept.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("the machine runs a hypervisor of its own"))
+            .count();
+        assert!(
+            (1..=virtax_program::restarts::EACH as usize + 1).contains(&lines),
+            "written {lines} times for 1000"
+        );
+    }
+}
