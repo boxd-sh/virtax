@@ -1804,6 +1804,8 @@ struct FailedPart {
     model: Model,
     first: Vec<u8>,
     second: Vec<u8>,
+    /// Where the log ended after the second write: the third's batch on.
+    second_end: u64,
 }
 
 /// A part of worker-0's copy whose sync fails while its pages are dirty,
@@ -1840,6 +1842,7 @@ fn a_part_whose_sync_failed_waits_to_be_pushed(
         thread::sleep(Duration::from_millis(5));
     }
     let second = model.bytes.clone();
+    let second_end = stats(&engine, "v-0").end;
     // Past the first segment: its sync, behind the writes, fails with its
     // pages dirty.
     for index in 2..6u64 {
@@ -1855,6 +1858,7 @@ fn a_part_whose_sync_failed_waits_to_be_pushed(
         model,
         first,
         second,
+        second_end,
     }
 }
 
@@ -2544,6 +2548,7 @@ fn a_read_of_a_failed_part_the_pool_lacks_waits_for_the_push_and_reads_as_writte
         disk,
         held,
         second,
+        second_end,
         ..
     } = a_part_whose_sync_failed_waits_to_be_pushed(&place, &root);
     let part = place.dir.path().join("worker-0/layers/v-0/0");
@@ -2553,8 +2558,7 @@ fn a_read_of_a_failed_part_the_pool_lacks_waits_for_the_push_and_reads_as_writte
             .write(true)
             .open(&part)
             .expect("the failed part");
-        let len = file.metadata().expect("its size").len();
-        file.write_all_at(&vec![0; len as usize], 0)
+        file.write_all_at(&vec![0; second_end as usize], 0)
             .expect("its pages handed back as zeros");
     }
     let reading = {
