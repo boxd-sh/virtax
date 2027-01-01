@@ -175,6 +175,7 @@ async fn boots_a_machine_and_follows_what_it_does() {
         .into_inner();
     changes.message().await.unwrap();
 
+    let under_kept = std::sync::Mutex::new(None);
     let layered = optional("VIRTAX_TRY_MODULE").map(|_| {
         let control = virtax_host_module::Control::open().expect("the host module is loaded");
         // VIRTAX_TRY_UNDER: the machine's memory is over a layer that holds a
@@ -201,6 +202,7 @@ async fn boots_a_machine_and_follows_what_it_does() {
                     .unwrap()
                     .unwrap();
                 println!("virtax-try: the machine's memory is over a layer of {} MiB, every byte {byte:#04x}", memory >> 20);
+                *under_kept.lock().unwrap() = Some((layer.clone(), path));
                 vec![layer]
             })
             .unwrap_or_default();
@@ -482,4 +484,19 @@ async fn boots_a_machine_and_follows_what_it_does() {
     drop(console);
     drop(vmm);
     assert!(running.stop().await.success());
+    // What the test made in the host module goes with it: its region, the
+    // region's layers and the layer of old memory under it.
+    if let Some((control, region, _)) = &layered {
+        let gone = control.remove(&region.name).unwrap();
+        println!("virtax-try: the region is removed: {gone:?}");
+        let mut layers = vec![region.chain.own.clone()];
+        let kept = under_kept.lock().unwrap().take();
+        if let Some((layer, path)) = kept {
+            layers.push(layer);
+            std::fs::remove_file(path).unwrap();
+        }
+        for layer in layers {
+            let _ = control.forget(&layer);
+        }
+    }
 }
