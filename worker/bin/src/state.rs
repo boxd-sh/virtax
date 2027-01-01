@@ -55,7 +55,9 @@ pub struct Remakes(std::sync::Mutex<RemakesAsked>);
 
 #[derive(Debug, Default)]
 struct RemakesAsked {
-    asked: BTreeMap<String, (LayerName, u64)>,
+    /// Each remake asked, by digest: the old block, the places it needs, and
+    /// the disk that asked it.
+    asked: BTreeMap<String, (LayerName, u64, VolumeName)>,
     /// The images whose disks were made from their older block for want of
     /// room, said once each.
     said: BTreeSet<String>,
@@ -75,24 +77,39 @@ impl Remakes {
     /// The conversion `node` asks a disk resolved to `digest` be made by,
     /// [`State::conversion_asked`] counting what the remakes it asked before
     /// still need; a remake it asks is counted from then on.
-    pub fn asked(&self, state: &State, node: &NodeName, digest: &str) -> u32 {
+    /// An ask stands while the image is not made anew by this conversion and
+    /// a making of it is under way here: the disk that asked still being
+    /// made (before the record took its word, or waiting for the image), or
+    /// a disk being made from that digest. One whose disk was removed, or
+    /// whose making failed with no other under way, is dropped, so that it
+    /// holds back no other remake, and the image's next disk is checked for
+    /// room as the first was.
+    pub fn asked(&self, state: &State, node: &NodeName, digest: &str, disk: &VolumeName) -> u32 {
         let mut remakes = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let RemakesAsked { asked, said } = &mut *remakes;
-        asked.retain(|digest, _| {
-            state
+        asked.retain(|digest, (_, _, asking)| {
+            let not_remade = state
                 .image_rows
                 .get(digest)
-                .is_some_and(|row| !(row.made && row.conversion >= virtax_images::CONVERSION))
+                .is_some_and(|row| !(row.made && row.conversion >= virtax_images::CONVERSION));
+            let under_way = state.making.contains_key(asking)
+                || state.making.values().any(|making| {
+                    matches!(&making.step, Step::Make {
+                        source: Source::Image { digest: made, .. },
+                        ..
+                    } if made.0 == *digest)
+                });
+            not_remade && under_way
         });
         if asked.contains_key(digest) {
             return virtax_images::CONVERSION;
         }
         let still_needed: u64 = asked
             .iter()
-            .map(|(digest, (old, need))| {
+            .map(|(digest, (old, need, _))| {
                 let new = state.image_rows.get(digest).map(|row| &row.layer);
                 let held = new
                     .filter(|new| *new != old)
@@ -106,7 +123,10 @@ impl Remakes {
             Asked::Own => {}
             Asked::Anew { need } => {
                 if let Some(row) = state.image_rows.get(digest) {
-                    asked.insert(String::from(digest), (row.layer.clone(), need));
+                    asked.insert(
+                        String::from(digest),
+                        (row.layer.clone(), need, disk.clone()),
+                    );
                 }
                 said.remove(digest);
             }
@@ -1279,6 +1299,13 @@ impl State {
     /// asked, the disk is made from the block there is, as before those
     /// rules, and the image is made anew at a later disk. A block made
     /// before those rules counts as made by the oldest (0).
+    ///
+    /// The room is reckoned by this worker alone, over its own pieces and
+    /// what is unhanded, counting the remakes it asked itself: two workers
+    /// resolving disks of two older images at once each see room for one.
+    /// So beyond what is kept at most one image's block per further worker
+    /// may be taken, once, at the first disks after a raise; the record does
+    /// not bound it, as that would carry this reckoning into the record.
     pub fn conversion_asked(&self, node: &NodeName, digest: &str, pending: u64) -> Asked {
         let Some(row) = self.image_rows.get(digest) else {
             return Asked::Own;
@@ -2561,6 +2588,86 @@ mod tests {
         state
     }
 
+    /// Disk `disk` being made here, waiting for its image.
+    fn making(state: &mut State, disk: &str) {
+        state.making.insert(
+            VolumeName::from(disk),
+            Making {
+                on: node(),
+                step: Step::Wait,
+            },
+        );
+    }
+
+    /// A remake asked whose disk is removed before the image is made anew,
+    /// with no other making of it under way, is dropped: it holds back no
+    /// other image's remake, and the image's next disk is checked for room
+    /// as the first was. One whose disk is made from the digest stands.
+    #[test]
+    fn a_remake_no_making_is_under_way_for_is_dropped_and_asked_as_the_first() {
+        // 100 places keep 25; 40 taken: room for one remake of 20.
+        let mut state = with_image(100, &[("a", 20), ("b", 20)], 0);
+        making(&mut state, "dsk_a");
+        let remakes = Remakes::default();
+        assert_eq!(
+            remakes.asked(&state, &node(), "a", &VolumeName::from("dsk_a")),
+            virtax_images::CONVERSION
+        );
+        // dsk_a removed before the image was made anew.
+        state.making.remove(&VolumeName::from("dsk_a"));
+        making(&mut state, "dsk_b");
+        assert_eq!(
+            remakes.asked(&state, &node(), "b", &VolumeName::from("dsk_b")),
+            virtax_images::CONVERSION,
+            "a's ask is dropped: it holds back no other"
+        );
+        // a's next disk is checked for room as the first was: b's remake is
+        // counted, and there is none left.
+        making(&mut state, "dsk_a2");
+        assert_eq!(
+            remakes.asked(&state, &node(), "a", &VolumeName::from("dsk_a2")),
+            0,
+            "a's next disk is checked for room, not asked anew at once"
+        );
+    }
+
+    #[test]
+    fn a_remake_whose_image_is_being_made_stands_though_its_disk_is_gone() {
+        let mut state = with_image(100, &[("a", 20), ("b", 20)], 0);
+        making(&mut state, "dsk_a");
+        let remakes = Remakes::default();
+        assert_eq!(
+            remakes.asked(&state, &node(), "a", &VolumeName::from("dsk_a")),
+            virtax_images::CONVERSION
+        );
+        state.making.remove(&VolumeName::from("dsk_a"));
+        state.making.insert(
+            VolumeName::from("dsk_a_maker"),
+            Making {
+                on: node(),
+                step: Step::Make {
+                    source: Source::Image {
+                        image: Image {
+                            image: String::from("registry.example/a:1"),
+                            size: 0,
+                            credentials: None,
+                            architecture: None,
+                        },
+                        digest: ImageDigest::from("a"),
+                    },
+                    layer: LayerName::from("img-a-2"),
+                    before: Before::Nothing,
+                },
+            },
+        );
+        making(&mut state, "dsk_b");
+        assert_eq!(
+            remakes.asked(&state, &node(), "b", &VolumeName::from("dsk_b")),
+            0,
+            "a's remake, its block being made, is still counted"
+        );
+    }
+
     /// From rules 17 an image whose block an older conversion made (or one
     /// made before them, counted as made by the oldest) is asked anew only
     /// while the pool has room for a new block of its size beyond what it
@@ -2627,24 +2734,29 @@ mod tests {
         // 25 + 20 once, not over 25 + 20 + 20.
         let mut state = with_image(100, &[("a", 20), ("b", 20)], 0);
         assert_eq!(state.kept(&node()), 25);
+        making(&mut state, "dsk_a");
+        making(&mut state, "dsk_b");
         let remakes = Remakes::default();
         assert_eq!(
-            remakes.asked(&state, &node(), "a"),
+            remakes.asked(&state, &node(), "a", &VolumeName::from("dsk_a")),
             virtax_images::CONVERSION
         );
         assert_eq!(
-            remakes.asked(&state, &node(), "b"),
+            remakes.asked(&state, &node(), "b", &VolumeName::from("dsk_b")),
             0,
             "counting a's remake"
         );
-        assert_eq!(remakes.asked(&state, &node(), "b"), 0);
+        assert_eq!(
+            remakes.asked(&state, &node(), "b", &VolumeName::from("dsk_b")),
+            0
+        );
         assert_eq!(
             remakes.said(),
             BTreeSet::from([String::from("b")]),
             "b's block kept for want of room is said, once however many of its disks ask"
         );
         assert_eq!(
-            remakes.asked(&state, &node(), "a"),
+            remakes.asked(&state, &node(), "a", &VolumeName::from("dsk_a")),
             virtax_images::CONVERSION,
             "a's second disk asks as its first did: the record makes it anew once"
         );
@@ -2668,13 +2780,13 @@ mod tests {
             row.conversion = virtax_images::CONVERSION;
         }
         assert_eq!(
-            remakes.asked(&state, &node(), "b"),
+            remakes.asked(&state, &node(), "b", &VolumeName::from("dsk_b")),
             0,
             "both of a's blocks held: no room for b's yet"
         );
         state.layers.remove(&LayerName::from("img-a-1"));
         assert_eq!(
-            remakes.asked(&state, &node(), "b"),
+            remakes.asked(&state, &node(), "b", &VolumeName::from("dsk_b")),
             virtax_images::CONVERSION,
             "a's old block gone, b is asked anew"
         );

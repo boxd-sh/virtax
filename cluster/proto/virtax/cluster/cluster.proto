@@ -589,7 +589,10 @@ message Reported {
     // rules 17, counted as made by the oldest). From rules 17, an image whose
     // layer an older conversion than this one made is made anew under the
     // same image for this disk; asked no newer, the disk is made from the
-    // block there is.
+    // block there is. The room is each worker's own reckoning: two workers
+    // resolving disks of two older images at once may each ask one anew, so
+    // beyond what is kept at most one block per further worker is taken,
+    // once, at the first disks after the raise.
     uint32 conversion = 3;
   }
   message Unreadable {

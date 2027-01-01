@@ -7095,7 +7095,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         cluster.register(match resolved {
                             Ok(digest) => {
                                 let conversion =
-                                    remakes.asked(&cluster.state(), &node, &digest.0);
+                                    remakes.asked(&cluster.state(), &node, &digest.0, &disk);
                                 tracing::info!(%disk, %digest, conversion, "the disk's image is resolved");
                                 Change::Resolved {
                                     disk,
