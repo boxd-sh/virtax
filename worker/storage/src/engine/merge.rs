@@ -156,6 +156,18 @@ impl Engine {
             })?);
         }
         let stretches = overlay(maps);
+        // What the merged layer takes on this worker's disk: its data, the
+        // stretches that are not zeros. It is written only once the disk
+        // holds it above the reserve the guests' writes keep, and each step
+        // of it only while it still does, so that no machine's write waits
+        // for a merge.
+        let bytes: u64 = stretches
+            .iter()
+            .filter(|(_, (_, zero))| !*zero)
+            .map(|(start, (end, _))| (end - start) * SECTOR)
+            .sum();
+        let mut room = MergeRoom::default();
+        self.room_for_merge(volume, into, bytes, &mut room)?;
         let source = Disk::new(
             volume.clone(),
             disk.size(),
@@ -185,6 +197,8 @@ impl Engine {
             let to = end * SECTOR;
             while at < to {
                 let len = (to - at).min(STEP);
+                self.room_for_merge(volume, into, len, &mut room)?;
+                room.wrote(len);
                 buffer.resize(len as usize, 0);
                 source.read(at, &mut buffer).map_err(|error| {
                     EngineError::Invalid(format!(
@@ -289,6 +303,56 @@ impl Engine {
         Ok(None)
     }
 
+    /// Waits until this worker's disk holds `bytes` more of a merge into
+    /// `into` above the reserve its guests' writes keep, with a margin of a
+    /// sixty-fourth of the disk: the room keeper is asked for what is
+    /// lacking, and the wait is said once. The disk as last looked at, less
+    /// what the merge wrote since that look (`room`). A disk not looked at
+    /// (no watcher of it here) is not waited for. A merge whose volume is
+    /// not open here any more ends.
+    fn room_for_merge(
+        &self,
+        volume: &VolumeName,
+        into: &LayerName,
+        bytes: u64,
+        room: &mut MergeRoom,
+    ) -> Result<(), EngineError> {
+        let mut said = false;
+        loop {
+            if self.shared.is_stopped() {
+                return Err(EngineError::Stopped);
+            }
+            // A volume let go of here meanwhile merges no more: the merge
+            // ends, unfinished, to be given up.
+            if self.disk(volume).is_none() {
+                return Err(EngineError::NotWarm(volume.clone()));
+            }
+            let Some(seen) = self.local_room() else {
+                return Ok(());
+            };
+            let free = room.free_now(&seen);
+            let want = seen
+                .reserve
+                .saturating_add(seen.total / 64)
+                .saturating_add(bytes);
+            if free >= want {
+                if said {
+                    tracing::info!(layer = %into, free, want, "a merge goes on: the worker's disk holds what it writes above its reserve");
+                }
+                return Ok(());
+            }
+            let freed = self.make_room(want - free);
+            if free.saturating_add(freed) >= want {
+                room.freed(freed);
+                continue;
+            }
+            if !std::mem::replace(&mut said, true) {
+                tracing::warn!(layer = %into, free, want, bytes, reserve = seen.reserve, "a merge waits: the worker's disk does not hold what it writes above the reserve its machines' writes keep, and the room keeper has nothing more to let go of");
+            }
+            std::thread::sleep(MERGE_ROOM_LOOKS);
+        }
+    }
+
     /// Holds `into` as a merge under way here until the guard is dropped,
     /// and as unfinished until it is swapped in or given up. A merge into
     /// it already under way refuses this one.
@@ -299,6 +363,15 @@ impl Engine {
         into: &LayerName,
     ) -> Result<UnderWay<'_>, EngineError> {
         let mut merges = self.merges.lock().map_err(|_| EngineError::Stopped)?;
+        // An `into` is named for its run (a hash of it): one left unfinished
+        // here with another run is another merge's, never this one's.
+        if let Some((of, was)) = merges.unfinished.get(into)
+            && (of != volume || was.as_slice() != run)
+        {
+            return Err(EngineError::Invalid(format!(
+                "layer {into} is a merge of volume {of}'s {was:?} left unfinished here, not of {volume}'s {run:?}"
+            )));
+        }
         if !merges.under_way.insert(into.clone()) {
             return Err(EngineError::Invalid(format!(
                 "a merge into {into} is under way here already"
@@ -350,6 +423,22 @@ impl Engine {
                         run: run.iter().map(ToString::to_string).collect(),
                         into: into.to_string(),
                     })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The layers of the runs of the merges being made here now: used, as a
+    /// volume's chain is, so that nothing gives them up under a merge.
+    pub(super) fn runs_under_way(&self) -> Vec<LayerName> {
+        self.merges
+            .lock()
+            .map(|merges| {
+                merges
+                    .under_way
+                    .iter()
+                    .filter_map(|into| merges.unfinished.get(into))
+                    .flat_map(|(_, run)| run.iter().cloned())
                     .collect()
             })
             .unwrap_or_default()
@@ -993,5 +1082,40 @@ pub mod merge_held {
             of == volume && root.as_ref().is_none_or(|root| layers.starts_with(root))
         })?;
         Some(held.remove(at).2)
+    }
+}
+
+/// How often a merge that waits for room on this worker's disk looks again.
+const MERGE_ROOM_LOOKS: Duration = Duration::from_secs(1);
+
+/// What a merge wrote on this worker's disk since the watcher's last look
+/// at it, and what the room keeper freed for it since: the disk's free room
+/// as the merge counts it between looks.
+#[derive(Debug, Default)]
+struct MergeRoom {
+    look: u64,
+    written: u64,
+    freed: u64,
+}
+
+impl MergeRoom {
+    fn free_now(&mut self, seen: &super::room::LocalRoom) -> u64 {
+        if seen.look != self.look {
+            *self = Self {
+                look: seen.look,
+                ..Self::default()
+            };
+        }
+        seen.free
+            .saturating_add(self.freed)
+            .saturating_sub(self.written)
+    }
+
+    fn wrote(&mut self, bytes: u64) {
+        self.written = self.written.saturating_add(bytes);
+    }
+
+    fn freed(&mut self, bytes: u64) {
+        self.freed = self.freed.saturating_add(bytes);
     }
 }
