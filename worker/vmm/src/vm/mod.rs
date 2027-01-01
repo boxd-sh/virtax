@@ -1166,6 +1166,23 @@ fn set_back(
 }
 
 impl Built {
+    /// Gives back all of the machine's memory before it boots, so that it
+    /// boots over memory that reads as zeros wherever it is not given
+    /// something at its start, as a machine started anew does: a machine that
+    /// restarted itself boots over the memory it had, and a firmware reads
+    /// some of it before it writes there.
+    fn cleared(&mut self) {
+        let whole = self.shape.size + self.room.memory;
+        let began = std::time::Instant::now();
+        let given = self.giver.give_back(0, whole);
+        tracing::debug!(
+            given_mib = given >> 20,
+            took_us = began.elapsed().as_micros(),
+            "the machine's memory is given back before it boots"
+        );
+        self.steps.mark("cleared");
+    }
+
     fn make(setup: Setup<'_>, shape: Shape, defer: bool) -> anyhow::Result<Self> {
         let Setup {
             machine,
@@ -1808,6 +1825,7 @@ impl Vm {
             Beginning::Boot => {
                 let shape = Shape::of_machine(setup.machine)?;
                 let mut built = Built::make(setup, shape, false)?;
+                built.cleared();
                 comeback::booted(&built.guest)?;
                 let entry = arch::boot(
                     &built.guest,
