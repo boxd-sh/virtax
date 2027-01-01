@@ -15,12 +15,12 @@ use super::*;
 #[cfg(not(target_arch = "aarch64"))]
 mod words {
     pub const SHOWN: &str =
-        "leaf 0x7.0 Ebx 0x1, leaf 0x7.0 Ecx 0x80, leaf 0x80000008.0 Ebx 0x100000";
+        "leaf 0x7.0 Ebx 0x1, leaf 0x7.0 Ecx 0x40, leaf 0x80000008.0 Ebx 0x100000";
     pub const LESS: &str = "leaf 0x7.0 Ebx 0xffffffff, leaf 0x80000008.0 Ebx 0x1";
     pub const MORE: &str =
         "leaf 0x7.0 Ebx 0xffffffff, leaf 0x7.0 Ecx 0xffffffff, leaf 0x80000008.0 Ebx 0xffffffff";
     pub const LACKING: [&str; 2] = [
-        "leaf 0x7.0 Ecx 0x80 (bit 7)",
+        "leaf 0x7.0 Ecx 0x40 (bit 6)",
         "leaf 0x80000008.0 Ebx 0x100000 (bit 20)",
     ];
     pub const NOT_LACKING: &str = "Ebx 0x1 ";

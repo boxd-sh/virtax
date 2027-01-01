@@ -341,3 +341,116 @@ async fn a_place_whose_give_back_is_still_on_its_way_is_never_granted_again() {
     );
     pool.down().await;
 }
+
+/// A place left unsure that the cluster holds for the layer, and that the
+/// layer never takes (it asks for no more), is given back once it has gone
+/// untaken past the bound: its storage server was never told the place, so
+/// nothing is written there. Before, it stayed held until the layer went.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_left_unsure_that_its_layer_never_takes_is_given_back() {
+    let (pool, writer) = up(29).await;
+    writer.give_back_unsure_after(Duration::from_secs(1));
+    writer.leave_the_next_grant_unsure();
+    writer
+        .grant(&live())
+        .await
+        .expect_err("a grant left unsure is not given");
+    let layer = LayerName::from(LIVE);
+    let found = writer.unnamed(&layer, &[]);
+    let [unsure] = found.as_slice() else {
+        panic!("the place left unsure is found: {found:?}");
+    };
+    let unsure = unsure.clone();
+    assert!(
+        held_for(&pool.agreed(), &unsure),
+        "the cluster holds it for the layer"
+    );
+    pool.until("the place its layer never took is given back", |pool| {
+        !held_for(&pool.agreed(), &unsure)
+    })
+    .await;
+    pool.down().await;
+}
+
+/// A place left unsure that the layer asks for within the bound is given at
+/// that ask, as before, and never given back after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_left_unsure_that_its_layer_takes_is_given_and_kept() {
+    let (pool, writer) = up(20).await;
+    writer.give_back_unsure_after(Duration::from_secs(2));
+    writer.leave_the_next_grant_unsure();
+    writer
+        .grant(&live())
+        .await
+        .expect_err("a grant left unsure is not given");
+    let layer = LayerName::from(LIVE);
+    let found = writer.unnamed(&layer, &[]);
+    let [unsure] = found.as_slice() else {
+        panic!("the place left unsure is found: {found:?}");
+    };
+    let unsure = unsure.clone();
+    let next = granted(&writer).await;
+    assert_eq!(next, unsure, "the next ask takes it");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(
+        held_for(&pool.agreed(), &unsure),
+        "a place taken is never given back"
+    );
+    pool.down().await;
+}
+
+/// An ask that has found a place left unsure for its layer, held for it by
+/// the agreed state, while a give-back of that place by this worker is
+/// registered and on its way, is never given the place: applied after, the
+/// give-back would free it under what the layer writes there. The ask is
+/// given another place.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsure_place_given_back_while_an_ask_takes_it_is_never_given() {
+    let (pool, writer) = up(21).await;
+    writer.leave_the_next_grant_unsure();
+    writer
+        .grant(&live())
+        .await
+        .expect_err("a grant left unsure is not given");
+    let layer = LayerName::from(LIVE);
+    let found = writer.unnamed(&layer, &[]);
+    let [unsure] = found.as_slice() else {
+        panic!("the place left unsure is found: {found:?}");
+    };
+    let unsure = unsure.clone();
+    assert!(
+        held_for(&pool.agreed(), &unsure),
+        "the cluster holds it for the layer"
+    );
+    let paused = writer.pause_once_an_unsure_place_is_found();
+    let asking = {
+        let writer = Arc::clone(&writer);
+        tokio::spawn(async move { writer.grant(&live()).await })
+    };
+    pool.until("the ask has found the unsure place", |_| {
+        paused.reached.load(std::sync::atomic::Ordering::Acquire)
+    })
+    .await;
+    writer.hold_reports_back(true);
+    writer.register(Change::GivenBack {
+        layer: live(),
+        segments: vec![unsure.clone()],
+        by: "worker-1".into(),
+    });
+    paused.go.add_permits(1);
+    let given = asking
+        .await
+        .expect("the ask ends")
+        .expect("the ask is given a place");
+    assert_ne!(
+        (given.on.clone(), given.at),
+        unsure,
+        "a place whose give-back is on its way is never given"
+    );
+    writer.hold_reports_back(false);
+    pool.until("the give-back is agreed", |pool| {
+        !held_for(&pool.agreed(), &unsure)
+    })
+    .await;
+    pool.down().await;
+}

@@ -1189,6 +1189,25 @@ struct FakeAssets {
     /// Where the vmms keep assets by name, when a test has them build a
     /// machine ahead only over assets they have, as the real one does.
     cache: Mutex<Option<PathBuf>>,
+    /// Where the stand-ins write what they show, theirs alone.
+    place: OwnDirectory,
+}
+
+/// A directory of the stand-ins' own, gone with them: what they write there
+/// is no other test's, run's or user's, as a fixed path under the host's
+/// temporary directory would be (one a root run wrote refuses a user's).
+struct OwnDirectory(tempfile::TempDir);
+
+impl Default for OwnDirectory {
+    fn default() -> Self {
+        Self(tempfile::tempdir().expect("a directory of the stand-ins' own"))
+    }
+}
+
+impl OwnDirectory {
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
 }
 
 /// What the fakes' assets named by `tag` hold.
@@ -1861,8 +1880,11 @@ impl Vmm for FakeVmm {
                     &vmm::NoAssets {},
                 )
             })?;
-        let directory = std::env::temp_dir()
-            .join("virtax-fake-seen")
+        let directory = self
+            .8
+            .place
+            .path()
+            .join("seen")
             .join(virtax_vmm::assets::seen::SEEN);
         let file = directory.join(format!("{assets}.assets"));
         if !file.exists() {
@@ -2370,7 +2392,7 @@ impl Processes for FakeProcesses {
             .lock()
             .unwrap()
             .clone()
-            .unwrap_or_else(|| std::env::temp_dir().join("virtax-fake-assets"))
+            .unwrap_or_else(|| self.assets.place.path().join("assets"))
     }
 
     fn make_tap(&self, tap: &str) -> anyhow::Result<()> {
