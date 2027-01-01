@@ -2858,11 +2858,26 @@ impl FakeStorage {
                     true => merge.run[..1].to_vec(),
                     false => merge.run,
                 };
+                // Whole in a place it was granted for the merged layer, as a
+                // storage server's merge is: the record takes a merge only
+                // in places its reporter holds for it.
+                let layer = crate::state::AnyLayer::Disk(LayerName::from(merge.into.as_str()));
+                let places = match self
+                    .cluster
+                    .change(|state| state.grant(&layer, &"worker-0".into()))
+                {
+                    Ok(Ok(placed)) => vec![wire::Segment {
+                        on: placed.on.0,
+                        at: placed.at,
+                        r#use: None,
+                    }],
+                    _ => Vec::new(),
+                };
                 vec![told(wire::told::Told::Merged(wire::TellMerged {
                     volume: merge.volume,
                     run,
                     into: merge.into,
-                    places: Some(wire::Places { places: Vec::new() }),
+                    places: Some(wire::Places { places }),
                 }))]
             }
             O::Replace(replace) => {

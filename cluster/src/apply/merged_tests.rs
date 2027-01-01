@@ -407,6 +407,32 @@ fn a_give_back_after_a_merge_or_a_whole_frees_nothing_of_the_layer() {
     assert!(whole_layer(&state, &disk_layer("ab")));
     assert!(in_the_pool(&state, "ab"));
 
+    // The other order: a give-back of the merged layer's place before the
+    // word that it merged came, and the merge is refused, as its place is
+    // held by its reporter for it no more.
+    let mut first = cluster();
+    grant(&mut first, "w1", 11, "cd");
+    give_back(&mut first, "cd", 11);
+    assert!(matches!(
+        place(&first, 11),
+        None | Some(proto::segment::Use::Free(_))
+    ));
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut twin = first.clone();
+    assert!(matches!(
+        merged_at(&mut first, "w1", &["c", "d"], "cd", 11, sequence),
+        Outcome::Refused(_)
+    ));
+    assert!(matches!(
+        report_at(&mut twin, "w1", None, sequence),
+        Outcome::Refused(_)
+    ));
+    assert_eq!(
+        first.encode(),
+        twin.encode(),
+        "a merge whose place was given back first is refused, changing nothing"
+    );
+
     let sealed_for_c = place(&state, 2);
     assert!(matches!(sealed_for_c, Some(proto::segment::Use::Sealed(_))));
     give_back(&mut state, "c", 2);

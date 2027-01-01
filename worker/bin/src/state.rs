@@ -1649,6 +1649,22 @@ impl State {
                 "a run that every volume naming any of it names whole, in order",
             )));
         }
+        // As the record has it: every place named is held by the reporter for
+        // the merged layer. A place given back before the word came is held
+        // no more, and the merge is refused.
+        let held = |on: &PoolVolumeName, at: u64| {
+            self.layers.get(into).is_some_and(|layer| {
+                layer
+                    .segments
+                    .iter()
+                    .any(|placed| placed.on == *on && placed.at == at && placed.by == *by)
+            })
+        };
+        if places.is_empty() || !places.iter().all(|(on, at)| held(on, *at)) {
+            return Err(Refused::Wrong(String::from(
+                "places the reporter holds for the merged layer",
+            )));
+        }
         for name in &namers {
             let volume = self.volumes.get_mut(name).expect("a namer");
             let at = at_in(volume).expect("checked");
@@ -3026,6 +3042,67 @@ mod tests {
             .collect();
         assert_eq!(held, places, "the whole layer keeps every place");
         assert!(state.layers[&LayerName::from("base")].is_whole());
+    }
+
+    /// As the record has it, a merge is taken only in places its reporter
+    /// holds for the merged layer: one whose place was given back before the
+    /// word came is refused, and the chains keep the run.
+    #[test]
+    fn a_merge_whose_place_was_given_back_first_is_refused() {
+        let mut state = state();
+        let run = [LayerName::from("lyr_a"), LayerName::from("lyr_b")];
+        for layer in &run {
+            state.layers.insert(
+                layer.clone(),
+                Layer {
+                    is: LayerIs::Frozen { whole: true },
+                    segments: Vec::new(),
+                },
+            );
+            state
+                .grant(&AnyLayer::Disk(layer.clone()), &node())
+                .expect("a place of the run");
+        }
+        state.volumes.insert(
+            VolumeName::from("dsk"),
+            Volume {
+                size: 1 << 30,
+                frozen: run.to_vec(),
+                live: None,
+                open: None,
+                held: None,
+                lost: None,
+                left: None,
+            },
+        );
+        let into = LayerName::from("lyr_m");
+        state.layers.insert(
+            into.clone(),
+            Layer {
+                is: LayerIs::Frozen { whole: false },
+                segments: Vec::new(),
+            },
+        );
+        let placed = state.grant(&AnyLayer::Disk(into.clone()), &node()).unwrap();
+        let place = (placed.on, placed.at);
+        state
+            .apply(&Change::GivenBack {
+                layer: AnyLayer::Disk(into.clone()),
+                segments: vec![place.clone()],
+                by: node(),
+            })
+            .unwrap();
+        assert!(
+            state
+                .apply(&Change::Merged {
+                    run: run.to_vec(),
+                    into: into.clone(),
+                    places: vec![place],
+                    by: node(),
+                })
+                .is_err()
+        );
+        assert_eq!(state.volumes[&VolumeName::from("dsk")].frozen, run);
     }
 
     #[test]
