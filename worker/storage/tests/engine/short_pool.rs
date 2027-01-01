@@ -6070,6 +6070,7 @@ fn small_writes_waiting_together_for_room_read_back_as_the_newest_answered() {
 fn a_pool_full_of_what_was_written_over_comes_free_by_itself() {
     let segment = virtax_storage::engine::SEGMENT;
     let place = Place::new(24 * segment, segment, virtax_storage::engine::CHUNK);
+    keeps_nothing(&place);
     let size = 16 * segment;
     place
         .record
