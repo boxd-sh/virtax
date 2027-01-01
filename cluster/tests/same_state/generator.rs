@@ -1021,6 +1021,9 @@ fn logged(
     if virtax_cluster::rules::twelfth_number(log.rules) {
         log.no_room_said();
     }
+    if virtax_cluster::rules::seventeenth_number(log.rules) {
+        log.merges_kept_rows();
+    }
     (log.changes, log.extras, log.raised)
 }
 
@@ -2287,6 +2290,231 @@ impl Log {
         self.merged(on, i, asleep, &into, 9);
         self.transition(&machine, model::Phase::Hibernated, on);
         self.stamped(on, Reported::LetGo(into), None);
+    }
+
+    /// From the seventeenth rules, the rows a merge keeps, and each way they
+    /// go. Disks dka, dkb and dkc run on w1, each with two frozen layers
+    /// whole in places of their own and a copy read on a worker of its own
+    /// (w10, w11), so that each merge waits for two readers:
+    /// - dka (sequence A of the read): its machine captured while the run's
+    ///   top is the disk's top frozen layer, then copied; the run merged
+    ///   under the waiting capture, which is taken naming the run's old top
+    ///   (read as the merged layer); w1 lets go; the copy's machine is
+    ///   stopped and taken out, w10 drops the copy and it is removed before
+    ///   w10 lets go, which it then does, no chain naming the merged layer:
+    ///   the row goes.
+    /// - dkb (sequence B): once w1 has let go, a run of the merged layer and
+    ///   the layer above it is refused while w10 reads the row; taken once
+    ///   w10 has let go and the row is gone, and that merge let go by both.
+    /// - dkc: w1 lets go, and w11, the other reader, is found dead and
+    ///   leaves: the row waits for it no more and goes.
+    ///
+    /// At the end of the log, and no dice are rolled.
+    fn merges_kept_rows(&mut self) {
+        let on = "w1";
+        for reader in ["w10", "w11"] {
+            self.push(C::Join(proto::JoinNode {
+                name: String::from(reader),
+                at: format!("10.0.1.{}", if reader == "w10" { 10 } else { 11 }),
+                kind: proto::NodeKind::Worker as i32,
+                applies: Some(proto::Applies {
+                    from: 1,
+                    to: self.newest(),
+                }),
+                has: x86_64_has(self.rules),
+            }));
+            self.room_on(reader);
+        }
+        self.room_on(on);
+
+        let a = self.read_by_a_copy("dka", on, "w10", true);
+        let point = format!("{}-p", a.machine);
+        let into = String::from("dka-merged");
+        self.merged(on, a.i, a.run.clone(), &into, 5);
+        self.report(Reported::Taken(proto::TakenHere {
+            point,
+            of: Some(proto::Taken {
+                memory: vec![proto::MemoryRegion {
+                    at: 0,
+                    size: 1 << 30,
+                    layers: vec![format!("{}-mem", a.machine)],
+                }],
+                disks: vec![proto::TakenDisk {
+                    name: String::from("boot"),
+                    volume: String::from("dka"),
+                    top: a.run.last().cloned().unwrap_or_default(),
+                }],
+            }),
+            machine: a.machine.clone(),
+        }));
+        self.stamped(on, Reported::LetGo(into.clone()), None);
+        self.stopped(&a.copy_machine, "w10");
+        self.push(C::RemoveMachine(proto::RemoveMachine {
+            machine: a.copy_machine.clone(),
+        }));
+        self.report(Reported::Dropped(proto::reported::Dropped {
+            node: String::from("w10"),
+            volumes: vec![a.copy.clone()],
+        }));
+        self.push(C::RemoveDisk(proto::RemoveDisk {
+            disk: a.copy.clone(),
+        }));
+        self.stamped("w10", Reported::LetGo(into), None);
+
+        let b = self.read_by_a_copy("dkb", on, "w10", false);
+        let into = String::from("dkb-merged");
+        self.merged(on, b.i, b.run.clone(), &into, 5);
+        self.stamped(on, Reported::LetGo(into.clone()), None);
+        let again = String::from("dkb-merged-again");
+        let places = self.own_places(b.i, 6, 1);
+        self.grant_these(disk_layer(&again), on, places.clone());
+        let merged_again = Reported::Merged(proto::Merged {
+            run: vec![into.clone(), b.shared.clone()],
+            into: again,
+            places: Some(proto::Places {
+                places: places.iter().map(Log::at).collect(),
+            }),
+        });
+        self.stamped(on, merged_again.clone(), None);
+        self.stamped("w10", Reported::LetGo(into), None);
+        self.stamped(on, merged_again, None);
+        for by in [on, "w10"] {
+            self.stamped(by, Reported::LetGo(String::from("dkb-merged-again")), None);
+        }
+
+        let c = self.read_by_a_copy("dkc", on, "w11", false);
+        let into = String::from("dkc-merged");
+        self.merged(on, c.i, c.run, &into, 5);
+        self.stamped(on, Reported::LetGo(into), None);
+        self.stopped(&c.copy_machine, "w11");
+        self.push(C::Health(proto::FoundHealth {
+            node: String::from("w11"),
+            found: proto::Found::Dead as i32,
+        }));
+        self.push(C::Drain(proto::DrainNode {
+            node: String::from("w11"),
+        }));
+        self.push(C::Leave(proto::LeaveNode {
+            node: String::from("w11"),
+        }));
+    }
+
+    /// Disk `disk` running on `on`, its live layer and the next frozen in
+    /// turn, each whole in two places of its own (its run); then copied,
+    /// which freezes the layer above them (`shared`), told whole in a place
+    /// of its own, and the copy run on `reader`. With `captured`, the
+    /// machine is captured before the copy, while the run's top is the
+    /// disk's top frozen layer, and the capture waits.
+    fn read_by_a_copy(
+        &mut self,
+        disk: &str,
+        on: &str,
+        reader: &str,
+        captured: bool,
+    ) -> ReadByACopy {
+        let i = self.disks;
+        self.disks += 1;
+        let m = self.machines;
+        self.machines += 1;
+        let machine = format!("m{m}");
+        self.push(C::CreateDisk(proto::CreateDisk {
+            id: String::from(disk),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: format!("{disk}-live"),
+            base: format!("{disk}-base"),
+        }));
+        self.report(Reported::Ready(proto::ReadyDisk {
+            disk: String::from(disk),
+            size: 0,
+            says: None,
+            ..Default::default()
+        }));
+        self.push(C::CreateMachine(proto::CreateMachine {
+            id: machine.clone(),
+            made: None,
+            start: Some(model::Start {
+                from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
+                    disk: String::from(disk),
+                    size: Some(model::Size {
+                        cpus: 1,
+                        memory: 1 << 30,
+                        most: None,
+                    }),
+                })),
+            }),
+            described: None,
+            devices: Vec::new(),
+            on: String::from(on),
+        }));
+        self.transition(&machine, model::Phase::Running, on);
+        let mut run = Vec::new();
+        for (from, (layer, next)) in [(0, ("live", "l2")), (2, ("l2", "l3"))] {
+            let layer = format!("{disk}-{layer}");
+            let places = self.own_places(i, from, 2);
+            self.grant_these(disk_layer(&layer), on, places.clone());
+            self.report(Reported::Frozen(proto::reported::Frozen {
+                frozen: String::from(disk),
+                live: format!("{disk}-{next}"),
+            }));
+            self.stamped(
+                on,
+                Reported::Whole(disk_layer(&layer)),
+                Some(proto::Places {
+                    places: places.iter().map(Log::at).collect(),
+                }),
+            );
+            run.push(layer);
+        }
+        if captured {
+            let point = format!("{machine}-p");
+            self.push(C::CaptureMachine(proto::CaptureMachine {
+                machine: machine.clone(),
+                point: point.clone(),
+                disks: vec![proto::CapturedDisk {
+                    name: String::from("boot"),
+                    disk: format!("{point}-boot"),
+                    live: format!("{point}-live"),
+                }],
+                ..Default::default()
+            }));
+        }
+        let shared = format!("{disk}-l3");
+        let places = self.own_places(i, 4, 1);
+        self.grant_these(disk_layer(&shared), on, places.clone());
+        let copy = format!("{disk}-copy");
+        self.push(C::CopyDisk(proto::CopyDisk {
+            id: copy.clone(),
+            made: None,
+            disk: String::from(disk),
+            described: None,
+            live: format!("{copy}-live"),
+            source_live: format!("{disk}-l4"),
+        }));
+        self.stamped(
+            on,
+            Reported::Whole(disk_layer(&shared)),
+            Some(proto::Places {
+                places: places.iter().map(Log::at).collect(),
+            }),
+        );
+        self.report(Reported::Ready(proto::ReadyDisk {
+            disk: copy.clone(),
+            size: 0,
+            says: None,
+            ..Default::default()
+        }));
+        let copy_machine = self.running_from(&copy, reader);
+        ReadByACopy {
+            i,
+            machine,
+            run,
+            shared,
+            copy,
+            copy_machine,
+        }
     }
 
     /// `on`'s word that `run` of disk number `i` was merged into `into`,
@@ -5815,6 +6043,18 @@ impl Log {
 /// What a worker of x86-64 says its host has as it joins at `rules`: from
 /// the eighth rules, which keep it; nothing below them, so that their logs
 /// are the very bytes they were.
+/// What [`Log::read_by_a_copy`] made: the disk's number, its machine on
+/// the merging worker, its run of two frozen layers, the frozen layer above
+/// them that its copy shares, the copy and the copy's machine.
+struct ReadByACopy {
+    i: u64,
+    machine: String,
+    run: Vec<String>,
+    shared: String,
+    copy: String,
+    copy_machine: String,
+}
+
 fn x86_64_has(rules: u32) -> Option<model::Has> {
     (rules >= 8).then(|| model::Has {
         architecture: model::Architecture::X8664 as i32,
