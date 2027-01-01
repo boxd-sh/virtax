@@ -111,6 +111,7 @@ void virtax_unlock(void);
 struct mutex *virtax_buckets_new(u32 count);
 void virtax_buckets_free(struct mutex *table);
 void virtax_bucket_lock(struct mutex *table, u32 bucket);
+void virtax_bucket_lock_among(struct mutex *table, u32 bucket);
 void virtax_bucket_unlock(struct mutex *table, u32 bucket);
 void *virtax_store_new(void);
 void virtax_store_free(struct xarray *store);

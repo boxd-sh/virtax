@@ -9,6 +9,18 @@
 /// kernels' own CONFIG_FRAME_WARN. A frame of exactly this size passes.
 pub const MOST_FRAME: u64 = 1024;
 
+/// The largest frame a function of the module may have in a kernel whose
+/// configuration (its `include/config/auto.conf`) is `configured`: twice
+/// [`MOST_FRAME`] in a kernel with KASAN, whose task stacks are twice as
+/// large (x86-64's KASAN_STACK_ORDER, arm64's KASAN_THREAD_SHIFT) and whose
+/// shadow checks make every frame larger; [`MOST_FRAME`] in any other.
+pub fn most_frame_in(configured: &str) -> u64 {
+    match configured.lines().any(|line| line == "CONFIG_KASAN=y") {
+        true => 2 * MOST_FRAME,
+        false => MOST_FRAME,
+    }
+}
+
 /// What the frames of one module come to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frames {
@@ -27,10 +39,15 @@ pub struct Frames {
 impl Frames {
     /// The functions whose frame is larger than [`MOST_FRAME`], largest first.
     pub fn larger(&self) -> Vec<(String, u64)> {
+        self.larger_than(MOST_FRAME)
+    }
+
+    /// The functions whose frame is larger than `most` bytes, largest first.
+    pub fn larger_than(&self, most: u64) -> Vec<(String, u64)> {
         let mut larger: Vec<(String, u64)> = self
             .taken
             .iter()
-            .filter(|(_, bytes)| *bytes > MOST_FRAME)
+            .filter(|(_, bytes)| *bytes > most)
             .cloned()
             .collect();
         larger.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
@@ -810,5 +827,27 @@ mod tests {
     #[test]
     fn an_arm64_disassembly_with_no_frame_is_refused() {
         assert!(read_arm64("0000000000000000 <virtax_leaf>:\n   0:\tret\n").is_err());
+    }
+
+    #[test]
+    fn a_kernel_with_kasan_lets_frames_twice_as_large_and_any_other_the_kernels_mark() {
+        let shipped = "CONFIG_X86_64=y\nCONFIG_FRAME_WARN=1024\n# CONFIG_KASAN is not set\n";
+        let debug = "CONFIG_X86_64=y\nCONFIG_KASAN=y\nCONFIG_KASAN_STACK=y\nCONFIG_FRAME_WARN=1024\n";
+        assert_eq!(most_frame_in(shipped), 1024);
+        assert_eq!(most_frame_in(debug), 2048);
+        assert_eq!(most_frame_in("CONFIG_KASAN_GENERIC=y\n"), 1024, "KASAN itself, not a word of it");
+        let frames = Frames {
+            functions: 3,
+            taken: vec![("a".to_owned(), 1952), ("b".to_owned(), 2056), ("c".to_owned(), 1024)],
+            moving: 3,
+        };
+        assert_eq!(
+            frames.larger_than(most_frame_in(debug)),
+            vec![("b".to_owned(), 2056)]
+        );
+        assert_eq!(
+            frames.larger_than(most_frame_in(shipped)),
+            vec![("b".to_owned(), 2056), ("a".to_owned(), 1952)]
+        );
     }
 }

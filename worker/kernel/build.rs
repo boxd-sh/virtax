@@ -174,12 +174,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|(name, bytes)| format!("{bytes} {name}\n"))
         .collect();
     std::fs::write(out.join("frames"), format!("{said}{listed}"))?;
-    let larger = read.larger();
+    let most = frames::most_frame_in(&std::fs::read_to_string(
+        headers.join("include/config/auto.conf"),
+    )?);
+    let larger = read.larger_than(most);
     if !larger.is_empty() {
         return Err(format!(
             "{} has functions whose stack frame is larger than {} bytes: {}",
             module.display(),
-            frames::MOST_FRAME,
+            most,
             larger
                 .iter()
                 .map(|(name, bytes)| format!("{name} {bytes}"))

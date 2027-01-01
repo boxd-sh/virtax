@@ -803,7 +803,7 @@ fn unmap(layer: *Layer, index: u64, pages: u64) void {
     const count = sharing(layer, &shared_by);
     if (count > most_sharing) return;
     const bucket = Region.bucketOf(index);
-    for (shared_by[0..count]) |region| kernel.lock.holdBucket(region.table, bucket);
+    for (shared_by[0..count]) |region| kernel.lock.holdBucketAmong(region.table, bucket);
     defer for (shared_by[0..count]) |region| kernel.lock.releaseBucket(region.table, bucket);
     for (shared_by[0..count]) |region| region.zap(index, pages);
 }
@@ -823,7 +823,7 @@ fn evict(layer: *Layer, index: u64, most: u64) error{Unwritten}!u64 {
     const count = sharing(layer, regions);
     if (count > most_sharing) return 0;
     const bucket = Region.bucketOf(index);
-    for (regions[0..count]) |region| kernel.lock.holdBucket(region.table, bucket);
+    for (regions[0..count]) |region| kernel.lock.holdBucketAmong(region.table, bucket);
     defer for (regions[0..count]) |region| kernel.lock.releaseBucket(region.table, bucket);
     const pages = &run;
     // A layer being handed in has its pages replaced by the hand-in with no

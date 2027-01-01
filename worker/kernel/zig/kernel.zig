@@ -65,12 +65,16 @@ pub const lock = struct {
     extern fn virtax_buckets_new(count: u32) ?*Buckets;
     extern fn virtax_buckets_free(table: *Buckets) void;
     extern fn virtax_bucket_lock(table: *Buckets, bucket: u32) void;
+    extern fn virtax_bucket_lock_among(table: *Buckets, bucket: u32) void;
     extern fn virtax_bucket_unlock(table: *Buckets, bucket: u32) void;
     pub const hold = virtax_lock;
     pub const release = virtax_unlock;
     pub const newBuckets = virtax_buckets_new;
     pub const freeBuckets = virtax_buckets_free;
     pub const holdBucket = virtax_bucket_lock;
+    /// Holds a bucket with the same bucket of other regions, taken in the
+    /// order of their addresses, under the module's lock.
+    pub const holdBucketAmong = virtax_bucket_lock_among;
     pub const releaseBucket = virtax_bucket_unlock;
 };
 
