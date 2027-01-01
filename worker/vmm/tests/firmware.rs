@@ -585,9 +585,11 @@ const WORK_AREA: u64 = 0x80_b000;
 /// over the same memory: `old` puts the old bytes in place between the two.
 /// VIRTAX_TRY_BYTE (2 unless given) is the byte left.
 async fn restarted_over(backing: Backing, old: impl FnOnce(u8)) {
-    let size: u64 =
-        optional("VIRTAX_TRY_MEMORY_MIB").map_or(2048, |mib| mib.parse().unwrap()) << 20;
-    let byte: u8 = optional("VIRTAX_TRY_BYTE").map_or(2, |byte| byte.parse().unwrap());
+    let size: u64 = optional("VIRTAX_TRY_MEMORY_MIB").map_or(2048, |mib| {
+        mib.parse().expect("VIRTAX_TRY_MEMORY_MIB is a number")
+    }) << 20;
+    let byte: u8 = optional("VIRTAX_TRY_BYTE")
+        .map_or(2, |byte| byte.parse().expect("VIRTAX_TRY_BYTE is a byte"));
     let seed = optional("VIRTAX_TRY_SEED");
     let user = optional("VIRTAX_TRY_USER").unwrap_or_else(|| "debian".to_owned());
     let password = optional("VIRTAX_TRY_PASSWORD").unwrap_or_else(|| "virtax".to_owned());
@@ -617,7 +619,7 @@ async fn restarted_over(backing: Backing, old: impl FnOnce(u8)) {
         let (machine, fittings, backing) = (machine.clone(), fittings.clone(), backing.clone());
         tokio::task::spawn_blocking(move || start(&machine, &fittings, &backing, out, None))
             .await
-            .unwrap()
+            .expect("the start does not panic")
     };
     console.prompt(LOGIN, BOOT).await;
     type_line(&vm, &user).await;
@@ -629,7 +631,9 @@ async fn restarted_over(backing: Backing, old: impl FnOnce(u8)) {
         .await
         .expect("the machine restarts itself within a minute");
     assert_eq!(ending, Some(Ending::Reset));
-    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+    tokio::task::spawn_blocking(move || drop(vm))
+        .await
+        .expect("the machine is let go");
 
     old(byte);
     let mut restarts = 0_u32;
@@ -639,7 +643,7 @@ async fn restarted_over(backing: Backing, old: impl FnOnce(u8)) {
             let (machine, fittings, backing) = (machine.clone(), fittings.clone(), backing.clone());
             tokio::task::spawn_blocking(move || start(&machine, &fittings, &backing, out, None))
                 .await
-                .unwrap()
+                .expect("the start does not panic")
         };
         let login = tokio::select! {
             login = console.prompt(LOGIN, BOOT) => Some(login),
@@ -648,7 +652,9 @@ async fn restarted_over(backing: Backing, old: impl FnOnce(u8)) {
                 None
             }
         };
-        tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+        tokio::task::spawn_blocking(move || drop(vm))
+            .await
+            .expect("the machine is let go");
         if let Some(login) = login {
             break login;
         }
