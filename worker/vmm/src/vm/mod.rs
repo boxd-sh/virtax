@@ -107,7 +107,15 @@ pub struct Setup<'a> {
 }
 
 pub enum Beginning<'a> {
+    /// A boot over memory that may hold what a run before wrote: memory that
+    /// keeps its contents is given back whole first.
     Boot,
+    /// The first boot over memory made for this machine: it reads as zeros
+    /// already, and nothing of it is walked.
+    New,
+    /// A boot over memory given back whole just before, as a restart's is
+    /// once its machine is let go: only its first 16 MiB are written anew.
+    Again,
     Carry(&'a saved::State),
 }
 
@@ -140,6 +148,8 @@ pub enum Unresizable {
 }
 
 pub struct Vm {
+    /// What gives the machine's memory back.
+    giver: Arc<memory::Giver>,
     processors: Processors,
     root: Arc<Mutex<pci::Root>>,
     serial: Arc<Mutex<serial::Port>>,
@@ -921,6 +931,81 @@ impl Differing {
 #[cfg(test)]
 mod differing_tests;
 
+/// What of a machine's memory is made anew before it is built on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clear {
+    /// Nothing: a machine carried on from its state keeps its memory.
+    Nothing,
+    /// Given back whole, and its first 16 MiB written with zeros: a boot.
+    Whole,
+    /// Its first 16 MiB written with zeros, the rest given back already: a
+    /// boot just after a restart's give-back.
+    First,
+}
+
+/// How much of a machine's memory, from its start, is written with zeros at
+/// every boot: where a firmware works before it has memory of its own.
+pub const FIRST_ZEROED: u64 = 16 << 20;
+
+/// Writes zeros over the first [`FIRST_ZEROED`] bytes of the machine's
+/// memory, before anything it is given is written: memory given back reads
+/// as what a layer below holds, a state the machine was carried on from,
+/// and what is written here is the machine's own, over it.
+fn first_zeroed(guest: &vm_memory::GuestMemoryMmap) -> anyhow::Result<()> {
+    use vm_memory::{Bytes, GuestMemoryRegion};
+    let Some(first) = guest.iter().next() else {
+        return Ok(());
+    };
+    let length = usize::try_from(first.len().min(FIRST_ZEROED))?;
+    guest
+        .write_slice(&vec![0_u8; length], first.start_addr())
+        .context("cannot write zeros at the start of the machine's memory")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod first_zeroed_tests {
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+
+    use super::{FIRST_ZEROED, first_zeroed};
+
+    /// The first 16 MiB of the machine's memory read as zeros after it,
+    /// whatever they held; what comes after is left as it was, for the
+    /// give-back to deal with; a machine smaller than that is zeros whole.
+    #[test]
+    fn the_first_16_mib_read_as_zeros_whatever_they_held() {
+        for (at, size) in [(0_u64, 64_u64 << 20), (0x4000_0000, 64 << 20), (0, 4 << 20)] {
+            let memory = GuestMemoryMmap::<()>::from_ranges(&[(
+                GuestAddress(at),
+                usize::try_from(size).unwrap(),
+            )])
+            .unwrap();
+            memory
+                .write_slice(
+                    &vec![2_u8; usize::try_from(size).unwrap()],
+                    GuestAddress(at),
+                )
+                .unwrap();
+            first_zeroed(&memory).unwrap();
+            let byte = |offset: u64| {
+                let mut byte = [9_u8];
+                memory
+                    .read_slice(&mut byte, GuestAddress(at + offset))
+                    .unwrap();
+                byte[0]
+            };
+            let zeroed = FIRST_ZEROED.min(size);
+            assert_eq!(
+                [byte(0), byte(0x80_b000.min(zeroed - 1)), byte(zeroed - 1)],
+                [0, 0, 0]
+            );
+            if size > FIRST_ZEROED {
+                assert_eq!(byte(FIRST_ZEROED), 2, "the rest is left as it was");
+            }
+        }
+    }
+}
+
 /// What a vmm builds a machine as, from the machine or from a state: a state
 /// is restored only into a machine built the same.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1166,7 +1251,7 @@ fn set_back(
 }
 
 impl Built {
-    fn make(setup: Setup<'_>, shape: Shape, defer: bool) -> anyhow::Result<Self> {
+    fn make(setup: Setup<'_>, shape: Shape, defer: bool, clear: Clear) -> anyhow::Result<Self> {
         let Setup {
             machine,
             fittings,
@@ -1196,6 +1281,22 @@ impl Built {
             giver,
         } = memory::make(backing, size, room.memory)?;
         room.memory = growth.as_ref().map_or(0, |growth| growth.size);
+        // A boot starts over memory that reads as zeros where it is given
+        // nothing, before anything of the machine is written into it.
+        if clear != Clear::Nothing {
+            if clear == Clear::Whole {
+                let whole = size + room.memory;
+                let began = std::time::Instant::now();
+                let given = giver.give_back_whole(whole, || false).unwrap_or_default();
+                tracing::debug!(
+                    given_mib = given >> 20,
+                    took_us = began.elapsed().as_micros(),
+                    "the machine's memory is given back before it boots"
+                );
+            }
+            first_zeroed(&guest)?;
+            steps.mark("cleared");
+        }
         arch::fits(
             arch::address_bits(&kvm),
             size,
@@ -1669,6 +1770,7 @@ impl Built {
         steps.mark("told");
         steps.log(how.said());
         Ok(Vm {
+            giver: Arc::clone(&giver),
             paused_us: std::sync::atomic::AtomicU64::new(0),
             still: Mutex::new(still),
             paused,
@@ -1791,6 +1893,13 @@ impl Vm {
         self.maker.leaving.clone()
     }
 
+    /// What gives the machine's memory back, and how many bytes it has: kept
+    /// past the machine, so that a machine that restarted itself has its
+    /// memory given back once it is let go, and before it boots again.
+    pub fn memory(&self) -> (Arc<memory::Giver>, u64) {
+        (Arc::clone(&self.giver), self.size + self.room.memory)
+    }
+
     pub fn start(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
         Self::start_as(setup, beginning, Wanted::Run)
     }
@@ -1805,9 +1914,15 @@ impl Vm {
         wanted: Wanted,
     ) -> anyhow::Result<Self> {
         match beginning {
-            Beginning::Boot => {
+            Beginning::Boot | Beginning::New | Beginning::Again => {
                 let shape = Shape::of_machine(setup.machine)?;
-                let mut built = Built::make(setup, shape, false)?;
+                let clear = match beginning {
+                    Beginning::Again => Clear::First,
+                    // Plain memory is a file made anew for every boot.
+                    Beginning::Boot if setup.memory.keeps_contents() => Clear::Whole,
+                    _ => Clear::Nothing,
+                };
+                let mut built = Built::make(setup, shape, false, clear)?;
                 comeback::booted(&built.guest)?;
                 let entry = arch::boot(
                     &built.guest,
@@ -1833,7 +1948,7 @@ impl Vm {
                     machine: &kept,
                     ..setup
                 };
-                let mut built = Built::make(setup, shape, false)?;
+                let mut built = Built::make(setup, shape, false, Clear::Nothing)?;
                 for device in &differing.standing_in {
                     tracing::warn!(kind = ?device.kind(), name = %device.name, "the state has a device the machine no longer has, as a state kept while its unplug was under way: a device that does nothing stands in for it until it is taken away");
                     built.maker.add(
@@ -1858,7 +1973,7 @@ impl Vm {
             setup.memory.keeps_contents(),
             "a machine is restored only into memory that holds what was written into it, and plain memory starts empty"
         );
-        let mut built = Built::make(setup, shape, true)?;
+        let mut built = Built::make(setup, shape, true, Clear::Nothing)?;
         built.steps.log("prepared");
         built.steps = Steps::new();
         Ok(Prepared(built))
