@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The nightly's stage `connected`: networks of the cluster connected to routed networks of an EVPN fabric, as a
-design partner runs them, on staging's lab fabric (fabric/try/lab on NIGHTLY_LAB_HOST, ctl-0: two leaves, each
+design partner runs them, on a lab fabric (fabric/try/lab on NIGHTLY_LAB_HOST, the control host: two leaves, each
 with a VPC, a VRF with an L3 VNI and route targets of its own, and a host in it answering ping, and "question X"
 with "answer X" on UDP and TCP 7777). The lab is found on the host by its namespaces (lab<pid>-l1, -l2, -vpc1,
 -vpc2), each leaf's VNI and route target read from its FRR, each VPC host's address and gateway from its namespace.
@@ -11,13 +11,14 @@ reboot of the host takes it; fabric/try/lab makes it again.
 
 For each VPC: a network connected to its routed network (--evpn-vni, --evpn-import and --evpn-export its route
 target, --range a /26 of the VPC's own addresses clear of its gateway and its host), and a machine on it on
-NIGHTLY_HOME (worker-1), known as cN.connected.test. Checked, for each:
+NIGHTLY_HOME (the last of the run's workers unless given), known as cN.connected.test. Checked, for each:
   - the machine reaches its own VPC's host: ping, a question over UDP and one over TCP answered;
   - the VPC's host reaches the machine: ping;
   - neither reaches the other VPC's host, nor it them (the routed networks kept apart).
 On the first machine, the names of its network answered by its worker, as on a connected network's device for
 names: NIGHTLY_CONNECTED_QUESTIONS (200) questions for its own name over UDP, each answered, and the machine's own
-kernel counting no datagram of a wrong checksum (Udp InCsumErrors unmoved); and a name of NIGHTLY_ZONE with a TXT
+kernel counting no datagram of a wrong checksum (Udp InCsumErrors unmoved); and a name of NIGHTLY_ZONE (a zone of
+the cluster's, which must be given: without it the stage is BROKEN) with a TXT
 record of about 6 KB, larger than the MTU, asked over TCP and read whole (the record set for the run, then unset).
 Then the first machine moved, live, to the other worker and back, while its VPC's host pings it every 0.1 s:
 each move done, the machine where it was sent, the ping answered after both, and the longest gap a figure.
@@ -42,8 +43,8 @@ sys.path.insert(0, str(HERE))
 import nightly  # noqa: E402
 
 LAB_HOST = os.environ.get("NIGHTLY_LAB_HOST", nightly.CONTROL)
-HOME = os.environ.get("NIGHTLY_HOME", "worker-1")
-ZONE = os.environ.get("NIGHTLY_ZONE", "staging.virtax.dev")
+HOME = os.environ.get("NIGHTLY_HOME", nightly.WORKERS[-1])
+ZONE = os.environ.get("NIGHTLY_ZONE", "")
 QUESTIONS = int(os.environ.get("NIGHTLY_CONNECTED_QUESTIONS", "200"))
 GAP_MS = float(os.environ.get("NIGHTLY_CONNECTED_GAP_MS", "5000"))
 # net-paths' own image: ping, python3 and nc in it.
@@ -190,6 +191,35 @@ def looked(text):
     return {"id": lab, "vpcs": vpcs}
 
 
+def record_name(run):
+    """The name of the run's large TXT record in ZONE: the cleanup unsets it by this name."""
+    return f"nightly-{re.sub(r'[^a-z0-9-]+', '-', run.lower())[:30]}-c.{ZONE}"
+
+
+def zone_id(stage):
+    """ZONE's id among the cluster's zones, or None."""
+    ok, listed, _ = stage.vx("zone", "list", timeout=60)
+    zones = listed.get("zones", []) if ok and isinstance(listed, dict) else []
+    return next((z.get("id") for z in zones if z.get("domain") == ZONE), None)
+
+
+def moved_under_ping(move, ping, seconds, targets, lead=3, pause=5):
+    """Each of TARGETS moved to by MOVE(to) -> (ok, on, took), while PING(seconds) -> lines runs beside, for its
+    whole length: [(to, ok, on, took)] and the ping's lines, the moves PAUSE s apart and begun LEAD s into the ping.
+    The ping is waited for by its own length, never a move's."""
+    pinged = {}
+    watcher = threading.Thread(target=lambda: pinged.update(lines=ping(seconds)), daemon=True)
+    watcher.start()
+    time.sleep(lead)
+    moves = []
+    for to in targets:
+        ok, on, took = move(to)
+        moves.append((to, ok, on, took))
+        time.sleep(pause)
+    watcher.join(timeout=seconds + 60)
+    return moves, pinged.get("lines")
+
+
 def range_in(prefix, host, gateway):
     """A /26 of PREFIX that holds neither HOST nor GATEWAY, the highest such: the machines' addresses."""
     net = ipaddress.ip_network(prefix)
@@ -238,6 +268,8 @@ def body(stage):
     lab = looked(out) if status == 0 else None
     if lab is None:
         broken(stage, f"no lab fabric on {LAB_HOST} ({(out + err).strip()[:200] or 'no answer'})")
+    if not ZONE:
+        broken(stage, "NIGHTLY_ZONE names no zone of the cluster's for the large answer's record")
     vpcs = lab["vpcs"]
     if len(vpcs) != 2:
         broken(stage, f"the lab {lab['id']} does not show two VPCs: {out.strip()[:300]}")
@@ -302,11 +334,9 @@ def body(stage):
                 said == f"answered {QUESTIONS} of {QUESTIONS}", said)
     stage.check("the connected machine's kernel counts no answer of a wrong checksum",
                 before == after and before.isdigit(), f"Udp InCsumErrors {before} then {after}")
-    ok, listed, _ = stage.vx("zone", "list", timeout=60)
-    zones = listed.get("zones", []) if ok and isinstance(listed, dict) else []
-    zone = next((z.get("id") for z in zones if z.get("domain") == ZONE), None)
+    zone = zone_id(stage)
     if zone:
-        big = f"nightly-{re.sub(r'[^a-z0-9-]+', '-', stage.run.lower())[:30]}-c.{ZONE}"
+        big = record_name(stage.run)
         record = [(f"{n:02d}-" + "abcdefghijklmnopqrstuvwxyz" * (TXT_SIZE // 26 + 1))[:TXT_SIZE]
                   for n in range(TXT_COUNT)]
         set_ok, set_said, _ = stage.vx("zone", "set", zone, big, "txt", *record, timeout=120)
@@ -321,39 +351,48 @@ def body(stage):
                     f"no zone {ZONE} to set a record in")
 
     other_worker = next(w for w in nightly.WORKERS if w != HOME)
-    pinging = {}
-
     seconds = 150
+    if stage.left() < seconds + 120:
+        stage.check("the stage has time left for the moves", False, f"{stage.left():.0f} s left, {seconds + 120} s wanted")
+        return None
+    n1 = vpcs[0]["n"]
 
-    def ping_through():
-        _, out = from_host(lab["id"], vpcs[0]["n"], f"ping -D -i 0.1 -W 1 -w {seconds} {addresses[vpcs[0]['n']]}",
-                           timeout=seconds + 30)
-        pinging["out"] = out
+    def move(to):
+        ok, got, took = stage.vx("machine", "move", first, "--to", to, "--wait", timeout=300)
+        _, there, _ = stage.vx("machine", "get", first, timeout=60)
+        return ok, there.get("on") if isinstance(there, dict) else None, took
 
-    watcher = threading.Thread(target=ping_through, daemon=True)
-    watcher.start()
-    time.sleep(3)
-    moved = 0
-    for to in (other_worker, HOME):
-        ok, got, seconds = stage.vx("machine", "move", first, "--to", to, "--wait", timeout=300)
-        there_ok, there, _ = stage.vx("machine", "get", first, timeout=60)
-        on = there.get("on") if isinstance(there, dict) else None
-        stage.check(f"machine 1 moves live to {to}", ok and on == to, f"on {on} after {seconds:.1f} s: {str(got)[:200]}")
-        moved += 1 if ok and on == to else 0
-        time.sleep(5)
-    stage.figure("moves", moved, "", "higher")
-    watcher.join(timeout=seconds + 60)
-    lines = pinging.get("out", "").splitlines()
-    stage.write("move-ping.txt", "\n".join(lines) + "\n")
-    gap, lost = gaps(lines)
+    def ping(length):
+        _, out = from_host(lab["id"], n1, f"ping -D -i 0.1 -W 1 -w {length} {addresses[n1]}", timeout=length + 30)
+        return out.splitlines()
+
+    moves, lines = moved_under_ping(move, ping, seconds, (other_worker, HOME))
+    for to, ok, on, took in moves:
+        stage.check(f"machine 1 moves live to {to}", ok and on == to, f"on {on} after {took:.1f} s")
+    stage.figure("moves", sum(1 for to, ok, on, _ in moves if ok and on == to), "", "higher")
+    stage.write("move-ping.txt", "\n".join(lines or []) + "\n")
+    gap, lost = gaps(lines or [])
     stage.figure("move_longest_gap_ms", gap, "ms", "lower")
     stage.figure("move_pings_lost", lost, "", "lower")
     stage.check("VPC 1's host is answered through both moves, no gap over the most",
-                gap is not None and gap <= GAP_MS, f"longest gap {gap} ms (most {GAP_MS:.0f} ms), {lost} lost")
+                gap is not None and gap <= GAP_MS,
+                "the ping gave no lines" if lines is None else f"longest gap {gap} ms (most {GAP_MS:.0f} ms), {lost} lost")
     stage.notes.append(f"Lab {lab['id']}: two connected networks (VNI {vpcs[0]['vni']} and {vpcs[1]['vni']}), a "
                        f"machine on each on {HOME}; machine 1 moved to {other_worker} and back.")
     return None
 
 
+def cleanup(stage):
+    """--cleanup: the run's large TXT record, unset by its name (a kill mid-probe leaves it): what it could not."""
+    zone = zone_id(stage) if ZONE else None
+    if not zone:
+        return []
+    ok, _, _ = stage.vx("zone", "unset", zone, record_name(stage.run), "txt", timeout=120)
+    ok_list, listed, _ = stage.vx("zone", "get", zone, timeout=60)
+    still = ok_list and isinstance(listed, dict) and any(
+        r.get("name") == record_name(stage.run) for r in listed.get("records", []))
+    return [f"the record {record_name(stage.run)}"] if still else []
+
+
 if __name__ == "__main__":
-    nightly.main("connected", 300, body)
+    nightly.main("connected", 300, body, cleanup=cleanup)
