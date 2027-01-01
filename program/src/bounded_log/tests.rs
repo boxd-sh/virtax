@@ -81,8 +81,21 @@ fn a_log_written_without_end_stays_bounded_and_keeps_its_last_lines() {
             .filter_map(|line| line.strip_prefix("line ")?.split(' ').next()?.parse().ok())
             .collect()
     };
-    let mut kept = lines(&aside(&path));
-    kept.extend(lines(&path));
+    let before = lines(&aside(&path));
+    let now = lines(&path);
+    assert!(
+        std::fs::metadata(aside(&path)).unwrap().len() >= MOST / 2,
+        "what was in the log before its last turn is aside"
+    );
+    if let (Some(last_aside), Some(first_now)) = (before.last(), now.first()) {
+        assert_eq!(
+            last_aside + 1,
+            *first_now,
+            "the log goes on where aside ends"
+        );
+    }
+    let mut kept = before;
+    kept.extend(now);
     assert_eq!(kept.last(), Some(&(written - 1)), "the last line is kept");
     let first = kept[0];
     assert_eq!(
