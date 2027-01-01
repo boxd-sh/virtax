@@ -294,13 +294,23 @@ async fn accept(
     Ok(came)
 }
 
-async fn answer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(mut stream: S) -> Vec<u8> {
+/// A client taken by an accept without halves: it reads what the caller
+/// sends before it ends its half, since the end of what it sends ends the
+/// tunnel and nothing of the caller's is carried after.
+async fn answer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut stream: S,
+    caller_sends: &'static [u8],
+) -> Vec<u8> {
     stream
         .write_all(b"from inside")
         .await
         .expect("the client writes");
+    let mut heard = vec![0; caller_sends.len()];
+    stream
+        .read_exact(&mut heard)
+        .await
+        .expect("the client hears the caller");
     stream.shutdown().await.expect("the client ends its half");
-    let mut heard = Vec::new();
     stream
         .read_to_end(&mut heard)
         .await
@@ -329,7 +339,7 @@ async fn a_listen_on_a_port_says_each_connection_and_accept_carries_it_both_ways
         .await
         .expect("the listen takes connections");
     let from = client.local_addr().expect("a local address").to_string();
-    let client = tokio::spawn(answer(client));
+    let client = tokio::spawn(answer(client, b"from outside"));
     let arrived = said
         .message()
         .await
@@ -374,7 +384,7 @@ async fn a_listen_on_a_socket_takes_connections_and_removes_the_socket_when_it_e
     let client = tokio::net::UnixStream::connect(&path)
         .await
         .expect("the socket takes connections");
-    let client = tokio::spawn(answer(client));
+    let client = tokio::spawn(answer(client, b"hi"));
     let arrived = said
         .message()
         .await
@@ -474,7 +484,7 @@ async fn a_socket_for_a_user_is_in_a_directory_made_for_it_that_is_theirs_alone_
     let client = tokio::net::UnixStream::connect(&path)
         .await
         .expect("the user reaches the socket");
-    let client = tokio::spawn(answer(client));
+    let client = tokio::spawn(answer(client, b"hi"));
     let arrived = said
         .message()
         .await
@@ -1580,7 +1590,7 @@ async fn a_listen_holds_its_most_connections_waiting_and_takes_one_more_once_one
     let more = tokio::time::timeout(std::time::Duration::from_millis(500), said.message()).await;
     assert!(more.is_err(), "one more than the most is said: {more:?}");
     let taken = arrived.remove(0);
-    let client = tokio::spawn(answer(clients.remove(0)));
+    let client = tokio::spawn(answer(clients.remove(0), b"x"));
     let came = accept(channel.clone(), taken.connection, &[b"x"])
         .await
         .expect("the accept works");
@@ -1654,7 +1664,7 @@ async fn a_machine_s_listens_hold_its_most_connections_waiting_together() {
         "one more than the machine's most is said: {more:?}"
     );
     let taken = arrived.remove(0);
-    let client = tokio::spawn(answer(clients.remove(0)));
+    let client = tokio::spawn(answer(clients.remove(0), b"x"));
     let came = accept(channel.clone(), taken.connection, &[b"x"])
         .await
         .expect("the accept works");
