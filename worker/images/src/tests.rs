@@ -1327,6 +1327,73 @@ mod made {
         );
     }
 
+    /// A scratch file system with plenty free until what a make writes to
+    /// scratch is whole, when another writer on the same disk takes all but
+    /// 1 GiB of it for `short` looks, and gives it back after.
+    struct TakenOnceWritten {
+        scratch: std::path::PathBuf,
+        whole: u64,
+        short: u64,
+        looks: AtomicU64,
+    }
+
+    impl virtax_storage::vhost::Room for TakenOnceWritten {
+        fn free(&self) -> io::Result<virtax_storage::vhost::Free> {
+            let taken = used(&self.scratch) >= self.whole
+                && self.looks.fetch_add(1, Ordering::Relaxed) < self.short;
+            Ok(virtax_storage::vhost::Free {
+                free: if taken { GIB } else { 100 * GIB },
+                total: 100 * GIB,
+            })
+        }
+    }
+
+    /// The import of what a make wrote to scratch, into the engine's log on
+    /// the same file system, writes only while that file system keeps the
+    /// room the worker keeps for itself: room taken by another writer once
+    /// scratch is whole makes the make wait, say so, and go on once there is.
+    #[test]
+    fn a_make_whose_import_finds_the_workers_own_disk_short_waits_says_so_and_goes_on() {
+        let body = vec![7u8; 8 * MIB as usize];
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let scratch = directory.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("a scratch directory");
+        let pools = file_pool(directory.path());
+        let cluster = Arc::new(Cluster::default());
+        let room = TakenOnceWritten {
+            scratch: scratch.clone(),
+            whole: body.len() as u64,
+            short: 2,
+            looks: AtomicU64::new(0),
+        };
+        let made = make(
+            &Source::Url {
+                url: serve("200 OK", body.clone()),
+            },
+            &LayerName::from("base"),
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: &scratch,
+                public: &here(),
+                room: &room,
+            },
+            cluster.clone(),
+        )
+        .expect("made once there is room");
+        assert_eq!(made.size, 8 * MIB);
+        let waits = cluster.waits.lock().expect("not poisoned").clone();
+        assert!(
+            matches!(&waits[..], [.., Some(why), None] if why.starts_with(SHORT_SAID)),
+            "the import waits for room and says so: {waits:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&scratch).expect("scratch reads").count(),
+            0,
+            "nothing is left in scratch"
+        );
+    }
+
     /// A make that can never have room, as an image larger than the worker's
     /// own disk, waits until its disk is removed, and ends at once then.
     #[test]
