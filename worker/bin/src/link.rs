@@ -1165,6 +1165,20 @@ impl Hearing {
         taken
     }
 
+    /// Takes the merges the storage server said it holds unfinished on any
+    /// volume but `volumes`: each is taken once a conversation.
+    pub fn take_unfinished_but(
+        &self,
+        volumes: &[VolumeName],
+    ) -> Vec<(VolumeName, Vec<LayerName>, LayerName)> {
+        let mut heard = self.heard.lock().expect("what was heard is not poisoned");
+        let (taken, left) = std::mem::take(&mut heard.unfinished_merges)
+            .into_iter()
+            .partition(|(volume, ..)| !volumes.contains(volume));
+        heard.unfinished_merges = left;
+        taken
+    }
+
     /// Whether a merge of `volume` ordered here waits for its answer.
     fn merge_under_way(&self, volume: &VolumeName) -> bool {
         !self

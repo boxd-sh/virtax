@@ -6072,6 +6072,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             && self.shared.parts.link.heard.read(|heard| heard.merges)
         {
             self.shared.settle_merges(&state);
+            self.shared.unfinished_elsewhere(&state);
         }
         self.shared
             .parts
@@ -7554,6 +7555,37 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
+    /// From rules 17: gives up each merge the storage server holds
+    /// unfinished whose disk no machine running here has, as the
+    /// conversation opens: only a machine running here asks one again (its
+    /// pass, `merge_disks`), so one of a disk moved or let go meanwhile
+    /// would be neither taken up nor given up, its places held for a layer
+    /// in no chain. One the record took is the swap's, and left.
+    fn unfinished_elsewhere(&self, state: &State) {
+        let node = self.node();
+        let running_here: Vec<VolumeName> = state
+            .machines
+            .values()
+            .filter(|machine| {
+                machine.on.as_ref() == Some(&node)
+                    && matches!(machine.phase, Phase::Running | Phase::Paused)
+            })
+            .flat_map(|machine| machine.disks.iter().map(|disk| disk.volume.clone()))
+            .collect();
+        for (volume, _, into) in self.parts.link.heard.take_unfinished_but(&running_here) {
+            let taken = state.replaced.contains_key(&into)
+                || state
+                    .volumes
+                    .get(&volume)
+                    .is_some_and(|found| found.frozen.contains(&into));
+            if taken {
+                continue;
+            }
+            tracing::info!(%volume, %into, "a merge the storage server holds unfinished is of a disk no machine running here has: it is given up");
+            self.give_up_merge(&volume, &into);
+        }
+    }
+
     /// From rules 17: ends each merge ordered here that is over, whatever
     /// worker its machine is on now: one the storage server failed or the
     /// record refused is given up, its layer forgotten and its loan ended;

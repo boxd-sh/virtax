@@ -636,3 +636,32 @@ async fn with_no_merge_under_way_a_let_go_is_said_at_once() {
     );
     bench.end().await;
 }
+
+/// A merge the storage server holds unfinished of a disk no machine running
+/// here has (moved or let go while the worker or its server was down): given
+/// up by an OrderForget of its layer as the conversation opens, never left.
+#[tokio::test]
+async fn an_unfinished_merge_of_a_disk_no_machine_here_runs_is_forgotten() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        let mut here = here.lock().unwrap();
+        here.merges = true;
+        here.unfinished = vec![unfinished(
+            "gone.root",
+            &[String::from("gone.root.a"), String::from("gone.root.b")],
+            "gone.root.merged",
+        )];
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    eventually("the merge of a disk not run here is forgotten", || {
+        forgets(&bench, "gone.root.merged")
+    })
+    .await;
+    assert!(
+        bench.here.lock().unwrap().merged.is_empty(),
+        "nothing is asked again"
+    );
+    bench.end().await;
+}
