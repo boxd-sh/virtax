@@ -175,6 +175,9 @@ pub struct Real {
     /// For tests: grants wait here before they are proposed.
     #[cfg(test)]
     grants_held: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// For tests: how many grants have picked their place.
+    #[cfg(test)]
+    picked: std::sync::atomic::AtomicUsize,
     /// The interrupt controllers this worker's host gives a machine, asked
     /// of the host's KVM once, at start.
     gic: crate::gic::Given,
@@ -383,6 +386,13 @@ struct Granted {
     /// at every grant in debug builds.
     unagreed: u64,
     from: usize,
+    /// What `from` was set under: the free places it was counted from, and
+    /// the places of this worker's give-backs on their way it counted taken.
+    /// Every place below `from` is taken only while both still hold: a
+    /// delete that ends, or a give-back that leaves its way, frees a place
+    /// with no new agreed state, and the next grant starts again from the
+    /// lowest place.
+    from_under: Option<(Arc<Free>, Places)>,
 }
 
 /// What became of a grant proposed to the cluster.
@@ -725,6 +735,8 @@ impl Real {
             unknown_once: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             grants_held: Mutex::new(None),
+            #[cfg(test)]
+            picked: std::sync::atomic::AtomicUsize::new(0),
             gic: crate::gic::Given::asked(),
             #[cfg(test)]
             answers_held: Mutex::new(None),
@@ -835,6 +847,12 @@ impl Real {
     #[cfg(test)]
     pub fn hold_grants(&self, held: Option<Arc<tokio::sync::Notify>>) {
         *self.grants_held.lock().expect("a test's hold") = held;
+    }
+
+    /// For tests: how many grants have picked their place so far.
+    #[cfg(test)]
+    pub fn picked(&self) -> usize {
+        self.picked.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// For tests: grants the cluster agreed wait before they are answered
@@ -2594,7 +2612,6 @@ impl Real {
             // state's free places, and could be granted again.
             let free = self.free();
             checked_against(granted, &free);
-            let places = &granted.places;
             // A place this worker's own give-back on its way names is not
             // granted: applied after a grant of it, the give-back would free
             // it under what its layer writes there.
@@ -2602,6 +2619,17 @@ impl Real {
                 .cluster
                 .repository()
                 .with_own(|own| given_back_on_the_way(own, &self.node));
+            let still = granted.from_under.as_ref().is_some_and(|(under, counted)| {
+                Arc::ptr_eq(under, &free)
+                    && counted
+                        .0
+                        .iter()
+                        .all(|(on, ats)| ats.iter().all(|at| returning.holds(on, *at)))
+            });
+            if !still {
+                granted.from = 0;
+            }
+            let places = &granted.places;
             let returning_free = returning
                 .0
                 .iter()
@@ -2639,6 +2667,10 @@ impl Real {
             granted.places.insert(on.clone(), at);
             granted.unagreed += 1;
             granted.from = position + 1;
+            granted.from_under = Some((Arc::clone(&free), returning.clone()));
+            #[cfg(test)]
+            self.picked
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             granted
                 .making
                 .entry(layer.clone())
