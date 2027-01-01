@@ -110,13 +110,14 @@ impl Shown {
                 let offered = host.0.get(&(function, index, register)).copied();
                 let mut lacking = bits & !offered.unwrap_or(0);
                 let mut said = Vec::new();
-                // Shadow stacks, said as a person can act on: a host's KVM
-                // gives their pointer from Linux 6.18.
+                // Shadow stacks, said as a person can act on: a host lacks
+                // them when its processor has none, or when its KVM, before
+                // Linux 6.18, does not give their pointer.
                 if (function, index, register) == (7, 0, Register::Ecx)
                     && lacking & SHADOW_STACKS != 0
                 {
                     said.push(String::from(
-                        "shadow stacks, which this host's KVM does not carry (Linux 6.18 or later)",
+                        "shadow stacks, which this host's processor or its KVM (Linux 6.18 or later) does not carry",
                     ));
                     lacking &= !SHADOW_STACKS;
                 }
@@ -246,7 +247,7 @@ mod tests {
             machine.lacks(&host),
             vec![
                 String::from(
-                    "shadow stacks, which this host's KVM does not carry (Linux 6.18 or later)"
+                    "shadow stacks, which this host's processor or its KVM (Linux 6.18 or later) does not carry"
                 ),
                 String::from("leaf 0x7.0 Ecx 0x2 (bit 1)"),
             ]
@@ -291,7 +292,7 @@ mod tests {
         assert_eq!(
             machine.lacks(&Shown::of_host(&less)),
             [
-                "shadow stacks, which this host's KVM does not carry (Linux 6.18 or later)",
+                "shadow stacks, which this host's processor or its KVM (Linux 6.18 or later) does not carry",
                 "leaf 0x80000008.0 Ebx 0x100000 (bit 20)"
             ]
         );
