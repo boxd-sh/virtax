@@ -66,6 +66,13 @@ fn bound(kind: libc::c_int, device: &str) -> OwnedFd {
 /// network `VNI` at one address, each with its tap's queue open.
 fn two_scopes_at_one_address(settings: Settings) -> (Network, std::fs::File, std::fs::File) {
     let mut network = Network::open(settings).expect("the network opens");
+    let (own_queue, connected_queue) = tapped_at_one_address(&mut network);
+    (network, own_queue, connected_queue)
+}
+
+/// The taps of [`two_scopes_at_one_address`] on `network`, opened already,
+/// carried by an apply: their queues.
+fn tapped_at_one_address(network: &mut Network) -> (std::fs::File, std::fs::File) {
     let own = tap("vx-names-own");
     let connected = tap("vx-names-con");
     network
@@ -81,7 +88,7 @@ fn two_scopes_at_one_address(settings: Settings) -> (Network, std::fs::File, std
     let connected_queue = system::queue(&connected).expect("a queue");
     carries(&mut network.netlink, &own);
     carries(&mut network.netlink, &connected);
-    (network, own_queue, connected_queue)
+    (own_queue, connected_queue)
 }
 
 fn at_one_address(own: &TapName, connected: &TapName) -> Routes {
@@ -637,11 +644,12 @@ fn a_device_for_names_given_another_hardware_address_has_the_gateway_s_again_at_
 /// As udev does: watches for `device` to appear and, when the host says the
 /// address it was born with was not set but made up (`addr_assign_type` 1,
 /// a tap's at its making), writes another over it a moment later, whatever
-/// was given in between. Ends once it has seen the device, or after `within`.
+/// was given in between. Ends once it has seen the device, or after `within`;
+/// gives how the device was born, and how long it waited for it.
 fn writes_its_own_address_as_udev_does(
     device: String,
     within: Duration,
-) -> std::thread::JoinHandle<Option<u8>> {
+) -> std::thread::JoinHandle<(Option<u8>, Duration)> {
     std::thread::spawn(move || {
         // The host's /sys shows the devices of the namespace it was mounted
         // in: this thread mounts one of its own, in a mount namespace of its
@@ -675,8 +683,9 @@ fn writes_its_own_address_as_udev_does(
             io::Error::last_os_error()
         );
         let kind = sys.join(format!("class/net/{device}/addr_assign_type"));
-        let deadline = std::time::Instant::now() + within;
-        while std::time::Instant::now() < deadline {
+        let began = std::time::Instant::now();
+        let mut seen = None;
+        while began.elapsed() < within {
             let Ok(born) = std::fs::read_to_string(&kind) else {
                 continue;
             };
@@ -687,9 +696,14 @@ fn writes_its_own_address_as_udev_does(
                     "ip link set dev {device} address 02:5e:5e:5e:5e:5e"
                 ));
             }
-            return Some(born);
+            seen = Some(born);
+            break;
         }
-        None
+        let waited = began.elapsed();
+        // SAFETY: the pointer is a NUL-ended string that lives across the call.
+        unsafe { libc::umount2(at.as_ptr(), libc::MNT_DETACH) };
+        drop(std::fs::remove_dir(&sys));
+        (seen, waited)
     })
 }
 
@@ -706,10 +720,14 @@ fn a_question_in_a_new_device_for_names_first_moment_is_answered_whatever_udev_w
         }
         sh("for k in all default; do echo 0 > /proc/sys/net/ipv4/conf/$k/rp_filter; done");
         let device = crate::names_device(vni(VNI));
-        let udev = writes_its_own_address_as_udev_does(device.clone(), Duration::from_secs(5));
-        let (_network, _own, connected) = two_scopes_at_one_address(settings);
+        // Its clock starts once the programs are loaded: the device comes
+        // with the first tap of its routed network, after.
+        let mut network = Network::open(settings).expect("the network opens");
+        let udev = writes_its_own_address_as_udev_does(device.clone(), Duration::from_secs(30));
+        let (_own, connected) = tapped_at_one_address(&mut network);
         let made = std::time::Instant::now();
-        let born = udev.join().expect("the stand-in for udev");
+        let (born, waited) = udev.join().expect("the stand-in for udev");
+        eprintln!("the device for names appeared {waited:?} after the network opened");
         let connected_udp = bound(libc::SOCK_DGRAM, &device);
         let answers = answer_as(&connected_udp, b"connected");
         let question = udp_frame((SHARED, 5353), (GATEWAY, 53), b"who");

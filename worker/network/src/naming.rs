@@ -114,7 +114,10 @@ pub(crate) fn make(
         set_up(netlink, &name, index, gateway, mtu, attach)?;
         return Ok(Made::Ready(index));
     }
-    made_anew(netlink, &name, gateway)?;
+    if !made_anew(netlink, &name, gateway)? {
+        error!(device = %name, %vni, "a device of the name of a device for names came in the moment before it was made, and is not the worker's: the names of that routed network are not answered here");
+        return Ok(Made::NotOurs);
+    }
     let index = system::index(&name).ok_or_else(|| Error::NoDevice(name.clone()))?;
     netlink.set(index, Change::Alias(alias(vni)))?;
     set_up(netlink, &name, index, gateway, mtu, attach)?;
@@ -124,14 +127,15 @@ pub(crate) fn make(
 
 /// Makes the device for names `name`: a dummy card with `gateway` from its
 /// making. A worker's host has the dummy driver, its own device being one.
-fn made_anew(netlink: &mut Netlink, name: &str, gateway: [u8; 6]) -> Result<(), Error> {
+/// False when a device of that name was there already, made by another.
+fn made_anew(netlink: &mut Netlink, name: &str, gateway: [u8; 6]) -> Result<bool, Error> {
     match netlink.make(name, Kind::Dummy, Some(gateway)) {
         // A test's host whose kernel has no dummy driver, where the tests'
         // own device is a pair in its place: there the device for names is
         // a tap, as before, and the test that needs a dummy says it lacks one.
         #[cfg(test)]
-        Err(Error::NoDriver { .. }) => system::make_tap(&name.parse()?),
-        made => made.map(|_| ()),
+        Err(Error::NoDriver { .. }) => system::make_tap(&name.parse()?).map(|()| true),
+        made => made,
     }
 }
 
