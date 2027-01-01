@@ -366,6 +366,30 @@ mod tests {
     }
 
     #[test]
+    fn the_table_of_streams_made_at_build_time_is_the_descriptors_own() {
+        let table: Vec<(String, bool, bool)> = crate::shape::STREAMING
+            .iter()
+            .map(|&(path, many_sent, many_answered)| (path.to_owned(), many_sent, many_answered))
+            .collect();
+        let pool: Vec<(String, bool, bool)> = crate::shape::methods().collect();
+        for (path, many_sent, many_answered) in &pool {
+            assert_eq!(
+                crate::shape::streaming(path),
+                Some((*many_sent, *many_answered)),
+                "{path}: the table answers as the descriptors do"
+            );
+        }
+        assert_eq!(
+            table, pool,
+            "the table has every method of the descriptors, and no other"
+        );
+        assert_eq!(
+            crate::shape::streaming("/virtax.control.no.Such/Method"),
+            None
+        );
+    }
+
+    #[test]
     fn a_guest_call_is_a_call_both_ways_and_waits_by_design() {
         assert_eq!(crate::shape::streaming(GUEST_CALL), Some((true, true)));
     }

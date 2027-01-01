@@ -21,7 +21,10 @@ use virtax_storage::{
     any_layer, asked, layer, ordered, segment, talk_answer, talk_request, told,
 };
 
-const PATIENCE: Duration = Duration::from_secs(10);
+/// How long a test waits for the server to get somewhere it only has to get
+/// to, at whatever pace the host allows: the test's own patience, never a
+/// promise of the server's.
+const PATIENCE: Duration = Duration::from_secs(60);
 const POOL: u64 = 4 << 30;
 
 struct Record {

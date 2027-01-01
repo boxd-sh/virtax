@@ -444,20 +444,20 @@ fn the_files_a_process_here_holds_open_are_found_under_their_directory() {
 
 #[test]
 fn a_build_before_s_cache_stays_whole_at_a_pass_whose_copy_to_the_disk_failed() {
-    use std::os::unix::fs::PermissionsExt;
     let before = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let left = seen(before.path(), "be01", MIB, HOUR);
-    // The worker's disk refuses the copy, as a full one does.
+    // The worker's disk refuses the copy, as a full one does: a file where
+    // the cache's seen/ is to be, which refuses root as much as any user (a
+    // directory without write permission does not).
     let into = cache.path().join(SEEN);
-    std::fs::create_dir_all(&into).unwrap();
-    std::fs::set_permissions(&into, std::fs::Permissions::from_mode(0o500)).unwrap();
+    std::fs::write(&into, b"no directory").unwrap();
     assert_eq!(
         carry_over(before.path(), cache.path(), &BTreeSet::new(), BUDGET),
         0
     );
     assert!(left.exists(), "not carried, so left where it is");
-    std::fs::set_permissions(&into, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_file(&into).unwrap();
     assert_eq!(
         carry_over(before.path(), cache.path(), &BTreeSet::new(), BUDGET),
         1

@@ -2090,6 +2090,12 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// For a test: whether a stop of this engine has begun.
+    #[cfg(feature = "testing")]
+    pub fn stop_begun(&self) -> bool {
+        self.shared.is_stopped()
+    }
+
     /// Holds, for a test, the looks at the worker's room that tell live
     /// layers the pool is short; or lets them go on. Held, every live layer
     /// may begin what it begins, as one whose look is late: the share a look
