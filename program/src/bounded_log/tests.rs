@@ -31,9 +31,9 @@ fn a_log_written_without_end_stays_bounded_and_keeps_its_last_lines() {
                 while !stop.load(Ordering::Relaxed) {
                     let mut line = log.line();
                     let at = next.fetch_add(1, Ordering::SeqCst);
-                    write!(
+                    writeln!(
                         line,
-                        "line {at:012} of the machine's lines, written as a vmm writes them\n"
+                        "line {at:012} of the machine's lines, written as a vmm writes them"
                     )
                     .unwrap();
                 }
@@ -127,7 +127,7 @@ fn a_link_at_the_name_aside_is_never_followed() {
     let log = Bounded::on(file.as_raw_fd(), path.clone(), 64).unwrap();
     for _ in 0..4 {
         let mut line = log.line();
-        write!(line, "a line of forty bytes, give or take...\n").unwrap();
+        writeln!(line, "a line of forty bytes, give or take...").unwrap();
     }
     assert_eq!(std::fs::read(&target).unwrap(), b"not the vmm's");
     assert!(
@@ -165,7 +165,7 @@ fn a_panic_while_the_log_turns_is_written_whole() {
             log.whole(|| {
                 let mut line = log.line();
                 let said = info.payload().downcast_ref::<&str>().copied().unwrap_or("?");
-                write!(line, "thread 'a-vmm-thread-that-panics' panicked: {said}\nnote: the last line of this panic\n").unwrap();
+                writeln!(line, "thread 'a-vmm-thread-that-panics' panicked: {said}\nnote: the last line of this panic").unwrap();
                 // What the log holds as the vmm ends, read before any turn.
                 *seen_then.lock().unwrap() = format!(
                     "{}{}",
@@ -183,9 +183,9 @@ fn a_panic_while_the_log_turns_is_written_whole() {
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 let mut line = log.line();
-                write!(
+                writeln!(
                     line,
-                    "a line the machine makes the vmm write again and again\n"
+                    "a line the machine makes the vmm write again and again"
                 )
                 .unwrap();
             }
