@@ -125,6 +125,9 @@ impl StandIn {
                     mapped: &mapped,
                 };
                 let _ = vhost::serve(stream, block.clone(), [7; vhost::ID_BYTES], 2, around);
+                // The session is over: the link is closed here too, as the
+                // vmm waits to see before it boots again.
+                link.lock().expect("not poisoned").take();
             }
         });
     }
