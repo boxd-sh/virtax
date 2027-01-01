@@ -80,4 +80,13 @@ for (let tries = 0; tries < 10; tries += 1) {
 }
 await client.close();
 server.forceShutdown();
+
+// A closed client holds nothing open, in node: each process ends within two seconds of its client's close, and holds
+// no connection still being made (see closed.test.ts for bun).
+const { afterClose, modes } = await import("./closed/closed.mjs");
+const closed = await afterClose(process.execPath);
+for (const mode of modes) {
+  assert.equal(closed[mode]?.code, 0, `${mode}: ${JSON.stringify(closed[mode])}`);
+  assert.ok(closed[mode].after < 2_000, `${mode} went on ${closed[mode].after} ms after close`);
+}
 console.log("node: ok");
