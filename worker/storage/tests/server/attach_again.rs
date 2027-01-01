@@ -486,7 +486,7 @@ async fn a_session_that_ends_after_the_next_attaches_leaves_the_next_ones_socket
     first.kill().expect("the first vmm is killed");
     let _ = first.wait();
     let reached = tokio::task::spawn_blocking({
-        let held = std::sync::Arc::clone(&held);
+        let held = held.held();
         move || held.reached(PATIENCE)
     })
     .await
@@ -503,7 +503,7 @@ async fn a_session_that_ends_after_the_next_attaches_leaves_the_next_ones_socket
         .expect("the next vmm attaches");
     held.go();
     let done = tokio::task::spawn_blocking({
-        let held = std::sync::Arc::clone(&held);
+        let held = held.held();
         move || held.done(PATIENCE)
     })
     .await

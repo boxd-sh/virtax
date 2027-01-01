@@ -6858,8 +6858,8 @@ fn until_seen(engine: &Engine, tight: bool) {
     let started = std::time::Instant::now();
     while engine.is_tight() != tight {
         assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "the watcher's look did not come"
+            started.elapsed() < PATIENCE,
+            "the watcher's look did not come within {PATIENCE:?}"
         );
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -6919,7 +6919,7 @@ fn with_nothing_to_let_go_of_the_room_keeper_backs_off_and_says_so_once() {
     assert_eq!(kept.short_said, 1, "it said once that the disk is short");
     assert_eq!(kept.back_said, 0);
     watched.set(PLENTY);
-    until_kept(&engine, Duration::from_secs(3), |kept| kept.back_said == 1);
+    until_kept_for(&engine, "back_said == 1", |kept| kept.back_said == 1);
     std::thread::sleep(Duration::from_millis(2000));
     let kept = engine.room_kept();
     assert_eq!(kept.back_said, 1, "and once that its writes go on");
@@ -6953,7 +6953,7 @@ fn a_room_keeper_wants_what_the_disk_lacks_when_its_turn_comes() {
     let place = Place::small();
     let engine = place.worker("worker-0");
     let watched = Watched::new(&engine, 0);
-    until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 1);
+    until_kept_for(&engine, "turns == 1", |kept| kept.turns == 1);
     std::thread::sleep(Duration::from_millis(250));
     watched.set(PLENTY);
     std::thread::sleep(Duration::from_secs(3));
@@ -6973,10 +6973,14 @@ fn a_room_keeper_says_the_disk_is_short_only_when_its_writes_wait() {
     let place = Place::small();
     let engine = place.worker("worker-0");
     let watched = Watched::new(&engine, WATCHED_RESERVE + WATCHED_TOTAL / 128);
-    std::thread::sleep(Duration::from_secs(3));
+    until_kept_for(&engine, "a turn that makes room", |kept| kept.turns >= 1);
+    // A while past it, as long as a wait would take to be said and more.
+    std::thread::sleep(Duration::from_secs(2));
     let kept = engine.room_kept();
-    assert!(kept.turns >= 1, "it made room: {kept:?}");
-    assert_eq!(kept.short_said, 0, "and said nothing of writes waiting");
+    assert_eq!(
+        kept.short_said, 0,
+        "and said nothing of writes waiting: {kept:?}"
+    );
     drop(watched);
     let _ = engine.stop();
 }
@@ -7171,10 +7175,10 @@ fn writes_waiting_are_said_half_a_second_after_a_turn() {
     let place = Place::small();
     let engine = place.worker("worker-0");
     let watched = Watched::new(&engine, 0);
-    until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 1);
+    until_kept_for(&engine, "turns == 1", |kept| kept.turns == 1);
     std::thread::sleep(Duration::from_millis(250));
     assert_eq!(engine.room_kept().short_said, 0, "not said yet");
-    until_kept(&engine, Duration::from_secs(2), |kept| kept.short_said == 1);
+    until_kept_for(&engine, "short_said == 1", |kept| kept.short_said == 1);
     drop(watched);
     let _ = engine.stop();
 }
@@ -7190,7 +7194,9 @@ fn what_becomes_droppable_is_let_go_of_without_waiting_out_the_back_off() {
     let engine = place.worker("worker-0");
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     let watched = Watched::new(&engine, 0);
-    let before = until_kept(&engine, Duration::from_secs(6), |kept| kept.turns >= 3);
+    // Four turns that freed nothing: the back-off is 8 s from the fourth, so
+    // that a loaded host's writes and push end well inside it.
+    let before = until_kept_for(&engine, "four turns", |kept| kept.turns >= 4);
     let backing_off = std::time::Instant::now();
     // Whole-disk writes, few and large: the log fills whole segments soon,
     // whatever else the host runs, so the push ends well inside the keeper's
@@ -7202,16 +7208,16 @@ fn what_becomes_droppable_is_let_go_of_without_waiting_out_the_back_off() {
     settle(&engine);
     let droppable = std::time::Instant::now();
     assert!(
-        backing_off.elapsed() < Duration::from_secs(3),
-        "the writes and their push took {:?} of a back-off of 4 s: too slow to tell",
+        backing_off.elapsed() < Duration::from_secs(7),
+        "the writes and their push took {:?} of a back-off of 8 s: too slow to tell",
         backing_off.elapsed()
     );
-    until_kept(&engine, Duration::from_secs(10), |kept| {
+    until_kept_for(&engine, "what was kept let go of", |kept| {
         kept.freed > before.freed
     });
     assert!(
         droppable.elapsed() < Duration::from_secs(1),
-        "what was pushed was let go of {:?} after its push, into a back-off of 4 s",
+        "what was pushed was let go of {:?} after its push, into a back-off of 8 s",
         droppable.elapsed()
     );
     drop(watched);
@@ -7493,9 +7499,9 @@ fn a_wait_is_said_half_a_second_in_however_often_turns_let_go_of_something() {
         let _stops = Stops(writing);
         thread::sleep(Duration::from_millis(600));
         let watched = Watched::new(&engine, 0);
-        let first = until_kept(&engine, Duration::from_secs(3), |kept| kept.turns >= 1);
+        let first = until_kept_for(&engine, "turns >= 1", |kept| kept.turns >= 1);
         let chance = std::time::Instant::now();
-        let said = until_kept(&engine, Duration::from_secs(3), |kept| kept.short_said == 1);
+        let said = until_kept_for(&engine, "short_said == 1", |kept| kept.short_said == 1);
         assert!(
             chance.elapsed() < Duration::from_millis(1000),
             "said {:?} after the keeper's first chance: {said:?}",
@@ -7561,8 +7567,8 @@ fn a_new_wait_after_a_turn_that_let_go_of_something_ends_the_back_off() {
                 break kept;
             }
             assert!(
-                since.elapsed() < Duration::from_secs(3),
-                "the room keeper did not get there: {kept:?}"
+                since.elapsed() < PATIENCE,
+                "the first turn: not within {PATIENCE:?}: {kept:?}"
             );
             std::thread::sleep(Duration::from_millis(1));
         };
@@ -7573,7 +7579,7 @@ fn a_new_wait_after_a_turn_that_let_go_of_something_ends_the_back_off() {
         watched.set(0);
         until_seen(&engine, true);
         let setup = turned.elapsed();
-        until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 2);
+        until_kept_for(&engine, "turns == 2", |kept| kept.turns == 2);
         let next = turned.elapsed();
         // Anything said droppable from before the first turn on.
         let moved = engine.droppable_said() != said;
@@ -7607,7 +7613,7 @@ fn a_copy_made_droppable_by_another_during_a_turn_ends_the_back_off() {
     let place = Place::small();
     let engine = place.worker("worker-0");
     let watched = Watched::new(&engine, 0);
-    let first = until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 1);
+    let first = until_kept_for(&engine, "turns == 1", |kept| kept.turns == 1);
     assert_eq!(first.freed, 0, "nothing here to let go of: {first:?}");
     // The second turn lets go of nothing too (its back-off a second, then
     // two); another says, during it, that a copy may be droppable.
@@ -7618,9 +7624,9 @@ fn a_copy_made_droppable_by_another_during_a_turn_ends_the_back_off() {
         saying.say_droppable();
         *at.lock().expect("said") = Some(std::time::Instant::now());
     });
-    let second = until_kept(&engine, Duration::from_secs(3), |kept| kept.turns >= 2);
+    let second = until_kept_for(&engine, "turns >= 2", |kept| kept.turns >= 2);
     assert_eq!(second.freed, 0, "{second:?}");
-    until_kept(&engine, Duration::from_secs(5), |kept| kept.turns >= 3);
+    until_kept_for(&engine, "turns >= 3", |kept| kept.turns >= 3);
     let next = said
         .lock()
         .expect("said")
@@ -7642,12 +7648,12 @@ fn a_wait_that_ends_and_begins_again_between_two_looks_is_two_waits() {
     let place = Place::small();
     let engine = place.worker("worker-0");
     let watched = Watched::new(&engine, 0);
-    until_kept(&engine, Duration::from_secs(3), |kept| kept.short_said == 1);
+    until_kept_for(&engine, "short_said == 1", |kept| kept.short_said == 1);
     // Two looks at once, while the keeper rests in its back-off.
     engine.room_seen(PLENTY, WATCHED_RESERVE, WATCHED_TOTAL);
     engine.room_seen(0, WATCHED_RESERVE, WATCHED_TOTAL);
-    until_kept(&engine, Duration::from_secs(1), |kept| kept.back_said == 1);
-    let kept = until_kept(&engine, Duration::from_secs(2), |kept| kept.short_said == 2);
+    until_kept_for(&engine, "back_said == 1", |kept| kept.back_said == 1);
+    let kept = until_kept_for(&engine, "short_said == 2", |kept| kept.short_said == 2);
     assert_eq!(kept.back_said, 1, "{kept:?}");
     drop(watched);
     let _ = engine.stop();
@@ -8027,8 +8033,8 @@ fn a_push_settles_at_what_was_written_when_it_was_told_whatever_comes_after() {
             break;
         }
         assert!(
-            since.elapsed() < Duration::from_secs(20),
-            "a write of the machine's lies past the pool's within 20 s: {now:?}"
+            since.elapsed() < PATIENCE,
+            "a write of the machine's lies past the pool's within {PATIENCE:?}: {now:?}"
         );
         gated.let_go();
         thread::sleep(Duration::from_millis(20));
@@ -11784,7 +11790,14 @@ fn a_second_stop_at_once_says_no_thread_ended_while_the_first_waits_for_one() {
         let engine = Arc::clone(&engine);
         thread::spawn(move || engine.stop_within(Duration::from_millis(500)))
     };
-    thread::sleep(Duration::from_millis(100));
+    let since = Instant::now();
+    while !engine.stop_begun() {
+        assert!(
+            since.elapsed() < PATIENCE,
+            "the first stop begins, within {PATIENCE:?}"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
     let second = engine.stop_within(Duration::ZERO);
     assert!(
         !first.join().expect("the first stop"),
