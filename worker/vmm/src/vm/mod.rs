@@ -106,6 +106,36 @@ pub struct Setup<'a> {
     pub endings: UnboundedSender<Ending>,
 }
 
+/// When the machine's last restart that was only counted, not said, came, in
+/// milliseconds since the vmm began (0: none): for a minute after it, what its
+/// letting go and its boot say of its devices is said at debug, so that a
+/// restart beyond the first writes nothing but the count. A vmm holds one
+/// machine, so this is the vmm's.
+static RESTART_COUNTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn since_the_vmm_began() -> u64 {
+    static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let began = *BEGAN.get_or_init(std::time::Instant::now);
+    u64::try_from(began.elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+/// Says whether the machine's restart now under way is only counted.
+pub fn restart_counted(counted: bool) {
+    let at = if counted { since_the_vmm_began() } else { 0 };
+    RESTART_COUNTED.store(at, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether what a device says now is of a restart only counted: one within
+/// the minute after it.
+pub fn restart_only_counted() -> bool {
+    let at = RESTART_COUNTED.load(std::sync::atomic::Ordering::Relaxed);
+    at != 0
+        && since_the_vmm_began().saturating_sub(at)
+            < u64::try_from(virtax_program::restarts::SINCE.as_millis()).unwrap_or(u64::MAX)
+}
+
 pub enum Beginning<'a> {
     Boot,
     /// A boot of a machine that restarted itself: as [`Beginning::Boot`],

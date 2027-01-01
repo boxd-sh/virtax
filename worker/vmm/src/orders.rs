@@ -925,6 +925,9 @@ impl Shared {
         paused: bool,
         restart: Option<bool>,
     ) -> anyhow::Result<()> {
+        if restart.is_none() {
+            crate::vm::restart_counted(false);
+        }
         let named: Vec<&str> = held
             .fittings
             .taps
@@ -1127,9 +1130,15 @@ impl Shared {
             let vm = held.vm.take();
             held.ending = vm.is_some();
             held.leaving = vm.as_ref().map(crate::vm::Vm::leaving);
-            vm
+            // A restart is said, or only counted, before the machine is let
+            // go: the lines of its letting go and of its boot follow it.
+            let said =
+                (vm.is_some() && matches!(ending, Ending::Reset) && held.phase == Phase::Running)
+                    .then(|| held.restarts.seen(std::time::Instant::now(), 1));
+            crate::vm::restart_counted(said.is_some_and(|said| !said.each()));
+            (vm, said)
         };
-        let Some(vm) = vm else {
+        let (Some(vm), said) = vm else {
             return;
         };
         // A machine that powered itself off goes for good; one that restarts
@@ -1172,7 +1181,7 @@ impl Shared {
                 held.phase = Phase::Stopped;
             }
             Ending::Reset if held.phase == Phase::Running => {
-                let said = held.restarts.seen(std::time::Instant::now(), 1);
+                let said = said.unwrap_or(virtax_program::restarts::Said::Each { untold: 0 });
                 said_restart(&held.machine.id, said);
                 if let Err(error) = self.boot_as(held, None, false, Some(said.each())) {
                     tracing::error!(

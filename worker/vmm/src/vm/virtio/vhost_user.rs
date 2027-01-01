@@ -742,7 +742,12 @@ impl VhostUserBlock {
         {
             tracing::warn!(volume = %self.volume, error = format!("{error:#}"), "cannot listen for the block's changes");
         }
-        tracing::info!(volume = %self.join.volume, took_us = started.elapsed().as_micros(), "a block is joined to the storage server");
+        let took_us = started.elapsed().as_micros();
+        if crate::vm::restart_only_counted() {
+            tracing::debug!(volume = %self.join.volume, took_us, "a block is joined to the storage server");
+        } else {
+            tracing::info!(volume = %self.join.volume, took_us, "a block is joined to the storage server");
+        }
         self.joined(link);
         self.lease = Some(lease);
         self.in_flight = None;

@@ -505,7 +505,11 @@ impl Drop for Net {
             std::fs::read_to_string(format!("/sys/class/net/{}/statistics/tx_dropped", self.tap))
                 .ok()
                 .and_then(|text| text.trim().parse::<u64>().ok());
-        tracing::info!(tap = %self.tap, unread, ?dropped, changes, "the frames left unread on the tap as the vmm lets it go, those it dropped, and the tap's queues attached or detached");
+        if crate::vm::restart_only_counted() {
+            tracing::debug!(tap = %self.tap, unread, ?dropped, changes, "the frames left unread on the tap as the vmm lets it go, those it dropped, and the tap's queues attached or detached");
+        } else {
+            tracing::info!(tap = %self.tap, unread, ?dropped, changes, "the frames left unread on the tap as the vmm lets it go, those it dropped, and the tap's queues attached or detached");
+        }
     }
 }
 
