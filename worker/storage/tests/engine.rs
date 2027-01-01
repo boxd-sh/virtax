@@ -6807,26 +6807,50 @@ struct Watched {
 
 impl Watched {
     fn new(engine: &Arc<Engine>, free: u64) -> Self {
-        Self::watching(engine, free, WATCHED_RESERVE, WATCHED_TOTAL, false)
+        Self::watching(engine, free, WATCHED_RESERVE, WATCHED_TOTAL, None)
     }
 
     /// As `new`, of a disk of `total` with `reserve`, on which what the
     /// room keeper frees is free from the next look on, as on a real disk,
     /// looked at every millisecond.
-    fn tracking(engine: &Arc<Engine>, free: u64, reserve: u64, total: u64) -> Self {
-        Self::watching(engine, free, reserve, total, true)
+    fn tracking(
+        engine: &Arc<Engine>,
+        local: &std::path::Path,
+        free: u64,
+        reserve: u64,
+        total: u64,
+    ) -> Self {
+        Self::watching(engine, free, reserve, total, Some(local))
     }
 
-    fn watching(engine: &Arc<Engine>, free: u64, reserve: u64, total: u64, tracks: bool) -> Self {
+    /// Looks every 100 ms, or, tracking the worker's `local` directory,
+    /// every millisecond with what has left it since added to `free`: read
+    /// from the disk as each look is taken, so a look never says less than
+    /// what a turn that ended before it deleted (the keeper's own count of
+    /// what it freed comes after it marks the turn's last look).
+    fn watching(
+        engine: &Arc<Engine>,
+        free: u64,
+        reserve: u64,
+        total: u64,
+        tracks: Option<&std::path::Path>,
+    ) -> Self {
         let free = Arc::new(AtomicU64::new(free));
         let stop = Arc::new(AtomicBool::new(false));
         let (engine, seen, stopping) = (Arc::clone(engine), Arc::clone(&free), Arc::clone(&stop));
+        let tracks = tracks.map(|local| (local.to_path_buf(), on_disk(local)));
         let thread = std::thread::spawn(move || {
             while !stopping.load(Ordering::SeqCst) {
-                let freed = if tracks { engine.room_kept().freed } else { 0 };
+                let freed = tracks
+                    .as_ref()
+                    .map_or(0, |(local, before)| before.saturating_sub(on_disk(local)));
                 engine.room_seen(seen.load(Ordering::SeqCst) + freed, reserve, total);
                 // Tracking, it looks often, so that looks fall inside a turn.
-                std::thread::sleep(Duration::from_millis(if tracks { 1 } else { 100 }));
+                std::thread::sleep(Duration::from_millis(if tracks.is_some() {
+                    1
+                } else {
+                    100
+                }));
             }
         });
         Self {
@@ -7000,7 +7024,13 @@ fn a_room_keeper_turns_again_only_on_a_look_taken_after_its_last_turn() {
     disk.flush().expect("a flush");
     settle(&engine);
     let (reserve, total) = (100 * MIB, 640 * MIB);
-    let watched = Watched::tracking(&engine, reserve + 5 * MIB, reserve, total);
+    let watched = Watched::tracking(
+        &engine,
+        &place.dir.path().join("worker-0"),
+        reserve + 5 * MIB,
+        reserve,
+        total,
+    );
     let first = until_kept(&engine, Duration::from_secs(5), |kept| kept.turns == 1);
     assert!(
         first.freed >= 15 * MIB,
@@ -7054,7 +7084,13 @@ fn a_room_keeper_lets_nothing_go_on_a_reading_the_watcher_did_not_renew() {
     let engine = place.worker("worker-0");
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     let (reserve, total) = (100 * MIB, 640 * MIB);
-    let watched = Watched::tracking(&engine, reserve - 2 * MIB, reserve, total);
+    let watched = Watched::tracking(
+        &engine,
+        &place.dir.path().join("worker-0"),
+        reserve - 2 * MIB,
+        reserve,
+        total,
+    );
     until_kept(&engine, Duration::from_secs(5), |kept| kept.turns >= 1);
     drop(watched);
     std::thread::sleep(Duration::from_millis(600));
@@ -7092,7 +7128,13 @@ fn a_room_keeper_says_writes_wait_after_a_turn_that_let_go_of_too_little() {
     disk.flush().expect("a flush");
     settle(&engine);
     let (reserve, total) = (100 * MIB, 640 * MIB);
-    let watched = Watched::tracking(&engine, reserve - 64 * MIB, reserve, total);
+    let watched = Watched::tracking(
+        &engine,
+        &place.dir.path().join("worker-0"),
+        reserve - 64 * MIB,
+        reserve,
+        total,
+    );
     let kept = until_kept(&engine, Duration::from_secs(5), |kept| kept.short_said == 1);
     assert!(kept.freed > 0, "a turn let go of something first: {kept:?}");
     std::thread::sleep(Duration::from_secs(2));
