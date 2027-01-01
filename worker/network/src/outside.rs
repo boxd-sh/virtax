@@ -135,26 +135,24 @@ fn translating(outside: &crate::Outside) -> Result<(), Error> {
         ),
         None => String::new(),
     };
-    // A segment of a machine's connection that the host's tracking takes as
-    // invalid (one outside the window it keeps, as a late retransmit can be)
-    // is never translated: nat sees only what is new. Left to go, it would
-    // leave by the card under the machine's own address, so it is dropped
-    // there, and counted.
-    // Every forwarded packet passes the one expression `ct state invalid`;
-    // only those it holds go on to the card and the nets.
+    // Whatever of a machine's connection would leave by the card under the
+    // machine's own address is dropped there, and counted: after srcnat,
+    // every packet the host's tracking translates has the card's address,
+    // so one still under a machine's was left untranslated, whatever its
+    // state (one the tracking takes as invalid, as a late retransmit can
+    // be, or one of a connection whose translation was not made at its
+    // first packet). The card is tested first: a packet that does not
+    // leave by it meets one interface compare, never the tracking's state.
     nft(&format!(
         "table {TABLE} {{\n\
          \tset nets {{ type ipv4_addr; }}\n\
          \tcounter {UNTRANSLATED} {{ }}\n\
          \tchain out {{ type nat hook postrouting priority srcnat; policy accept; }}\n\
-         \tchain leaving {{ type filter hook forward priority filter; policy accept; }}\n\
-         \tchain untranslating {{ }}\n\
+         \tchain leaving {{ type filter hook postrouting priority srcnat + 1; policy accept; }}\n\
          }}\n\
          flush chain {TABLE} out\n\
          flush chain {TABLE} leaving\n\
-         flush chain {TABLE} untranslating\n\
-         add rule {TABLE} leaving ct state invalid jump untranslating\n\
-         add rule {TABLE} untranslating oifname \"{card}\" ip saddr @nets counter name {UNTRANSLATED} drop\n\
+         add rule {TABLE} leaving oifname \"{card}\" ip saddr @nets counter name {UNTRANSLATED} drop\n\
          {within}\
          add rule {TABLE} out oifname \"{card}\" ip saddr @nets masquerade\n"
     ))
@@ -307,7 +305,7 @@ pub(crate) fn holds(
     let text = String::from_utf8_lossy(&listed.stdout);
     let rule = text.contains(&format!("oifname \"{card}\""))
         && text.contains("@nets masquerade")
-        && text.contains("jump untranslating")
+        && text.contains("hook postrouting priority 101")
         && text.contains("@nets counter name");
     if !unanswered {
         return Ok(rule && elements(&text) == *nets);

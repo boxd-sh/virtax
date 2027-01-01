@@ -2484,6 +2484,204 @@ fn a_segment_the_hosts_tracking_will_not_translate_never_leaves_under_the_machin
     });
 }
 
+/// A TCP frame (a vnet header, then Ethernet) from `from` to `to` with
+/// `seq`, `ack` and `flags`, and a window of 64 KiB.
+fn seq_frame(
+    from: (Ipv4Addr, u16),
+    to: (Ipv4Addr, u16),
+    (seq, ack, flags): (u32, u32, u8),
+) -> Vec<u8> {
+    let mut frame = tcp_frame(from, to, flags);
+    let tcp = VIRTIO_NET_HEADER + 14 + 20;
+    frame[tcp + 4..tcp + 8].copy_from_slice(&seq.to_be_bytes());
+    frame[tcp + 8..tcp + 12].copy_from_slice(&ack.to_be_bytes());
+    frame[tcp + 16..tcp + 18].copy_from_slice(&[0, 0]);
+    let mut pseudo = Vec::with_capacity(32);
+    pseudo.extend(from.0.octets());
+    pseudo.extend(to.0.octets());
+    pseudo.extend([0, 6, 0, 20]);
+    pseudo.extend(&frame[tcp..tcp + 20]);
+    let sum = checksum(&pseudo);
+    frame[tcp + 16..tcp + 18].copy_from_slice(&sum.to_be_bytes());
+    frame
+}
+
+/// Sends the Ethernet frame `frame` out of device `index`, as a host beyond it would.
+fn sent_on(index: u32, frame: &[u8]) {
+    // SAFETY: socket takes no pointer; the descriptor it answers is owned below.
+    let socket = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0) };
+    assert!(
+        socket >= 0,
+        "a packet socket: {}",
+        io::Error::last_os_error()
+    );
+    // SAFETY: the descriptor was just opened and is owned by nothing else.
+    let socket = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(socket) };
+    // SAFETY: sockaddr_ll is plain data for which all zeroes is a valid value.
+    let mut at: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    at.sll_family = u16::try_from(libc::AF_PACKET).expect("a family");
+    at.sll_ifindex = i32::try_from(index).expect("an index");
+    at.sll_halen = 6;
+    at.sll_addr[..6].copy_from_slice(&frame[..6]);
+    let length = u32::try_from(std::mem::size_of::<libc::sockaddr_ll>()).expect("a length");
+    // SAFETY: the frame and the address are valid for their lengths and outlive the call.
+    let sent = unsafe {
+        libc::sendto(
+            std::os::fd::AsRawFd::as_raw_fd(&socket),
+            frame.as_ptr().cast(),
+            frame.len(),
+            0,
+            (&raw const at).cast(),
+            length,
+        )
+    };
+    assert_eq!(
+        usize::try_from(sent).ok(),
+        Some(frame.len()),
+        "sent: {}",
+        io::Error::last_os_error()
+    );
+}
+
+/// A connection whose translation was not made at its first packet (its
+/// net not yet in the translation then) has every later segment dropped
+/// before the card, and counted, though the tracking takes them as its own
+/// and not as invalid: none leaves under the machine's own address.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_connection_made_without_its_translation_never_leaves_under_the_machines_address() {
+    isolated("made-untranslated", |mut settings| {
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        netlink
+            .make_pair("vx-out", "vx-outp")
+            .expect("a card to the outside");
+        settings.outside = Some(Outside {
+            card: "vx-out".parse().expect("a device name"),
+            source_ports: None,
+            public: Vec::new(),
+            public_ports: Vec::new(),
+            kept_for_boot: kept_for_boot(),
+        });
+        let mut network = Network::open(settings).expect("the network opens");
+        let name = tap("vx-made");
+        let address = Ipv4Addr::new(10, 1, 2, 3);
+        network
+            .tap(&name, crate::Scope::Cluster, address)
+            .expect("the tap");
+        network.apply(&routes(&name)).expect("apply");
+        std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").expect("forwarding on");
+        for card in ["vx-out", "vx-outp"] {
+            let index = system::index(card).expect("the card");
+            network.netlink.set(index, Change::Up).expect("up");
+        }
+        let card = system::index("vx-out").expect("the card");
+        let peer = system::index("vx-outp").expect("its far end");
+        let near = Ipv4Addr::new(198, 51, 100, 1);
+        network.netlink.add_address(card, near).expect("an address");
+        let hop = Ipv4Addr::new(198, 51, 100, 254);
+        let far = Ipv4Addr::new(203, 0, 113, 9);
+        let hardware = network
+            .netlink
+            .hardware(peer)
+            .expect("read")
+            .expect("its hardware address");
+        let lladdr = hardware
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        for args in [
+            vec![
+                "neigh",
+                "replace",
+                &hop.to_string(),
+                "lladdr",
+                &lladdr,
+                "dev",
+                "vx-out",
+                "nud",
+                "permanent",
+            ],
+            vec![
+                "route",
+                "add",
+                &far.to_string(),
+                "via",
+                &hop.to_string(),
+                "dev",
+                "vx-out",
+                "onlink",
+            ],
+        ] {
+            let args: Vec<&str> = args.iter().map(|arg| &**arg).collect();
+            let done = std::process::Command::new("ip")
+                .args(&args)
+                .status()
+                .expect("ip runs");
+            assert!(done.success(), "ip {args:?}");
+        }
+        let machine = system::queue(&name).expect("a queue of the tap, as a vmm opens it");
+        let read = || crate::untranslated_now().expect("the counter is read");
+        assert_eq!(
+            network.untranslated_since(read()),
+            0,
+            "none before the first reading"
+        );
+        const SYN: u8 = 0x02;
+        const ACK: u8 = 0x10;
+        let (ours, theirs) = ((address, 40010), (far, 443));
+        let send = |seq: u32, ack: u32, flags: u8| {
+            let frame = seq_frame(ours, theirs, (seq, ack, flags));
+            std::io::Write::write_all(&mut &machine, &frame).expect("the machine sends");
+        };
+        // The connection's first packet passes while its net is not in the
+        // translation: its tracking is made with no translation.
+        let flushed = std::process::Command::new("nft")
+            .args(["flush", "set", "ip", "virtax-net", "nets"])
+            .status()
+            .expect("nft runs");
+        assert!(flushed.success(), "the translation emptied");
+        send(1000, 0, SYN);
+        std::thread::sleep(Duration::from_millis(100));
+        // The far host answers the untranslated address, and the tracking
+        // takes the connection as established: its segments are no longer
+        // invalid to it.
+        let card_hardware = network
+            .netlink
+            .hardware(card)
+            .expect("read")
+            .expect("the card's hardware address");
+        let mut answer =
+            seq_frame(theirs, ours, (5000, 1001, SYN | ACK))[VIRTIO_NET_HEADER..].to_vec();
+        answer[..6].copy_from_slice(&card_hardware);
+        answer[6..12].copy_from_slice(&hardware);
+        sent_on(peer, &answer);
+        std::thread::sleep(Duration::from_millis(100));
+        network
+            .outside_again()
+            .expect("the translation written again");
+        let listening = std::thread::spawn(move || heard_on(peer, Duration::from_secs(2)));
+        std::thread::sleep(Duration::from_millis(200));
+        send(1001, 5001, ACK);
+        send(1001, 5001, ACK);
+        let heard: Vec<(Ipv4Addr, u8)> = listening
+            .join()
+            .expect("the listener")
+            .iter()
+            .filter_map(|frame| tcp_seen(frame))
+            .collect();
+        assert!(
+            heard.iter().all(|(source, _)| *source != address),
+            "no later segment leaves under the machine's own address: {heard:?}"
+        );
+        assert_eq!(
+            network.untranslated_since(read()),
+            2,
+            "both, dropped and counted"
+        );
+    });
+}
+
 /// A public flow whose answers left from the worker the machine comes from
 /// leaves from this one under the same public port, from the first packet,
 /// when the port's address lies in this worker's own ranges whose answers
