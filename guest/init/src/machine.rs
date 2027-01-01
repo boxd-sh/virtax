@@ -612,8 +612,28 @@ pub fn plan(
     let first = command
         .first()
         .ok_or_else(|| io::Error::other("there is no command to run"))?;
+    plan_found(
+        &program(first, variables),
+        command,
+        variables,
+        cwd,
+        user,
+        stdio,
+    )
+}
+
+/// [`plan`] for the program `found` already, as an exec finds it off the
+/// runtime's threads.
+pub fn plan_found(
+    found: &Path,
+    command: &[String],
+    variables: &Variables,
+    cwd: &Path,
+    user: User,
+    stdio: Stdio,
+) -> io::Result<Plan> {
     Ok(Plan {
-        program: text(program(first, variables).as_os_str().as_bytes())?,
+        program: text(found.as_os_str().as_bytes())?,
         argv: command.iter().map(text).collect::<io::Result<_>>()?,
         envp: variables
             .iter()
