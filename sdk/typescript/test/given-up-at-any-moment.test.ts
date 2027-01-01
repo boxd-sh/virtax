@@ -1,12 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
 import * as grpc from "@grpc/grpc-js";
 import { connect, type Client } from "virtax";
+import { dialWith } from "../src/internal/wire.js";
 import { fake, type Fake } from "../src/testing/fake.js";
 
 let server: Fake | undefined;
 let client: Client | undefined;
 
 afterEach(async () => {
+  dialWith(undefined);
   await client?.close();
   await server?.close();
   client = undefined;
@@ -73,8 +75,12 @@ test("a call given up while its connection is slow to open ends at once", async 
   server = await fake({ "Machine.Names": () => ({}) });
   client = await connect({ endpoint: "api.virtax.example" });
   await client.machine.setNames("mch_m1", "net0", []).catch(() => {});
+  const gone = server.port;
   await server.close();
   server = undefined;
+  // Its node's own port, where nothing listens now, and not the default control port, where a node of the machine the
+  // tests run on may answer.
+  dialWith({ resolve: async () => ["127.0.0.1"], port: gone });
   const stop = new AbortController();
   const going = client.machine.move("mch_m1", { signal: stop.signal });
   await Bun.sleep(100);
