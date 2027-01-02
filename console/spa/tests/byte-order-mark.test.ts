@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bytes, shown } from "../src/console/machines/file-words";
+import { bytes, savedName, shown } from "../src/console/machines/file-words";
 import { decode } from "../src/api/fake/tree";
 
 // A path the console shows keeps every character its bytes say, a byte-order mark (EF BB BF) among them wherever it
@@ -49,4 +49,12 @@ test("the console's fake reads a given certificate as control does: a mark befor
   const given = (name: string) => fake.certificate.given({ certificate: { store: store.id, name }, key: { store: store.id, name: "k" } });
   expect(await given("plain")).not.toHaveProperty("failure");
   expect(await given("marked")).toMatchObject({ failure: "invalid" });
+});
+
+test("a download is saved under the name as a person would write it, never its \\xNN", () => {
+  expect(savedName(new Uint8Array([...mark, ...utf8("a.txt")]))).toBe("a.txt");
+  expect(savedName(new Uint8Array(utf8("a.txt")))).toBe("a.txt");
+  expect(savedName(new Uint8Array([...utf8("a"), ...mark, ...utf8("b.txt")]))).toBe("ab.txt");
+  expect(savedName(new Uint8Array(utf8("a\\x41b")))).toBe("a\\x41b");
+  expect(savedName(new Uint8Array([0x61, 0xff, 0x62]))).toBe("a\uFFFDb");
 });

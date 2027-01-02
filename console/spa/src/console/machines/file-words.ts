@@ -47,6 +47,14 @@ export function shown(path: Path | Uint8Array): string {
   return out;
 }
 
+// The name a download is saved under on the person's own disk: the entry's name as text, as a person would write it, with
+// a byte that is not valid UTF-8 as U+FFFD and a byte-order mark left out; never \xNN, which nothing there reads back.
+const lenient = new TextDecoder("utf-8", { ignoreBOM: true });
+
+export function savedName(name: Uint8Array): string {
+  return lenient.decode(name).replaceAll("\ufeff", "");
+}
+
 export function bytes(path: string): Path {
   const out: number[] = [];
   const escaped = /\\x([0-9a-fA-F]{2})/g;
