@@ -5,7 +5,7 @@ import type { Action } from "@/ui/action";
 import { api } from "../console";
 import { go } from "../places";
 import { called } from "../words";
-import { readable, shown } from "./file-words";
+import { readable, savedName, shown } from "./file-words";
 
 function save(parts: Uint8Array[], name: string): void {
   const blob = new Blob(parts as BlobPart[], { type: "application/octet-stream" });
@@ -36,7 +36,7 @@ export function download(machine: Placed, entry: Entry): Promise<unknown> {
         if (ending.failure) return done(readable(ending.failure as Failure));
         if (said === undefined) return done(fail("unavailable", "the file stopped coming before its end", { arrived }));
         if (said !== arrived) return done(fail("invalid", "fewer or more bytes arrived than the read said it sent", { said, arrived }));
-        save(parts, shown(entry.name));
+        save(parts, savedName(entry.name));
         done({ saved: arrived });
       },
     });

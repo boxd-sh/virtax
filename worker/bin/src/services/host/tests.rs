@@ -16,6 +16,10 @@ if [ -n "$SETUID" ]; then "$SETUID" -u > "$OUT/setuid.$$" 2>&1; fi
 if [ -n "$FUSE" ]; then mkdir "$OUT/m.$$"; python3 "$FUSE" "$OUT/m.$$" > "$OUT/fuse.$$" 2>&1; fi
 printf '%s\n' "$@" > "$OUT/.args.$$"
 mv "$OUT/.args.$$" "$OUT/args.$$"
+if [ -n "$HELPER" ]; then
+  ( if [ -n "$HELPER_STUBBORN" ]; then trap '' TERM; fi; exec sleep 600 ) &
+  echo "$!" > "$OUT/helper.$$"
+fi
 if [ -n "$END" ]; then exit 3; fi
 exec sleep 600
 "#;
@@ -2705,4 +2709,263 @@ async fn as_root_a_service_reaches_what_is_its_own_and_no_other_user_enters_its_
         "the directory of them all is not listed, and the service's own is not entered"
     );
     stop.cancel();
+}
+
+impl Trial {
+    /// The helpers each copy started, oldest first.
+    fn helpers(&self) -> Vec<u32> {
+        let mut found: Vec<(std::time::SystemTime, u32)> = fs::read_dir(&self.out)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("helper."))
+            .filter_map(|entry| {
+                let made = entry.metadata().ok()?.modified().ok()?;
+                let pid = fs::read_to_string(entry.path()).ok()?.trim().parse().ok()?;
+                Some((made, pid))
+            })
+            .collect();
+        found.sort();
+        found.into_iter().map(|(_, pid)| pid).collect()
+    }
+
+    async fn until_helpers(&self, count: usize) -> Vec<u32> {
+        for _ in 0..500 {
+            let found = self.helpers();
+            if found.len() >= count {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{count} helpers are started: {:?}", self.helpers());
+    }
+}
+
+/// A service that ends again and again, each copy leaving a helper of its
+/// group running: each copy's helper is ended before the next copy starts,
+/// so after three starts only the last copy's can be left.
+#[tokio::test]
+async fn a_service_that_keeps_ending_leaves_no_helper_of_a_copy_before() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let stop = CancellationToken::new();
+    trial
+        .hosts()
+        .keep(&[trial.service(r#", END = "yes", HELPER = "yes""#)], &stop);
+    trial.until_ran(3).await;
+    let helpers = trial.until_helpers(3).await;
+    let (last, before) = helpers.split_last().expect("helpers");
+    let left: Vec<&u32> = before.iter().filter(|pid| runs(**pid)).collect();
+    assert!(
+        left.is_empty(),
+        "the helpers of the copies before run on: {left:?} of {before:?}"
+    );
+    stop.cancel();
+    kill(*last);
+}
+
+/// A service the configuration no longer lists whose helper ignores the ask
+/// to end: its program ends at once, and the helper is killed once the
+/// patience is over.
+#[tokio::test]
+async fn a_service_no_longer_listed_has_its_stubborn_helper_killed_after_the_patience() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let old = trial
+        .started_by_a_worker_before(&trial.service(r#", HELPER = "yes", HELPER_STUBBORN = "yes""#))
+        .await;
+    let [helper] = trial.until_helpers(1).await[..] else {
+        panic!("one helper");
+    };
+    let since = Instant::now();
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[], &again);
+    until_ended(old).await;
+    tokio::time::sleep(PATIENCE / 2).await;
+    assert!(
+        runs(helper),
+        "it ignores the ask, so it runs until the patience is over"
+    );
+    until_ended(helper).await;
+    assert!(since.elapsed() >= PATIENCE);
+    again.cancel();
+}
+
+/// A copy whose program ended while the worker was down left its helper
+/// running: the worker, started again, ends the helper before it starts
+/// another copy.
+#[tokio::test]
+async fn a_helper_left_by_a_copy_that_ended_while_the_worker_was_down_is_ended_first() {
+    let trial = Trial::new();
+    trial.secret(b"s");
+    let service = trial.service(r#", HELPER = "yes""#);
+    let old = trial.started_by_a_worker_before(&service).await;
+    let [helper] = trial.until_helpers(1).await[..] else {
+        panic!("one helper");
+    };
+    kill(old);
+    until_ended(old).await;
+    assert!(runs(helper), "the helper outlives its program");
+    let again = CancellationToken::new();
+    trial.hosts().keep(std::slice::from_ref(&service), &again);
+    until_ended(helper).await;
+    let started = trial.until_started(2).await;
+    assert_eq!(started.len(), 2, "another copy starts");
+    again.cancel();
+    if let Some(pid) = trial.pid() {
+        kill(pid);
+    }
+    for pid in trial.helpers() {
+        kill(pid);
+    }
+}
+
+/// A group of its own whose `sh` leader starts a `sleep` and, unless it
+/// stays, exits and is reaped: the group's number, the sleep's pid, and the
+/// leader while it stays. `token` marks all of it, as a copy's is marked.
+fn a_group(token: Option<&str>, stays: bool, uid: Option<u32>) -> (u32, u32, Option<Child>) {
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg(if stays {
+            "sleep 60 & echo $!; wait"
+        } else {
+            "sleep 60 & echo $!"
+        })
+        .env_clear()
+        .env("PATH", PATH)
+        .stdout(Stdio::piped())
+        .process_group(0);
+    if let Some(token) = token {
+        command.env(COPY_VARIABLE, token);
+    }
+    if let Some(uid) = uid {
+        command.uid(uid).gid(uid);
+    }
+    let mut leader = command.spawn().unwrap();
+    let group = leader.id();
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(leader.stdout.take().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    let member: u32 = line.trim().parse().unwrap();
+    if stays {
+        (group, member, Some(leader))
+    } else {
+        leader.wait().unwrap();
+        (group, member, None)
+    }
+}
+
+fn record(pid: u32, started: u64, boot: Option<String>, token: Option<&str>) -> Record {
+    Record {
+        pid,
+        started,
+        boot,
+        token: token.map(str::to_owned),
+        written: None,
+    }
+}
+
+/// A record of another boot of the host, beside a live group of the number
+/// it names and marked as it was: the record is removed, the group left.
+#[tokio::test]
+async fn a_record_of_another_boot_names_nothing_alive_and_is_only_removed() {
+    let trial = Trial::new();
+    let (group, member, _) = a_group(Some("tok"), false, None);
+    let pids = trial.place.path().join("pids");
+    fs::create_dir_all(&pids).unwrap();
+    fs::write(pids.join("ghost"), format!("{group} 1 another-boot tok")).unwrap();
+    let stop = CancellationToken::new();
+    trial.hosts().keep(&[], &stop);
+    for _ in 0..200 {
+        if !pids.join("ghost").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!pids.join("ghost").exists(), "the record is removed");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        runs(member),
+        "a group named by a record of another boot is left"
+    );
+    stop.cancel();
+    kill(member);
+}
+
+/// A group of the same boot whose leader has gone, of a number a copy's
+/// record names, whose members carry no mark of the copy's: never signalled.
+#[test]
+fn a_leaderless_group_whose_members_are_not_the_copys_is_never_signalled() {
+    let (group, member, _) = a_group(None, false, None);
+    end("t", &record(group, 1, this_boot(), Some("tok")), None);
+    assert!(runs(member), "a member not proven the copy's is left");
+    kill(member);
+}
+
+/// A group led by another live process than the copy's program (by its
+/// start), its members marked as the copy's: never signalled.
+#[test]
+fn a_group_led_by_another_process_is_never_signalled() {
+    let (group, member, leader) = a_group(Some("tok"), true, None);
+    let started = started_at(group).unwrap();
+    end(
+        "t",
+        &record(group, started - 1, this_boot(), Some("tok")),
+        None,
+    );
+    assert!(runs(member), "a group another process leads is left");
+    kill(member);
+    drop(leader);
+    kill(group);
+}
+
+/// A member of a leaderless group that started before the copy's program:
+/// not the copy's, never signalled.
+#[test]
+fn a_member_started_before_the_copy_is_not_counted() {
+    let (group, member, _) = a_group(Some("tok"), false, None);
+    let started = started_at(member).unwrap();
+    end(
+        "t",
+        &record(group, started + 1_000, this_boot(), Some("tok")),
+        None,
+    );
+    assert!(runs(member), "a member older than the copy is left");
+    kill(member);
+}
+
+/// The worker's own group is never the copy's, even named by a record
+/// whose start is its leader's.
+#[test]
+fn the_workers_own_group_is_never_the_copys() {
+    let own = u32::try_from(nix::unistd::getpgrp().as_raw()).unwrap();
+    let Some(started) = started_at(own) else {
+        return;
+    };
+    let copy = record(own, started, this_boot(), Some("tok")).copy(None);
+    assert!(
+        !copy.still_ours(),
+        "the worker's own group is never signalled"
+    );
+}
+
+/// A member of another user than the service's own is not counted: its
+/// group, led by it, is never signalled.
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_member_of_another_user_is_not_counted() {
+    let (group, member, leader) = a_group(Some("tok"), true, Some(65_534));
+    let started = started_at(group).unwrap();
+    end(
+        "t",
+        &record(group, started, this_boot(), Some("tok")),
+        Some(12_345),
+    );
+    assert!(runs(member), "a member of another user is left");
+    kill(member);
+    drop(leader);
+    kill(group);
 }

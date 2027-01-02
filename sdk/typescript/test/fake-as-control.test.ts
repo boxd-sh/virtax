@@ -556,13 +556,14 @@ test("a net's rules and names are read before they are counted, net by net, as c
 
 test("a given certificate is read from its two secrets and refused when they are no certificate and key, as control's public.rs test has it", async () => {
   const fixture = (name: string) => readFileSync(join(import.meta.dir, `../../../control/bin/tests/fixtures/${name}.pem`), "utf8");
-  const store = await client.secret.createStore({ secrets: { cert: fixture("certificate"), key: fixture("key"), nonsense: "nonsense", "another-key": fixture("given/p256.key"), "rsa-key": fixture("given/rsa.key") } });
+  // A byte-order mark before "-----BEGIN" leaves that line no block's start, as control reads it (certificate.rs): refused.
+  const store = await client.secret.createStore({ secrets: { cert: fixture("certificate"), key: fixture("key"), nonsense: "nonsense", "another-key": fixture("given/p256.key"), "rsa-key": fixture("given/rsa.key"), "marked-cert": `\uFEFF${fixture("certificate")}`, "marked-key": `\uFEFF${fixture("key")}` } });
   const reference = (store: string, name: string) => ({ store, name }) as never;
   const given = (certificate: string, key: string, from = store.id) => client.certificate.given({ certificate: reference(from, certificate), key: reference(store.id, key) });
   const made = await given("cert", "key");
   expect(made.hostnames).toEqual(["app.example.com", "*.preview.example.com"]);
   expect(made.expires?.getTime()).toBe(2_111_447_210_000);
-  for (const [certificate, key] of [["key", "key"], ["cert", "cert"], ["nonsense", "key"], ["cert", "another-key"], ["cert", "rsa-key"]] as const) {
+  for (const [certificate, key] of [["key", "key"], ["cert", "cert"], ["nonsense", "key"], ["cert", "another-key"], ["cert", "rsa-key"], ["marked-cert", "key"], ["cert", "marked-key"]] as const) {
     expect(await failure(given(certificate, key))).toEqual({
       class: "invalid",
       code: "not-a-certificate",

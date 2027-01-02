@@ -148,8 +148,7 @@ pub fn msrs_here() -> anyhow::Result<Vec<u32>> {
 /// once, on a processor of a machine of its own; none when that fails, and
 /// then nothing is compared before a move.
 pub fn msrs_carried() -> Vec<u32> {
-    static CARRIED: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-    CARRIED
+    MSRS_CARRIED
         .get_or_init(|| match read_carried() {
             Ok(carried) => carried,
             Err(error) => {
@@ -170,8 +169,7 @@ const VMX_CAPABILITIES: std::ops::RangeInclusive<u32> = 0x480..=0x493;
 /// restored. Read once, on a processor of a machine of its own; none on a
 /// host that gives no VMX (AMD, or nested off), or when that read fails.
 pub fn vmx_capabilities() -> Vec<saved::Msr> {
-    static GIVEN: std::sync::OnceLock<Vec<saved::Msr>> = std::sync::OnceLock::new();
-    GIVEN
+    VMX_GIVEN
         .get_or_init(|| match read_vmx_capabilities() {
             Ok(given) => given,
             Err(error) => {
@@ -194,6 +192,7 @@ fn read_vmx_capabilities() -> anyhow::Result<Vec<saved::Msr>> {
     if listed.is_empty() {
         return Ok(Vec::new());
     }
+    SCRATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let vm = kvm.create_vm()?;
     vm.create_irq_chip()?;
     let vcpu = vm.create_vcpu(0)?;
@@ -250,6 +249,7 @@ pub fn vmx_taken(given: &[saved::Msr]) -> Result<(), String> {
 }
 
 fn read_carried() -> anyhow::Result<Vec<u32>> {
+    SCRATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let kvm = Kvm::new()?;
     let host = Host::new(&kvm)?;
     let vm = kvm.create_vm()?;
@@ -407,11 +407,153 @@ impl Carried {
     }
 }
 
+static CARRIED: std::sync::OnceLock<Carried> = std::sync::OnceLock::new();
+
+/// How many machines of its own this vmm made to learn what its host
+/// carries: none once it was told ([`given_carried`]).
+static SCRATCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn scratch_machines() -> u32 {
+    SCRATCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Carried {
+    /// In the words a worker hands each vmm it starts (`--carried`):
+    /// `nothing`, or what is carried, a comma between two.
+    pub fn words(self) -> String {
+        let mut words = Vec::new();
+        if self.shadow_stacks {
+            words.push("shadow-stacks");
+        }
+        if self.indirect_branches {
+            words.push("indirect-branches");
+        }
+        if words.is_empty() {
+            "nothing".into()
+        } else {
+            words.join(",")
+        }
+    }
+
+    pub fn of_words(words: &str) -> anyhow::Result<Self> {
+        let mut carried = Self {
+            shadow_stacks: false,
+            indirect_branches: false,
+        };
+        if words == "nothing" {
+            return Ok(carried);
+        }
+        for word in words.split(',') {
+            match word {
+                "shadow-stacks" => carried.shadow_stacks = true,
+                "indirect-branches" => carried.indirect_branches = true,
+                other => {
+                    anyhow::bail!("{other:?} is not a thing a host carries of a machine's state")
+                }
+            }
+        }
+        Ok(carried)
+    }
+}
+
+static MSRS_CARRIED: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+static VMX_GIVEN: std::sync::OnceLock<Vec<saved::Msr>> = std::sync::OnceLock::new();
+
+/// What this host's KVM carries and gives a machine, learned here, each on a
+/// machine of its own: in the words a worker hands each vmm it starts
+/// (`VIRTAX_VMM_HOST`): `carried=<Carried::words> msrs=<hex,..|none>
+/// vmx=<index:value hex,..|none>`. An error where any of them cannot be
+/// learned: nothing is then told, and each vmm learns them itself.
+pub fn learned_here() -> anyhow::Result<String> {
+    let registers = registers_carried().context("the registers a state carries")?;
+    let msrs = read_carried().context("the MSRs a state carries")?;
+    let vmx = read_vmx_capabilities().context("the VMX capabilities given")?;
+    let carried = Carried::of(&msrs, &registers);
+    let hex = |values: Vec<String>| {
+        if values.is_empty() {
+            "none".to_owned()
+        } else {
+            values.join(",")
+        }
+    };
+    Ok(format!(
+        "carried={} msrs={} vmx={}",
+        carried.words(),
+        hex(msrs.iter().map(|msr| format!("{msr:x}")).collect()),
+        hex(vmx
+            .iter()
+            .map(|msr| format!("{:x}:{:x}", msr.index, msr.data))
+            .collect()),
+    ))
+}
+
+/// Takes what this host's KVM carries and gives as `words` ([`learned_here`]),
+/// learned once by the worker that starts this vmm, so that neither a start
+/// nor a hold here makes a machine of its own to learn it. Refused, with
+/// nothing taken, when the words are not such.
+pub fn given_host(words: &str) -> anyhow::Result<()> {
+    let (carried, msrs, vmx) = host_of_words(words)?;
+    let _ = CARRIED.set(carried);
+    let _ = MSRS_CARRIED.set(msrs);
+    let _ = VMX_GIVEN.set(vmx);
+    Ok(())
+}
+
+type HostFacts = (Carried, Vec<u32>, Vec<saved::Msr>);
+
+fn host_of_words(words: &str) -> anyhow::Result<HostFacts> {
+    let (mut carried, mut msrs, mut vmx) = (None, None, None);
+    for field in words.split(' ') {
+        let (name, value) = field
+            .split_once('=')
+            .with_context(|| format!("{field:?} is not a fact of the host"))?;
+        let listed = |value: &str| -> Vec<String> {
+            if value == "none" {
+                Vec::new()
+            } else {
+                value.split(',').map(str::to_owned).collect()
+            }
+        };
+        match name {
+            "carried" => carried = Some(Carried::of_words(value)?),
+            "msrs" => {
+                msrs = Some(
+                    listed(value)
+                        .iter()
+                        .map(|msr| u32::from_str_radix(msr, 16))
+                        .collect::<Result<Vec<_>, _>>()
+                        .with_context(|| format!("{value:?} is not a list of MSRs"))?,
+                );
+            }
+            "vmx" => {
+                vmx = Some(
+                    listed(value)
+                        .iter()
+                        .map(|pair| {
+                            let (index, data) = pair.split_once(':')?;
+                            Some(saved::Msr {
+                                index: u32::from_str_radix(index, 16).ok()?,
+                                data: u64::from_str_radix(data, 16).ok()?,
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .with_context(|| format!("{value:?} is not a list of VMX capabilities"))?,
+                );
+            }
+            other => anyhow::bail!("{other:?} is not a fact of the host"),
+        }
+    }
+    let (Some(carried), Some(msrs), Some(vmx)) = (carried, msrs, vmx) else {
+        anyhow::bail!("{words:?} lacks a fact of the host");
+    };
+    Ok((carried, msrs, vmx))
+}
+
 /// What this host carries, read once, as the MSRs a state carries are
 /// ([`msrs_carried`]): on a processor of a machine of its own shown all this
-/// host has. Nothing when that fails, and then no such feature is shown.
+/// host has, unless the vmm was told it ([`given_carried`]). Nothing when
+/// that fails, and then no such feature is shown.
 pub fn carried() -> Carried {
-    static CARRIED: std::sync::OnceLock<Carried> = std::sync::OnceLock::new();
     *CARRIED.get_or_init(|| match registers_carried() {
         Ok(registers) => Carried::of(&msrs_carried(), &registers),
         Err(error) => {
@@ -422,6 +564,7 @@ pub fn carried() -> Carried {
 }
 
 fn registers_carried() -> anyhow::Result<Vec<u64>> {
+    SCRATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let kvm = Kvm::new()?;
     let host = Host::new(&kvm)?;
     let vm = kvm.create_vm()?;
@@ -1176,6 +1319,60 @@ pub fn restore_chips(
     clock.flags = 0;
     vm.set_clock(&clock)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod carried_words_tests {
+    use super::Carried;
+
+    /// What a worker hands a vmm is read back as what it learned.
+    #[test]
+    fn what_a_host_carries_goes_through_its_words() {
+        for (shadow_stacks, indirect_branches) in
+            [(false, false), (false, true), (true, true), (true, false)]
+        {
+            let carried = Carried {
+                shadow_stacks,
+                indirect_branches,
+            };
+            let back = Carried::of_words(&carried.words()).expect("its own words");
+            assert_eq!(
+                (back.shadow_stacks, back.indirect_branches),
+                (shadow_stacks, indirect_branches)
+            );
+        }
+        assert!(Carried::of_words("nothing,shadow-stacks").is_err());
+        assert!(Carried::of_words("").is_err());
+    }
+
+    /// The host's facts in the words a worker hands over are read back
+    /// whole; words lacking one, or of another kind, are refused.
+    #[test]
+    fn the_host_s_facts_go_through_their_words() {
+        let (carried, msrs, vmx) = super::host_of_words(
+            "carried=shadow-stacks,indirect-branches msrs=10,1b,6a0 vmx=480:da040000000012,481:ff00000016",
+        )
+        .expect("facts");
+        assert!(carried.shadow_stacks && carried.indirect_branches);
+        assert_eq!(msrs, [0x10, 0x1b, 0x6a0]);
+        assert_eq!(
+            vmx.iter()
+                .map(|msr| (msr.index, msr.data))
+                .collect::<Vec<_>>(),
+            [(0x480, 0x00da_0400_0000_0012), (0x481, 0x00ff_0000_0016)]
+        );
+        let (_, msrs, vmx) =
+            super::host_of_words("carried=nothing msrs=none vmx=none").expect("facts");
+        assert!(msrs.is_empty() && vmx.is_empty());
+        for wrong in [
+            "carried=nothing msrs=none",
+            "carried=nothing msrs=zz vmx=none",
+            "carried=nothing msrs=none vmx=none other=1",
+            "",
+        ] {
+            assert!(super::host_of_words(wrong).is_err(), "{wrong:?}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1226,6 +1226,7 @@ async fn serve<C: cluster::Cluster>(
         program: paths.vmm.clone(),
         blocks: paths.blocks.clone(),
         assets: flags.vmm_assets.clone(),
+        carried: vmm::carried_here(&paths.vmm).await,
     });
     let gateway = net::gateway(nodes.common().addresses.as_str().parse()?);
     let names = network.is_some().then(|| {
