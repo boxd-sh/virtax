@@ -1038,7 +1038,8 @@ async fn a_claim_of_this_worker_that_nothing_here_takes_up_is_given_up() {
         bench.local.state().claims.is_empty(),
         "the record keeps it no more"
     );
-    assert!(forgets(&bench, &into.0), "its layer is forgotten");
+    // The let-go is registered before the Forget is ordered.
+    eventually("its layer is forgotten", || forgets(&bench, &into.0)).await;
     bench.end().await;
 }
 
