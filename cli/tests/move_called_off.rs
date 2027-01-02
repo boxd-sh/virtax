@@ -467,9 +467,10 @@ async fn a_waited_move_still_arriving_with_its_call_off_recorded_reads_again() {
 
 /// A machine on a third worker with nothing under way, nothing arriving and
 /// no call-off was moved on, or placed again, before a read saw it land: the
-/// wait says where it is now, with no error.
+/// wait ends as overtaken, as the SDKs' waits end it, saying what the machine
+/// is wanted as now.
 #[tokio::test]
-async fn a_waited_move_found_on_a_third_worker_says_where_it_is_now() {
+async fn a_waited_move_found_on_a_third_worker_is_overtaken() {
     let fake = serve_as(After::Elsewhere).await;
     let output = vx(
         &fake,
@@ -478,10 +479,13 @@ async fn a_waited_move_found_on_a_third_worker_says_where_it_is_now() {
     .await;
     let printed = String::from_utf8_lossy(&output.stdout);
     let said = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(0), "out: {printed}\nerr: {said}");
+    assert_eq!(output.status.code(), Some(4), "out: {printed}\nerr: {said}");
+    assert!(printed.is_empty(), "{printed}");
     assert!(
-        printed.contains("The machine mch_1 is on worker-2."),
-        "{printed}"
+        said.ends_with(
+            "error: something else was asked of the machine meanwhile\n  machine: mch_1\n  doing: move\n  wanted: running\n"
+        ),
+        "{said}"
     );
 }
 
