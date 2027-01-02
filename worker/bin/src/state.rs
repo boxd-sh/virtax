@@ -1862,6 +1862,22 @@ impl State {
                 "a run that every volume naming any of it names whole, in order",
             )));
         }
+        // As the record has it: every place named is held by the reporter for
+        // the merged layer. A place given back before the word came is held
+        // no more, and the merge is refused.
+        let held = |on: &PoolVolumeName, at: u64| {
+            self.layers.get(into).is_some_and(|layer| {
+                layer
+                    .segments
+                    .iter()
+                    .any(|placed| placed.on == *on && placed.at == at && placed.by == *by)
+            })
+        };
+        if places.is_empty() || !places.iter().all(|(on, at)| held(on, *at)) {
+            return Err(Refused::Wrong(String::from(
+                "places the reporter holds for the merged layer",
+            )));
+        }
         for name in &namers {
             let volume = self.volumes.get_mut(name).expect("a namer");
             let at = at_in(volume).expect("checked");
@@ -2002,16 +2018,28 @@ impl State {
                 segments,
                 by,
             } => {
+                // As the record has it: a give-back frees only places still
+                // held, never one sealed, and every place of a disk or
+                // memory layer told whole, or of a point's state kept, is
+                // sealed. So whatever order the words come in, a give-back
+                // after a merge was taken, or a layer told whole, frees
+                // nothing of it.
                 let found = match layer {
-                    AnyLayer::Disk(name) => {
-                        self.layers.get_mut(name).map(|found| &mut found.segments)
-                    }
-                    AnyLayer::Memory(name) => {
-                        self.memory.get_mut(name).map(|found| &mut found.segments)
-                    }
-                    AnyLayer::State(point) => {
-                        self.points.get_mut(point).map(|found| &mut found.segments)
-                    }
+                    AnyLayer::Disk(name) => self
+                        .layers
+                        .get_mut(name)
+                        .filter(|found| !found.is_whole())
+                        .map(|found| &mut found.segments),
+                    AnyLayer::Memory(name) => self
+                        .memory
+                        .get_mut(name)
+                        .filter(|found| !found.whole)
+                        .map(|found| &mut found.segments),
+                    AnyLayer::State(point) => self
+                        .points
+                        .get_mut(point)
+                        .filter(|found| !found.kept_in_pool)
+                        .map(|found| &mut found.segments),
                 };
                 if let Some(found) = found {
                     found.retain(|placed| {
@@ -3439,6 +3467,105 @@ mod tests {
         assert_eq!(held, vec![(second.on.clone(), second.at)]);
         let again = state.grant(&layer, &node()).unwrap();
         assert_eq!((again.on, again.at), (first.on, first.at));
+    }
+
+    /// A give-back frees nothing of a layer told whole, as the record frees
+    /// no place sealed: a merge taken and then forgotten by a storage server
+    /// that asked for its places while they were held, whose give-back comes
+    /// after its word that it merged, leaves the merged layer whole in all
+    /// its places.
+    #[test]
+    fn a_give_back_after_a_layer_is_told_whole_frees_nothing_of_it() {
+        let mut state = state();
+        frozen_base(&mut state);
+        let layer = AnyLayer::Disk("base".into());
+        let places: Vec<_> = (0..2)
+            .map(|_| {
+                let placed = state.grant(&layer, &node()).unwrap();
+                (placed.on, placed.at)
+            })
+            .collect();
+        state
+            .apply(&Change::Whole {
+                layer: layer.clone(),
+                of: Some(places.clone()),
+            })
+            .unwrap();
+        state
+            .apply(&Change::GivenBack {
+                layer: layer.clone(),
+                segments: places.clone(),
+                by: node(),
+            })
+            .unwrap();
+        let held: Vec<_> = state.layers[&LayerName::from("base")]
+            .segments
+            .iter()
+            .map(|placed| (placed.on.clone(), placed.at))
+            .collect();
+        assert_eq!(held, places, "the whole layer keeps every place");
+        assert!(state.layers[&LayerName::from("base")].is_whole());
+    }
+
+    /// As the record has it, a merge is taken only in places its reporter
+    /// holds for the merged layer: one whose place was given back before the
+    /// word came is refused, and the chains keep the run.
+    #[test]
+    fn a_merge_whose_place_was_given_back_first_is_refused() {
+        let mut state = state();
+        let run = [LayerName::from("lyr_a"), LayerName::from("lyr_b")];
+        for layer in &run {
+            state.layers.insert(
+                layer.clone(),
+                Layer {
+                    is: LayerIs::Frozen { whole: true },
+                    segments: Vec::new(),
+                },
+            );
+            state
+                .grant(&AnyLayer::Disk(layer.clone()), &node())
+                .expect("a place of the run");
+        }
+        state.volumes.insert(
+            VolumeName::from("dsk"),
+            Volume {
+                size: 1 << 30,
+                frozen: run.to_vec(),
+                live: None,
+                open: None,
+                held: None,
+                lost: None,
+                left: None,
+            },
+        );
+        let into = LayerName::from("lyr_m");
+        state.layers.insert(
+            into.clone(),
+            Layer {
+                is: LayerIs::Frozen { whole: false },
+                segments: Vec::new(),
+            },
+        );
+        let placed = state.grant(&AnyLayer::Disk(into.clone()), &node()).unwrap();
+        let place = (placed.on, placed.at);
+        state
+            .apply(&Change::GivenBack {
+                layer: AnyLayer::Disk(into.clone()),
+                segments: vec![place.clone()],
+                by: node(),
+            })
+            .unwrap();
+        assert!(
+            state
+                .apply(&Change::Merged {
+                    run: run.to_vec(),
+                    into: into.clone(),
+                    places: vec![place],
+                    by: node(),
+                })
+                .is_err()
+        );
+        assert_eq!(state.volumes[&VolumeName::from("dsk")].frozen, run);
     }
 
     #[test]
