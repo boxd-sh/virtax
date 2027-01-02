@@ -11,11 +11,18 @@ pub const MOST_FRAME: u64 = 1024;
 
 /// The largest frame a function of the module may have in a kernel whose
 /// configuration (its `include/config/auto.conf`) is `configured`: twice
-/// [`MOST_FRAME`] in a kernel with KASAN, whose task stacks are twice as
-/// large (x86-64's KASAN_STACK_ORDER, arm64's KASAN_THREAD_SHIFT) and whose
-/// shadow checks make every frame larger; [`MOST_FRAME`] in any other.
+/// [`MOST_FRAME`] in a kernel with generic or software-tag KASAN, whose task
+/// stacks are twice as large (x86-64's KASAN_STACK_ORDER, arm64's
+/// KASAN_THREAD_SHIFT) and whose shadow checks make every frame larger;
+/// [`MOST_FRAME`] in any other, arm64's hardware-tag KASAN among them, whose
+/// stacks are as large as without it.
 pub fn most_frame_in(configured: &str) -> u64 {
-    match configured.lines().any(|line| line == "CONFIG_KASAN=y") {
+    let set = |word: &str| {
+        configured
+            .lines()
+            .any(|line| line == format!("CONFIG_{word}=y"))
+    };
+    match set("KASAN") && (set("KASAN_GENERIC") || set("KASAN_SW_TAGS")) {
         true => 2 * MOST_FRAME,
         false => MOST_FRAME,
     }
@@ -837,10 +844,19 @@ mod tests {
     #[test]
     fn a_kernel_with_kasan_lets_frames_twice_as_large_and_any_other_the_kernels_mark() {
         let shipped = "CONFIG_X86_64=y\nCONFIG_FRAME_WARN=1024\n# CONFIG_KASAN is not set\n";
-        let debug =
-            "CONFIG_X86_64=y\nCONFIG_KASAN=y\nCONFIG_KASAN_STACK=y\nCONFIG_FRAME_WARN=1024\n";
+        let debug = "CONFIG_X86_64=y\nCONFIG_KASAN=y\nCONFIG_KASAN_GENERIC=y\nCONFIG_KASAN_STACK=y\nCONFIG_FRAME_WARN=1024\n";
         assert_eq!(most_frame_in(shipped), 1024);
         assert_eq!(most_frame_in(debug), 2048);
+        assert_eq!(
+            most_frame_in("CONFIG_ARM64=y\nCONFIG_KASAN=y\nCONFIG_KASAN_SW_TAGS=y\n"),
+            2048,
+            "software tags double arm64's stacks"
+        );
+        assert_eq!(
+            most_frame_in("CONFIG_ARM64=y\nCONFIG_KASAN=y\nCONFIG_KASAN_HW_TAGS=y\n"),
+            1024,
+            "hardware tags do not"
+        );
         assert_eq!(
             most_frame_in("CONFIG_KASAN_GENERIC=y\n"),
             1024,
