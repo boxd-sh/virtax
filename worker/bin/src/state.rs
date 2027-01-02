@@ -1846,6 +1846,24 @@ impl State {
     /// a layer of `run` names it all, frozen, in order and with nothing
     /// between, and each layer of it is whole; then `into` takes its place
     /// in each, sealed in `places`, and the run is kept for `by` to let go.
+    /// As the record has a merge into `into` taken already for that very
+    /// run: its kept row names that run; or, once every reader let it go, a
+    /// chain names `into`, whole, and none names a layer of the run.
+    pub fn taken_already(&self, run: &[LayerName], into: &LayerName) -> bool {
+        if let Some(row) = self.replaced.get(into) {
+            return row.run == run;
+        }
+        let names = |layer: &LayerName| {
+            self.volumes
+                .values()
+                .any(|volume| volume.frozen.contains(layer))
+        };
+        !run.is_empty()
+            && self.layers.get(into).is_some_and(Layer::is_whole)
+            && names(into)
+            && !run.iter().any(names)
+    }
+
     /// As the record takes a claim: refused while another claim names a
     /// layer of the run or `into`, or for a run of fewer than two whole
     /// frozen layers; asked again by its worker for the same run, noted.

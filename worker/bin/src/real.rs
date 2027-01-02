@@ -146,7 +146,7 @@ pub struct Real {
     lending: tokio::sync::Mutex<()>,
     /// From rules 17: the merged layers whose Merged report the cluster
     /// refused, not asked of yet.
-    merges_refused: Arc<Mutex<BTreeSet<LayerName>>>,
+    merges_refused: Arc<Mutex<crate::cluster::MergeAnswers>>,
     /// From rules 17: each layer being merged here, with the most places it
     /// may be granted, one fewer than its run gives back.
     merging: Mutex<BTreeMap<LayerName, u32>>,
@@ -702,7 +702,7 @@ impl Real {
         }
         let outrun_said = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let in_order = InOrder::default();
-        let merges_refused = Arc::new(Mutex::new(BTreeSet::new()));
+        let merges_refused = Arc::new(Mutex::new(crate::cluster::MergeAnswers::default()));
         #[cfg(test)]
         let reports_seen = ReportsSeen {
             at: Arc::default(),
@@ -1596,7 +1596,7 @@ async fn report_in_order(
     switching: Arc<std::sync::atomic::AtomicBool>,
     proposing: Arc<std::sync::atomic::AtomicBool>,
     in_order: InOrder,
-    merges_refused: Arc<Mutex<BTreeSet<LayerName>>>,
+    merges_refused: Arc<Mutex<crate::cluster::MergeAnswers>>,
     #[cfg(test)] seen: ReportsSeen,
 ) {
     let mut sequence: u64 = 0;
@@ -1722,7 +1722,25 @@ async fn report_in_order(
                 tracing::info!(%into, reason = %refusal.reason, "the cluster refused a merge or its claim");
                 merges_refused
                     .lock()
-                    .expect("the refused merges are not poisoned")
+                    .expect("the merges' answers are not poisoned")
+                    .refused
+                    .insert(LayerName::from(into.as_str()));
+            }
+            // A merge, or its claim, the record took already for that very
+            // run: answered by the kept row's type, changing nothing.
+            if let Some(virtax_cluster::apply::Outcome::Done(answer)) = outcome.as_ref()
+                && answer.type_name == <cluster::Replaced as virtax_cluster::apply::Named>::NAME
+                && let Some(into) = match &report.reported.reported {
+                    Some(cluster::reported::Reported::Merged(merged)) => Some(&merged.into),
+                    Some(cluster::reported::Reported::Merging(merging)) => Some(&merging.into),
+                    _ => None,
+                }
+            {
+                tracing::info!(%into, "the cluster answered a merge or its claim as one it took already");
+                merges_refused
+                    .lock()
+                    .expect("the merges' answers are not poisoned")
+                    .taken
                     .insert(LayerName::from(into.as_str()));
             }
             tracing::debug!(?outcome, "the cluster took a report");
@@ -3316,7 +3334,16 @@ impl Cluster for Real {
     fn merge_refused(&self, into: &LayerName) -> bool {
         self.merges_refused
             .lock()
-            .expect("the refused merges are not poisoned")
+            .expect("the merges' answers are not poisoned")
+            .refused
+            .remove(into)
+    }
+
+    fn merge_taken_already(&self, into: &LayerName) -> bool {
+        self.merges_refused
+            .lock()
+            .expect("the merges' answers are not poisoned")
+            .taken
             .remove(into)
     }
 

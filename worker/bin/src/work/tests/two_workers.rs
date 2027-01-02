@@ -2225,6 +2225,10 @@ mod slowed {
             self.0.merge_refused(into)
         }
 
+        fn merge_taken_already(&self, into: &crate::names::LayerName) -> bool {
+            self.0.merge_taken_already(into)
+        }
+
         fn merged_fate(&self, into: &crate::names::LayerName) -> crate::cluster::MergedFate {
             self.0.merged_fate(into)
         }

@@ -9,6 +9,15 @@ use crate::names::{ImageDigest, LayerName, MachineId, NodeName, PointId, VolumeN
 use crate::reported::{self, Reporting};
 use crate::state::{AnyLayer, Change, Placed, Refused, State, Stretch, Switch};
 
+/// The record's answers to this node's merges and their claims, each said
+/// once: refused, or taken already for that very run (answered with the kept
+/// row, changing nothing).
+#[derive(Debug, Default)]
+pub struct MergeAnswers {
+    pub refused: std::collections::BTreeSet<LayerName>,
+    pub taken: std::collections::BTreeSet<LayerName>,
+}
+
 /// What became of this node's own merge into a layer (see
 /// [`Cluster::merged_fate`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +270,13 @@ pub trait Cluster: Send + Sync + 'static {
     /// `into`, or its claim of that merge, since it was last asked: said
     /// once.
     fn merge_refused(&self, _into: &LayerName) -> bool {
+        false
+    }
+
+    /// Whether the record answered this node's merge into `into`, or its
+    /// claim, as one it took already for that very run, changing nothing,
+    /// since it was last asked: said once.
+    fn merge_taken_already(&self, _into: &LayerName) -> bool {
         false
     }
 
@@ -601,7 +617,7 @@ pub struct Local {
     before_fate: Mutex<Option<BeforeFate>>,
     /// The merged layers whose Merged this cluster turned down, not asked of
     /// yet.
-    merges_refused: Mutex<std::collections::BTreeSet<LayerName>>,
+    merges_refused: Mutex<MergeAnswers>,
     #[cfg(test)]
     held: Mutex<Option<String>>,
     /// Whether a test's cluster takes a machine's transition for one that
@@ -784,6 +800,26 @@ impl Local {
 
     /// Applies a change registered, as the record takes or refuses it.
     fn take(&self, change: Change) {
+        // As the record answers a merge, or its claim, taken already for
+        // that very run: with the kept row, changing nothing.
+        if let Change::Merged { run, into, .. } | Change::Merging { run, into, .. } = &change
+            && self
+                .state
+                .lock()
+                .expect("the state is not poisoned")
+                .taken_already(run, into)
+        {
+            tracing::info!(
+                ?change,
+                "a merge taken already: answered with its row, changing nothing"
+            );
+            self.merges_refused
+                .lock()
+                .expect("the merges' answers are not poisoned")
+                .taken
+                .insert(into.clone());
+            return;
+        }
         match self.change(|state| state.apply(&change)) {
             Ok(Ok(())) => tracing::info!(?change, "registered"),
             Ok(Err(refused)) => {
@@ -791,7 +827,8 @@ impl Local {
                 if let Change::Merged { into, .. } | Change::Merging { into, .. } = &change {
                     self.merges_refused
                         .lock()
-                        .expect("the refused merges are not poisoned")
+                        .expect("the merges' answers are not poisoned")
+                        .refused
                         .insert(into.clone());
                 }
             }
@@ -1209,7 +1246,16 @@ impl Cluster for Local {
     fn merge_refused(&self, into: &LayerName) -> bool {
         self.merges_refused
             .lock()
-            .expect("the refused merges are not poisoned")
+            .expect("the merges' answers are not poisoned")
+            .refused
+            .remove(into)
+    }
+
+    fn merge_taken_already(&self, into: &LayerName) -> bool {
+        self.merges_refused
+            .lock()
+            .expect("the merges' answers are not poisoned")
+            .taken
             .remove(into)
     }
 

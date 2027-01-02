@@ -7700,6 +7700,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             }
             lock(&self.disk_merges).extend(kept);
         }
+        self.merges_taken_already();
         self.refused_merges();
         self.merge_claimed(state);
         self.claims_nothing_takes_up(state);
@@ -7760,6 +7761,22 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         for (into, volume) in unlent {
             lock(&self.disk_merges_failed).insert(volume, Instant::now());
             self.give_up_merge(&into);
+        }
+    }
+
+    /// Ends each merge under way, or claim, that the record answered as one
+    /// it took already for that very run (asked again over a view behind its
+    /// Merged): its loan ends, and nothing is ordered, forgotten or let go.
+    fn merges_taken_already(&self) {
+        let taken: Vec<LayerName> = lock(&self.disk_merges)
+            .keys()
+            .filter(|into| self.parts.cluster.merge_taken_already(into))
+            .cloned()
+            .collect();
+        for into in taken {
+            tracing::info!(%into, "the record answered a merge, or its claim, as one it took already: its loan ends, and nothing is forgotten");
+            lock(&self.disk_merges).remove(&into);
+            self.parts.cluster.merge_over(&into);
         }
     }
 
