@@ -291,8 +291,11 @@ fn serve_each(answers: Vec<(&'static str, Vec<u8>)>) -> String {
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            stream.write_all(head.as_bytes()).expect("a head");
-            stream.write_all(&body).expect("a body");
+            // A client that stops reading (a make whose scratch was taken
+            // away half way) ends its answer: the next one is served.
+            let _ = stream
+                .write_all(head.as_bytes())
+                .and_then(|()| stream.write_all(&body));
         }
     });
     format!("http://{address}/disk.raw")
@@ -1100,7 +1103,11 @@ mod made {
                 .filter_map(Result::ok)
                 .map(|entry| match entry.file_type() {
                     Ok(kind) if kind.is_dir() => used(&entry.path()),
-                    _ => entry.metadata().map_or(0, |metadata| metadata.len()),
+                    // What a file takes on the disk, as the file system's
+                    // free figure counts it: a sparse file only what it holds.
+                    _ => entry.metadata().map_or(0, |metadata| {
+                        std::os::unix::fs::MetadataExt::blocks(&metadata) * 512
+                    }),
                 })
                 .sum()
         })
@@ -1443,6 +1450,80 @@ mod made {
             std::fs::read_dir(&scratch).expect("scratch reads").count(),
             0
         );
+    }
+
+    /// Two makes at once whose imports fit the worker's own disk one at a
+    /// time and not together, round after round: both are made, one after
+    /// the other, and neither waits on the other for good (the rule itself,
+    /// that an import begins only with room beside what the others promised,
+    /// is disk.rs's `an_import_begins_only_with_room_beside_what_the_others_promised`).
+    #[test]
+    fn two_makes_whose_imports_do_not_fit_together_are_made_one_after_the_other() {
+        let body = vec![7u8; 8 * MIB as usize];
+        for round in 0..5 {
+            let directory = tempfile::tempdir().expect("a temporary directory");
+            let scratch = directory.path().join("scratch");
+            std::fs::create_dir(&scratch).expect("a scratch directory");
+            let pools = file_pool(directory.path());
+            // Room for both scratch files and one import of them at a time,
+            // with its slack: not for two imports.
+            let room = Arc::new(Measured {
+                scratch: scratch.clone(),
+                over: 26 * MIB,
+            });
+            let cluster = Arc::new(Cluster::default());
+            let makes: Vec<_> = ["base", "other"]
+                .into_iter()
+                .map(|layer| {
+                    let (body, pools, scratch, room, cluster) = (
+                        body.clone(),
+                        pools.clone(),
+                        scratch.clone(),
+                        Arc::clone(&room),
+                        Arc::clone(&cluster),
+                    );
+                    std::thread::spawn(move || {
+                        make(
+                            // Asked again, each time the make's scratch is
+                            // taken away while the other imports.
+                            &Source::Url {
+                                url: serve_each(vec![("200 OK", body); 16]),
+                            },
+                            &LayerName::from(layer),
+                            &Making {
+                                node: NodeName::from(NODE),
+                                pools: &pools,
+                                scratch: &scratch,
+                                public: &here(),
+                                room: room.as_ref(),
+                            },
+                            cluster,
+                        )
+                    })
+                })
+                .collect();
+            let began = std::time::Instant::now();
+            while !makes.iter().all(std::thread::JoinHandle::is_finished) {
+                assert!(
+                    began.elapsed() < std::time::Duration::from_secs(30),
+                    "round {round}: the two makes wait on each other: {:?}",
+                    cluster.waits.lock().expect("not poisoned")
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            for make in makes {
+                let made = make.join().expect("a make");
+                assert!(
+                    matches!(&made, Ok(made) if made.size == 8 * MIB),
+                    "round {round}: each is made: {made:?}"
+                );
+            }
+            assert_eq!(
+                std::fs::read_dir(&scratch).expect("scratch reads").count(),
+                0,
+                "nothing is left in scratch"
+            );
+        }
     }
 
     /// A make that can never have room, as an image larger than the worker's
