@@ -912,13 +912,13 @@ pub fn order(argument: *abi.PutAway) c_int {
             // good once they reach the bound, leaving machines waiting for
             // room that never comes.
             if (kernel.file.inMemory(opened)) {
-                kernel.file.closeAway(opened);
+                refused(opened);
                 argument.failure = .in_memory;
                 return 0;
             }
             const count = @min(size / page_size, most_slots);
             const map = kernel.heap.words(stateWords(count)) orelse {
-                kernel.file.closeAway(opened);
+                refused(opened);
                 return -E.NOMEM;
             };
             var beyond = count;
@@ -990,6 +990,14 @@ pub fn held(argument: *abi.Held) c_int {
     var region = Region.all;
     while (region) |found| : (region = found.next) argument.regions += 1;
     return 0;
+}
+
+/// Lets go of `opened`, a file an order opened and then refused: the file
+/// put away into until now stays, classed again, since `opened` may be that
+/// very file, whose close gave the class back.
+fn refused(opened: *kernel.File) void {
+    kernel.file.closeAway(opened);
+    if (file) |current| kernel.file.classAway(current);
 }
 
 pub fn close() void {
