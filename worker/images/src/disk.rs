@@ -474,10 +474,13 @@ impl<'a> ImportRoom<'a> {
             };
             times += 1;
             let since = *since.get_or_insert_with(std::time::SystemTime::now);
-            let short = match still > free.total.saturating_sub(keep) {
+            // The file stays on the disk while it is imported: it and what
+            // the import still writes, more than the disk can ever keep free.
+            let whole = self.data.saturating_add(still);
+            let short = match whole > free.total.saturating_sub(keep) {
                 true => NeverFits {
                     node: making.node.to_string(),
-                    needs: still,
+                    needs: whole,
                     total: free.total,
                     keep,
                 }
@@ -764,7 +767,34 @@ fn written_while_wanted(
     let mut pause = FIRST_PAUSE;
     let mut waited = false;
     let (mut times, mut since) = (0, None);
+    // What a make the worker's own disk could never hold needed: until the
+    // disk could (only an operator changes what it keeps or its size), its
+    // room alone is looked at, and nothing is fetched or written again.
+    let mut never: Option<NeverFits> = None;
     loop {
+        if let Some(needed) = &never {
+            let free = making.room.free().map_err(MakeError::Scratch)?;
+            let keep = virtax_storage::vhost::reserve(free.total);
+            if needed.needs > free.total.saturating_sub(keep) {
+                times += 1;
+                let since = *since.get_or_insert_with(std::time::SystemTime::now);
+                let still = NeverFits {
+                    total: free.total,
+                    keep,
+                    ..needed.clone()
+                };
+                let why = format!("{still}; {}", crate::asked_again(times, since, pause));
+                tracing::warn!(%why, "a disk the worker's own disk cannot hold waits, writing nothing");
+                hooks.waiting(Some(&why));
+                waited = true;
+                if !paused(hooks, pause) {
+                    return Err(MakeError::NotWanted { settled: true });
+                }
+                pause = (pause * 2).min(LONGEST_PAUSE);
+                continue;
+            }
+            never = None;
+        }
         match write(source, making, path, promise, LEAST_IMAGE_DISK).map_err(as_never_fits) {
             Err(error) if passing(&error) => {
                 times += 1;
@@ -774,23 +804,22 @@ fn written_while_wanted(
                     why_waiting(&error, &making.node),
                     crate::asked_again(times, since, pause)
                 );
-                tracing::warn!(%why, "what a disk is made of is not served now: it is asked again");
-                hooks.waiting(Some(&why));
-                waited = true;
+                // Taken away before the wait is said, its import to come
+                // with it: a make that waits holds nothing of the disk.
                 match std::fs::remove_file(path) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(MakeError::Scratch(error)),
                 }
-                // Taken away, its import to come goes with it.
                 promise.none();
-                let until = std::time::Instant::now() + pause;
-                while std::time::Instant::now() < until {
-                    if !hooks.wanted() {
-                        hooks.waiting(None);
-                        return Err(MakeError::NotWanted { settled: true });
-                    }
-                    std::thread::sleep(pause.min(std::time::Duration::from_millis(100)));
+                tracing::warn!(%why, "what a disk is made of is not served now: it is asked again");
+                hooks.waiting(Some(&why));
+                waited = true;
+                if let MakeError::NeverFits(needed) = &error {
+                    never = Some(needed.clone());
+                }
+                if !paused(hooks, pause) {
+                    return Err(MakeError::NotWanted { settled: true });
                 }
                 pause = (pause * 2).min(LONGEST_PAUSE);
             }
@@ -802,6 +831,20 @@ fn written_while_wanted(
             }
         }
     }
+}
+
+/// Waits `pause`, looking every tenth of a second whether the layer is
+/// still wanted: false, its reason taken away, once it is not.
+fn paused(hooks: &dyn ClusterHooks, pause: std::time::Duration) -> bool {
+    let until = std::time::Instant::now() + pause;
+    while std::time::Instant::now() < until {
+        if !hooks.wanted() {
+            hooks.waiting(None);
+            return false;
+        }
+        std::thread::sleep(pause.min(std::time::Duration::from_millis(100)));
+    }
+    true
 }
 
 /// Writes the disk `source` makes at `path`; a disk still being sized from
@@ -821,6 +864,7 @@ pub(crate) fn write(
             empty(&mut kept)?;
             drop(kept);
             finish(path, *size)?;
+            finished_within_room(path, making, promise)?;
             Ok((None, length(path)?))
         }
         Source::Image {
@@ -843,6 +887,7 @@ pub(crate) fn write(
             )?;
             drop(kept);
             finish(path, *size)?;
+            finished_within_room(path, making, promise)?;
             Ok((Some(converted.says), length(path)?))
         }
         Source::Url { url } => {
@@ -862,6 +907,53 @@ pub(crate) fn write(
             Ok((None, size))
         }
     }
+}
+
+/// After `finish`, which writes to the file outside [`Kept`] (the file
+/// system's checks, its grown metadata, its journal): the file looked at as
+/// `Kept` looks at a write, under the promises' lock. Its import, all it now
+/// holds with slack, is promised if it fits beside the others'; if not, the
+/// room is short, as for a refused write: the scratch is taken away and its
+/// promise let go, and it is asked again. One the disk can never hold, the
+/// file and its import, is said so.
+fn finished_within_room(
+    path: &Path,
+    making: &Making<'_>,
+    promise: &Promise,
+) -> Result<(), MakeError> {
+    let holds = allocated(path).map_err(MakeError::Scratch)?;
+    let free = making.room.free().map_err(MakeError::Scratch)?;
+    let keep = virtax_storage::vhost::reserve(free.total);
+    let needs = with_slack(holds);
+    let whole = holds.saturating_add(needs);
+    if whole > free.total.saturating_sub(keep) {
+        promise.none();
+        return Err(MakeError::NeverFits(NeverFits {
+            node: making.node.to_string(),
+            needs: whole,
+            total: free.total,
+            keep,
+        }));
+    }
+    let mut promised = PROMISED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let others = promise.others(&promised);
+    let spare = free.free.saturating_sub(keep).saturating_sub(others);
+    if spare < needs {
+        promise.set(&mut promised, 0);
+        return Err(MakeError::Scratch(io::Error::new(
+            io::ErrorKind::StorageFull,
+            Short {
+                free: free.free,
+                keep,
+                needs,
+                promised: others,
+            },
+        )));
+    }
+    promise.set(&mut promised, needs);
+    Ok(())
 }
 
 struct Timed<'a, 'b>(&'a mut Kept<'b>, std::time::Duration);
