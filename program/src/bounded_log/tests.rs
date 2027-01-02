@@ -41,12 +41,11 @@ fn a_log_written_without_end_stays_bounded_and_keeps_its_last_lines() {
         })
         .collect();
     // A child writes to the same file, as an ip a vmm runs writes its errors.
-    let child_fd = file.as_raw_fd();
+    // Its stderr is the log's open file, as a vmm's children's is.
     let mut child = std::process::Command::new("sh")
         .arg("-c")
-        .arg(format!(
-            "i=0; while [ $i -lt 2000 ]; do echo child $i >&{child_fd}; i=$((i+1)); done"
-        ))
+        .arg("i=0; while [ $i -lt 2000 ]; do echo child $i >&2; i=$((i+1)); done")
+        .stderr(file.try_clone().unwrap())
         .spawn()
         .unwrap();
     let began = std::time::Instant::now();
@@ -215,4 +214,77 @@ fn a_panic_while_the_log_turns_is_written_whole() {
         kept.contains("panicked: a fault of the vmm's own\nnote: the last line of this panic\n"),
         "the panic is kept whole"
     );
+}
+
+/// A log whose turn fails (here, a directory at the name aside, which cannot
+/// be taken away) stays bounded all the same: it is cut back where it is,
+/// says so, and goes on.
+#[test]
+fn a_log_that_cannot_be_kept_aside_is_cut_and_stays_bounded() {
+    const MOST: u64 = 16 << 10;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("vmm.test.log");
+    std::fs::create_dir(aside(&path)).unwrap();
+    std::fs::write(aside(&path).join("inside"), b"kept").unwrap();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .read(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let log = Bounded::on(file.as_raw_fd(), path.clone(), MOST).unwrap();
+    let mut largest = 0;
+    for at in 0..5000 {
+        let mut line = log.line();
+        writeln!(line, "line {at:06} of a machine that writes without end").unwrap();
+        drop(line);
+        largest = largest.max(std::fs::metadata(&path).unwrap().len());
+    }
+    assert!(largest <= MOST + 1024, "the log held {largest} bytes");
+    let now = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        now.starts_with("the vmm's log cannot be kept aside ("),
+        "the cut is said first: {}",
+        &now[..now.len().min(200)]
+    );
+    assert!(
+        now.trim_end()
+            .ends_with("line 004999 of a machine that writes without end")
+    );
+    assert_eq!(std::fs::read(aside(&path).join("inside")).unwrap(), b"kept");
+}
+
+/// A turn keeps the log aside by its name and writes on into a new file at
+/// the log's name: no byte is copied, and the file aside is the very one
+/// the log was.
+#[test]
+fn a_turn_keeps_the_log_itself_aside_and_writes_on_into_a_new_file() {
+    use std::os::unix::fs::MetadataExt;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("vmm.test.log");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .read(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let before = std::fs::metadata(&path).unwrap().ino();
+    let log = Bounded::on(file.as_raw_fd(), path.clone(), 200).unwrap();
+    for at in 0..8 {
+        let mut line = log.line();
+        writeln!(line, "line {at} of forty bytes, give or take.").unwrap();
+    }
+    assert_eq!(std::fs::metadata(aside(&path)).unwrap().ino(), before);
+    assert_ne!(std::fs::metadata(&path).unwrap().ino(), before);
+    assert_eq!(
+        file.metadata().unwrap().ino(),
+        std::fs::metadata(&path).unwrap().ino(),
+        "the descriptor is the new file"
+    );
+    let now = std::fs::read_to_string(&path).unwrap();
+    let then = std::fs::read_to_string(aside(&path)).unwrap();
+    assert!(now.contains("line 7 "), "now: {now:?} aside: {then:?}");
+    let mode =
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o600);
 }

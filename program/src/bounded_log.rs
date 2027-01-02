@@ -1,14 +1,15 @@
 //! A vmm's log, bounded by size: what its machine does to itself never makes
 //! its host write without end. The log is the file the vmm's stderr (and its
 //! stdout, and its children's stderr) is: one open file, one offset. Past
-//! [`MOST`], what the file holds is kept aside at `<log>.1` (0600, made anew,
-//! never through a link), and the file starts again from nothing; so a vmm's
+//! [`MOST`], the file is kept aside at `<log>.1` by name and a new empty one
+//! (0600, made anew, never through a link) takes its place and its
+//! descriptors; where that cannot be, the file is cut back to nothing; so a vmm's
 //! logs hold at most twice [`MOST`], and the last lines before its end are
 //! always in its log or just before them in the one aside.
 
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::{BorrowedFd, FromRawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -86,31 +87,81 @@ impl Bounded {
             .unwrap_or(0)
     }
 
-    /// Keeps what the log holds aside and starts it again from nothing.
+    /// Keeps what the log holds aside and starts it again from nothing: a
+    /// new empty file is made at the name aside (anew, 0600, never through a
+    /// link), the two names are swapped in one step (renameat2's
+    /// RENAME_EXCHANGE: the full log is then aside, the empty file the log),
+    /// and the vmm's descriptors of the log are set on the new file (dup2).
+    /// Nothing is copied. Where any step fails, the log is cut back to
+    /// nothing where it is instead ([`Self::cut`]): what it held is lost,
+    /// and it stays bounded.
     fn turn(&self) -> io::Result<()> {
         let aside = aside(&self.path);
         match std::fs::remove_file(&aside) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
-        let mut kept = std::fs::OpenOptions::new()
+        let new = std::fs::OpenOptions::new()
             .write(true)
+            .read(true)
             .create_new(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&aside)?;
+        let (log, kept) = (cstring(&self.path)?, cstring(&aside)?);
+        // SAFETY: two NUL-ended paths, both alive for the call.
+        let swapped = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                log.as_ptr(),
+                libc::AT_FDCWD,
+                kept.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        if swapped != 0 {
+            let error = io::Error::last_os_error();
+            let _ = std::fs::remove_file(&aside);
+            return Err(error);
+        }
+        // The vmm's stdout, where it is the same file, follows its stderr.
+        let same = |fd: i32| -> Option<(u64, u64)> {
+            // SAFETY: only borrowed, and only while the call runs.
+            let stat = nix::sys::stat::fstat(unsafe { BorrowedFd::borrow_raw(fd) }).ok()?;
+            Some((stat.st_dev, stat.st_ino))
+        };
+        let this = same(self.fd);
+        let mut onto = vec![self.fd];
+        if self.fd != 1 && this.is_some() && same(1) == this {
+            onto.push(1);
+        }
+        for fd in onto {
+            // SAFETY: both descriptors are open; dup2 replaces fd in one step.
+            if unsafe { libc::dup2(new.as_raw_fd(), fd) } < 0 {
+                let error = io::Error::last_os_error();
+                // The names back as they were: the log is the file written.
+                // SAFETY: as above.
+                unsafe {
+                    libc::renameat2(
+                        libc::AT_FDCWD,
+                        log.as_ptr(),
+                        libc::AT_FDCWD,
+                        kept.as_ptr(),
+                        libc::RENAME_EXCHANGE,
+                    );
+                }
+                let _ = std::fs::remove_file(&aside);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Cuts the log back to nothing where it is: what a turn that cannot
+    /// keep it aside does, so that the log is bounded all the same.
+    fn cut(&self) -> io::Result<()> {
         // SAFETY: a second handle on fd, never closed: ManuallyDrop keeps it open.
         let log = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(self.fd) });
-        let mut at = 0_u64;
-        let mut chunk = vec![0_u8; 1 << 20];
-        loop {
-            let read = std::os::unix::fs::FileExt::read_at(&*log, &mut chunk, at)?;
-            if read == 0 {
-                break;
-            }
-            kept.write_all(&chunk[..read])?;
-            at += read as u64;
-        }
         log.set_len(0)?;
         // SAFETY: lseek takes an open descriptor and plain numbers.
         if unsafe { libc::lseek(self.fd, 0, libc::SEEK_SET) } < 0 {
@@ -119,15 +170,26 @@ impl Bounded {
         Ok(())
     }
 
-    fn write_held(&self, written: &mut u64, bytes: &[u8]) -> io::Result<usize> {
-        if *written + bytes.len() as u64 > self.most {
+    /// Writes `bytes` of an event; the log turns only before an event's
+    /// first bytes (`first`), so that no event is split between aside and
+    /// the log.
+    fn write_held(&self, written: &mut u64, bytes: &[u8], first: bool) -> io::Result<usize> {
+        if first && *written + bytes.len() as u64 > self.most {
             // Children and panics write to the same file: its size is what counts.
             *written = self.size();
             if *written + bytes.len() as u64 > self.most && *written > 0 {
                 if let Err(error) = self.turn() {
-                    // Said in the log itself, and tried again at the next
-                    // bound: what is written is never lost for it.
-                    let said = format!("the vmm's log cannot be kept aside: {error}\n");
+                    // Bounded all the same: cut back where it is, and said
+                    // first thing in what the log holds from then on.
+                    let cut = self.cut();
+                    let said = match cut {
+                        Ok(()) => format!(
+                            "the vmm's log cannot be kept aside ({error}): what it held is cut\n"
+                        ),
+                        Err(cut) => format!(
+                            "the vmm's log cannot be kept aside ({error}), nor cut ({cut})\n"
+                        ),
+                    };
                     let _ = nix::unistd::write(self.borrowed(), said.as_bytes());
                 }
                 *written = 0;
@@ -152,16 +214,26 @@ impl Bounded {
     }
 }
 
+fn cstring(path: &Path) -> io::Result<std::ffi::CString> {
+    std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+}
+
 /// One event's lines, written whole: no turn of the log comes between them.
 pub struct Line<'a> {
     log: &'a Bounded,
     held: Option<MutexGuard<'a, u64>>,
+    begun: bool,
 }
 
 impl Write for Line<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         match &mut self.held {
-            Some(written) => self.log.write_held(written, bytes),
+            Some(written) => {
+                let first = !self.begun;
+                self.begun = true;
+                self.log.write_held(written, bytes, first)
+            }
             // Written from inside a panic's hook, which holds the log already.
             None => nix::unistd::write(self.log.borrowed(), bytes).map_err(Into::into),
         }
@@ -176,7 +248,11 @@ impl Bounded {
     /// One event's writer.
     pub fn line(&self) -> Line<'_> {
         let held = (!HOLDING.with(std::cell::Cell::get)).then(|| self.held());
-        Line { log: self, held }
+        Line {
+            log: self,
+            held,
+            begun: false,
+        }
     }
 }
 
