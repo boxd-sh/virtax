@@ -1572,6 +1572,126 @@ mod made {
         );
     }
 
+    /// A cluster that grants as [`Cluster`] does, and whose disk is removed
+    /// once the make has said `after` times that it waits.
+    struct RemovedAfter {
+        inner: Cluster,
+        after: usize,
+        waits: Mutex<Vec<Option<String>>>,
+    }
+
+    impl RemovedAfter {
+        fn said(&self) -> usize {
+            self.waits
+                .lock()
+                .expect("not poisoned")
+                .iter()
+                .filter(|why| why.is_some())
+                .count()
+        }
+    }
+
+    impl ClusterHooks for RemovedAfter {
+        fn grant(&self, layer: &LayerName) -> Result<Granted, NotGranted> {
+            self.inner.grant(layer)
+        }
+
+        fn whole(&self, layer: &LayerName) {
+            self.inner.whole(layer);
+        }
+
+        fn wanted(&self) -> bool {
+            self.said() < self.after
+        }
+
+        fn waiting(&self, why: Option<&str>) {
+            self.waits
+                .lock()
+                .expect("not poisoned")
+                .push(why.map(str::to_owned));
+        }
+
+        fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+            self.inner.place(on, at)
+        }
+    }
+
+    /// A make that can never fit the worker's own disk, in its scratch or in
+    /// its import: it waits, its disk saying so with the figures each time it
+    /// asks again, the pause growing, for as long as its disk is wanted; then
+    /// it ends at once, its reason taken away, nothing left in scratch.
+    #[test]
+    fn a_make_that_can_never_fit_says_so_each_time_it_asks_until_its_disk_is_removed() {
+        for phase in ["scratch", "import"] {
+            let directory = tempfile::tempdir().expect("a temporary directory");
+            let scratch = directory.path().join("scratch");
+            std::fs::create_dir(&scratch).expect("a scratch directory");
+            let pools = file_pool(directory.path());
+            let body = vec![7u8; 8 * MIB as usize];
+            let cluster = Arc::new(RemovedAfter {
+                inner: Cluster::default(),
+                after: 3,
+                waits: Mutex::default(),
+            });
+            let short = ShortAtFirst {
+                short: u64::MAX,
+                looks: AtomicU64::new(0),
+            };
+            let taken = TakenOnceWritten {
+                scratch: scratch.clone(),
+                whole: body.len() as u64,
+                short: u64::MAX,
+                looks: AtomicU64::new(0),
+            };
+            let room: &dyn virtax_storage::vhost::Room = match phase {
+                "scratch" => &short,
+                _ => &taken,
+            };
+            let began = std::time::Instant::now();
+            let ended = make(
+                &Source::Url {
+                    url: serve_each(vec![("200 OK", body); 8]),
+                },
+                &LayerName::from("base"),
+                &Making {
+                    node: NodeName::from(NODE),
+                    pools: &pools,
+                    scratch: &scratch,
+                    public: &here(),
+                    room,
+                },
+                cluster.clone(),
+            );
+            let waits = cluster.waits.lock().expect("not poisoned").clone();
+            for why in waits.iter().flatten() {
+                eprintln!("{phase}: {why}");
+            }
+            assert!(
+                matches!(ended, Err(MakeError::NotWanted { .. })),
+                "{phase}: {ended:?}"
+            );
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(10),
+                "{phase}: ended in {:?}",
+                began.elapsed()
+            );
+            let said: Vec<&String> = waits.iter().flatten().collect();
+            assert_eq!(said.len(), 3, "{phase}: said each time it asked: {waits:?}");
+            for (times, why) in ["once", "2 times", "3 times"].iter().zip(&said) {
+                assert!(
+                    why.starts_with(SHORT_SAID) && why.contains(&format!("asked {times} since")),
+                    "{phase}: {why}"
+                );
+            }
+            assert_eq!(waits.last(), Some(&None), "{phase}: its reason taken away");
+            assert_eq!(
+                std::fs::read_dir(&scratch).expect("scratch reads").count(),
+                0,
+                "{phase}: nothing left in scratch"
+            );
+        }
+    }
+
     /// A cluster whose disk is removed once the make says it waits.
     #[derive(Default)]
     struct RemovedWhileWaiting {
