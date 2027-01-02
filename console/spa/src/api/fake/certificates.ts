@@ -113,8 +113,9 @@ export function certificateArea(ctx: Ctx): Api["certificate"] {
         const missing = secretMissing(world, request.certificate) ?? secretMissing(world, request.key);
         if (missing) return missing;
         const store = world.stores.find((each) => each.id === request.certificate.store);
-        const value = new TextDecoder().decode(world.values.get(request.certificate.store)?.get(request.certificate.name) ?? new Uint8Array());
-        if (value !== "" && !value.includes("BEGIN CERTIFICATE") && !/cert|crt|pem/i.test(request.certificate.name)) {
+        // As its bytes say, a byte-order mark kept: control reads a block only from a line that begins "-----BEGIN".
+        const value = new TextDecoder("utf-8", { ignoreBOM: true }).decode(world.values.get(request.certificate.store)?.get(request.certificate.name) ?? new Uint8Array());
+        if (value !== "" && !/^-----BEGIN CERTIFICATE-----/m.test(value) && !/cert|crt|pem/i.test(request.certificate.name)) {
           return { failure: "invalid" as const, reason: "the secrets do not hold a certificate and the key that goes with it" as const, certificate: request.certificate, key: request.key };
         }
         const name = (store?.name ?? "given").replace(/^tls-/, "");

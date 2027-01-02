@@ -19,6 +19,7 @@ use super::*;
 use crate::real::{Fitted, Real};
 
 mod guest;
+mod panics;
 mod record;
 use guest::Guest;
 use record::Journal;
@@ -112,6 +113,8 @@ struct Bench {
     holds: Arc<slowed::Holds>,
     sides: [Side; 2],
     stop: CancellationToken,
+    /// The first panic in any of the bench's runtimes.
+    panics: panics::Panics,
     _logs: tracing::dispatcher::DefaultGuard,
 }
 
@@ -184,6 +187,7 @@ impl Drop for ControlServing {
 fn serve_control(control: &Nodes, at: Ipv4Addr, stop: CancellationToken) -> ControlServing {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .thread_name(panics::thread_name(at))
         .enable_all()
         .build()
         .expect("a runtime for the control node's services");
@@ -305,6 +309,7 @@ impl Bench {
         virtax_storage::reserve_for_tests(1 << 30);
         let directory = tempfile::tempdir().unwrap();
         let [control_at, w0, w1] = addresses(place);
+        let panics = panics::Panics::watch(&[control_at, w0, w1]);
         let common: Common = toml::from_str(&format!(
             "controls = [{{ name = \"ctl-0\", at = \"{control_at}\" }}]\nkek = \"kek\"\nnode_key = \"node\""
         ))
@@ -351,6 +356,7 @@ impl Bench {
             holds,
             sides,
             stop,
+            panics,
             _logs: logs,
         };
         for side in &bench.sides {
@@ -401,7 +407,7 @@ impl Bench {
     /// answer, or why it was refused.
     async fn try_propose(&self, proposed: cluster::change::Change) -> Result<Vec<u8>, String> {
         let proposed = change(proposed);
-        tokio::time::timeout(PATIENCE, async {
+        self.patient(async {
             loop {
                 match self.control.proposer().propose(proposed.clone()).await {
                     Ok((_, Some(virtax_cluster::apply::Outcome::Done(answer)))) => {
@@ -443,21 +449,45 @@ impl Bench {
     }
 
     /// Waits until `machine` is `phase` on `on`, and not moving.
+    /// `waited`, given the patience every wait of the bench has, or the
+    /// bench failed at once by a panic in any of its runtimes.
+    async fn patient<T>(
+        &self,
+        waited: impl std::future::Future<Output = T>,
+    ) -> Result<T, tokio::time::error::Elapsed> {
+        self.patient_for(PATIENCE, waited).await
+    }
+
+    /// [`Self::patient`], with `patience` in place of the bench's own.
+    async fn patient_for<T>(
+        &self,
+        patience: Duration,
+        waited: impl std::future::Future<Output = T>,
+    ) -> Result<T, tokio::time::error::Elapsed> {
+        tokio::select! {
+            biased;
+            // The panic's words come first in what `fail` says.
+            _ = self.panics.any() => self.fail("a wait of the bench is ended by the panic"),
+            done = tokio::time::timeout(patience, waited) => done,
+        }
+    }
+
     async fn until_on(&self, machine: &str, on: &str, phase: model::Phase) {
-        let reached = tokio::time::timeout(PATIENCE, async {
-            loop {
-                if self.placed(machine).is_some_and(|placed| {
-                    placed.phase() == phase
-                        && placed.on.as_deref() == Some(on)
-                        && placed.moving.is_none()
-                        && placed.arriving.is_none()
-                }) {
-                    return;
+        let reached = self
+            .patient(async {
+                loop {
+                    if self.placed(machine).is_some_and(|placed| {
+                        placed.phase() == phase
+                            && placed.on.as_deref() == Some(on)
+                            && placed.moving.is_none()
+                            && placed.arriving.is_none()
+                    }) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await;
+            })
+            .await;
         if reached.is_err() {
             self.fail(&format!(
                 "{machine} is not {phase:?} on {on} after {PATIENCE:?}: {:?}; its worker says {:?}",
@@ -478,17 +508,18 @@ impl Bench {
             base: format!("{id}-base"),
         }))
         .await;
-        let made = tokio::time::timeout(PATIENCE, async {
-            while self
-                .agreed()
-                .table::<virtax_cluster::state::Makings>()
-                .get(&String::from(id))
-                .is_some()
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await;
+        let made = self
+            .patient(async {
+                while self
+                    .agreed()
+                    .table::<virtax_cluster::state::Makings>()
+                    .get(&String::from(id))
+                    .is_some()
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
         assert!(made.is_ok(), "the disk {id} is made in time");
     }
 
@@ -545,38 +576,39 @@ impl Bench {
     /// switch on, while it still arrives there, so that alone is not moved.
     async fn until_moved_asking_again(&self, machine: &str, to: &str, hold: Hold) {
         let mut asked = std::time::Instant::now();
-        let moved = tokio::time::timeout(PATIENCE * 3, async {
-            loop {
-                let Some(placed) = self.placed(machine) else {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    continue;
-                };
-                let settled = placed.moving.is_none() && placed.arriving.is_none();
-                if settled
-                    && placed.on.as_deref() == Some(to)
-                    && placed.phase() == model::Phase::Running
-                {
-                    return;
-                }
-                if settled
-                    && placed.on.as_deref() != Some(to)
-                    && asked.elapsed() > Duration::from_secs(1)
-                {
-                    tracing::info!(
-                        machine,
-                        to,
-                        why = placed.called_off.map(|off| off.why),
-                        "a move is called off: it is asked again"
-                    );
-                    asked = std::time::Instant::now();
-                    if let Err(why) = self.move_to(machine, to, hold).await {
-                        tracing::info!(machine, to, %why, "the move is not asked again yet");
+        let moved = self
+            .patient_for(PATIENCE * 3, async {
+                loop {
+                    let Some(placed) = self.placed(machine) else {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    };
+                    let settled = placed.moving.is_none() && placed.arriving.is_none();
+                    if settled
+                        && placed.on.as_deref() == Some(to)
+                        && placed.phase() == model::Phase::Running
+                    {
+                        return;
                     }
+                    if settled
+                        && placed.on.as_deref() != Some(to)
+                        && asked.elapsed() > Duration::from_secs(1)
+                    {
+                        tracing::info!(
+                            machine,
+                            to,
+                            why = placed.called_off.map(|off| off.why),
+                            "a move is called off: it is asked again"
+                        );
+                        asked = std::time::Instant::now();
+                        if let Err(why) = self.move_to(machine, to, hold).await {
+                            tracing::info!(machine, to, %why, "the move is not asked again yet");
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await;
+            })
+            .await;
         if moved.is_err() {
             self.fail(&format!(
                 "{machine} is not moved to {to}, asked again each time it was called off: {:?}",
@@ -638,12 +670,13 @@ impl Bench {
                 .collect();
             panic!("the raise to {to} is refused: {why}; the members: {members:?}");
         }
-        let raised = tokio::time::timeout(PATIENCE, async {
-            while virtax_cluster::rules_of(&self.agreed()) < to {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await;
+        let raised = self
+            .patient(async {
+                while virtax_cluster::rules_of(&self.agreed()) < to {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
         assert!(raised.is_ok(), "the rules are raised to {to}");
     }
 
@@ -799,6 +832,7 @@ impl Side {
         );
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .thread_name(panics::thread_name(self.at))
             .on_thread_start(|| std::mem::forget(tracing::dispatcher::set_default(logs())))
             .enable_all()
             .build()
@@ -1343,17 +1377,18 @@ async fn run(scenario: Scenario) {
         if undoes {
             // Asked back once worker-1 cannot run it: until then it is on
             // worker-1, or still moving there.
-            let back = tokio::time::timeout(PATIENCE, async {
-                loop {
-                    if bench.placed(&moved).is_some_and(|placed| {
-                        placed.called_off.is_some() && placed.on.as_deref() == Some(on)
-                    }) {
-                        return;
+            let back = bench
+                .patient(async {
+                    loop {
+                        if bench.placed(&moved).is_some_and(|placed| {
+                            placed.called_off.is_some() && placed.on.as_deref() == Some(on)
+                        }) {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await;
+                })
+                .await;
             if back.is_err() {
                 bench.fail(&format!(
                     "move {n} is not undone: {:?}",
@@ -1438,15 +1473,16 @@ async fn run(scenario: Scenario) {
             grace: 0,
         }))
         .await;
-    let stopped = tokio::time::timeout(PATIENCE, async {
-        while bench
-            .placed(&moved)
-            .is_none_or(|placed| placed.phase() != model::Phase::Stopped)
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+    let stopped = bench
+        .patient(async {
+            while bench
+                .placed(&moved)
+                .is_none_or(|placed| placed.phase() != model::Phase::Stopped)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
     assert!(stopped.is_ok(), "{moved} stops: {:?}", bench.placed(&moved));
     bench
         .propose(cluster::change::Change::RemoveMachine(
@@ -1463,12 +1499,13 @@ async fn run(scenario: Scenario) {
     for side in 0..2 {
         bench.restart_worker(side).await;
     }
-    let gone = tokio::time::timeout(PATIENCE, async {
-        while !bench.held_for(&layers).is_empty() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await;
+    let gone = bench
+        .patient(async {
+            while !bench.held_for(&layers).is_empty() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
     assert!(
         gone.is_ok(),
         "after the removal of {moved_disk} and each worker's next Local, places stay held for its layers {layers:?}: {:?}",
@@ -1659,17 +1696,18 @@ async fn a_move_undone_is_followed_at_once_by_a_move_to_the_same_worker_that_is_
     if let Err(why) = bench.move_to(&moved, "worker-1", Hold::Generous).await {
         bench.fail(&format!("the move to be undone is refused: {why}"));
     }
-    let back = tokio::time::timeout(PATIENCE, async {
-        loop {
-            if bench.placed(&moved).is_some_and(|placed| {
-                placed.called_off.is_some() && placed.on.as_deref() == Some("worker-0")
-            }) {
-                return;
+    let back = bench
+        .patient(async {
+            loop {
+                if bench.placed(&moved).is_some_and(|placed| {
+                    placed.called_off.is_some() && placed.on.as_deref() == Some("worker-0")
+                }) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+        })
+        .await;
     starts
         .unfit
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1702,23 +1740,25 @@ async fn a_move_undone_is_followed_at_once_by_a_move_to_the_same_worker_that_is_
     if let Err(why) = bench.move_to(&moved, "worker-1", Hold::Generous).await {
         bench.fail(&format!("the move after it is refused: {why}"));
     }
-    let landed = tokio::time::timeout(PATIENCE, async {
-        loop {
-            let placed = bench.placed(&moved);
-            if let Some(off) = placed.as_ref().and_then(|placed| placed.called_off.clone())
-                && after_ask(off.at)
-            {
-                return Err(off.why);
+    let landed = bench
+        .patient(async {
+            loop {
+                let placed = bench.placed(&moved);
+                if let Some(off) = placed.as_ref().and_then(|placed| placed.called_off.clone())
+                    && after_ask(off.at)
+                {
+                    return Err(off.why);
+                }
+                if placed.is_some_and(|placed| {
+                    placed.on.as_deref() == Some("worker-1")
+                        && placed.phase() == model::Phase::Running
+                }) {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            if placed.is_some_and(|placed| {
-                placed.on.as_deref() == Some("worker-1") && placed.phase() == model::Phase::Running
-            }) {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+        })
+        .await;
     match landed {
         Ok(Ok(())) => {}
         Ok(Err(why)) => bench.fail(&format!(
@@ -1788,15 +1828,16 @@ async fn a_stale_brought_back_mark_never_takes_back_the_still_copy_of_a_later_sw
     if let Err(why) = bench.move_to(moved, "worker-1", Hold::Generous).await {
         bench.fail(&format!("the move is refused: {why}"));
     }
-    let agreed = tokio::time::timeout(PATIENCE, async {
-        while bench
-            .placed(moved)
-            .is_none_or(|placed| placed.on.as_deref() != Some("worker-1"))
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+    let agreed = bench
+        .patient(async {
+            while bench
+                .placed(moved)
+                .is_none_or(|placed| placed.on.as_deref() != Some("worker-1"))
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
     if agreed.is_err() {
         bench.fail(&format!(
             "the switch is not agreed: {:?}",
@@ -1885,15 +1926,16 @@ async fn a_disk_written_faster_than_the_worker_it_moves_to_follows_is_called_off
     if let Err(why) = bench.move_to(&moved, "worker-1", Hold::Generous).await {
         bench.fail(&format!("the move is refused: {why}"));
     }
-    let called_off = tokio::time::timeout(PATIENCE, async {
-        loop {
-            if let Some(off) = bench.placed(&moved).and_then(|placed| placed.called_off) {
-                return off;
+    let called_off = bench
+        .patient(async {
+            loop {
+                if let Some(off) = bench.placed(&moved).and_then(|placed| placed.called_off) {
+                    return off;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+        })
+        .await;
     crate::work::disks::ANSWERS_PUSHED_BEHIND
         .lock()
         .unwrap()
@@ -2452,17 +2494,18 @@ impl Bench {
 
     /// Waits until `point` is ready.
     async fn until_ready(&self, point: &str) {
-        let ready = tokio::time::timeout(PATIENCE, async {
-            while !self
-                .agreed()
-                .table::<virtax_cluster::state::Points>()
-                .get(&String::from(point))
-                .is_some_and(|found| found.ready)
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await;
+        let ready = self
+            .patient(async {
+                while !self
+                    .agreed()
+                    .table::<virtax_cluster::state::Points>()
+                    .get(&String::from(point))
+                    .is_some_and(|found| found.ready)
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
         if ready.is_err() {
             self.fail(&format!("{point} is not ready in time"));
         }
@@ -2481,21 +2524,22 @@ impl Bench {
     /// Waits until one of `points` is ready, and says which: the first ready
     /// when several are.
     async fn until_one_ready(&self, points: &[&str]) -> String {
-        let ready = tokio::time::timeout(PATIENCE, async {
-            loop {
-                let agreed = self.agreed();
-                let table = agreed.table::<virtax_cluster::state::Points>();
-                if let Some(found) = points.iter().find(|point| {
-                    table
-                        .get(&String::from(**point))
-                        .is_some_and(|found| found.ready)
-                }) {
-                    return String::from(*found);
+        let ready = self
+            .patient(async {
+                loop {
+                    let agreed = self.agreed();
+                    let table = agreed.table::<virtax_cluster::state::Points>();
+                    if let Some(found) = points.iter().find(|point| {
+                        table
+                            .get(&String::from(**point))
+                            .is_some_and(|found| found.ready)
+                    }) {
+                        return String::from(*found);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await;
+            })
+            .await;
         ready.unwrap_or_else(|_| self.fail(&format!("none of {points:?} is ready in time")))
     }
 
@@ -2579,14 +2623,15 @@ async fn a_capture_tried_again_has_its_disk_frozen_only_while_its_machine_is_hel
     let refusing = &bench.sides[0].memories.refusing_freezes;
     refusing.store(true, std::sync::atomic::Ordering::SeqCst);
     bench.capture(machine, "pnt-r").await;
-    let refused = tokio::time::timeout(PATIENCE, async {
-        while crate::waiting::reason(&MachineId::from(machine), crate::waiting::Source::Capture)
-            .is_none()
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+    let refused = bench
+        .patient(async {
+            while crate::waiting::reason(&MachineId::from(machine), crate::waiting::Source::Capture)
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
     if refused.is_err() {
         bench.fail("the capture is not said refused");
     }
@@ -2636,10 +2681,7 @@ async fn a_machine_moved_while_a_capture_waits_is_held_still_for_the_point_where
     let writing = Writing::start(machine, disk, &bench.serves());
     bench.ok("the first writes", writing.until_written(LEG / 4).await);
     let held = bench.sides[0].hold.arm();
-    if tokio::time::timeout(PATIENCE, held.reached.cancelled())
-        .await
-        .is_err()
-    {
+    if bench.patient(held.reached.cancelled()).await.is_err() {
         bench.fail("no pass of worker-0 took its state");
     }
     bench.capture(machine, "pnt-m").await;
@@ -2653,8 +2695,11 @@ async fn a_machine_moved_while_a_capture_waits_is_held_still_for_the_point_where
         writing.until_written(LEG / 4).await,
     );
     bench.until_ready("pnt-m").await;
+    // A move a loaded host calls off (its disks not in the pool within the
+    // rounds' bound) is asked again: the test is about where the point is
+    // taken, which is before the move whichever try of it goes through.
     bench
-        .until_on(machine, "worker-1", model::Phase::Running)
+        .until_moved_asking_again(machine, "worker-1", Hold::Generous)
         .await;
     let taken_by: Vec<String> = bench
         .journal
@@ -2687,14 +2732,18 @@ async fn a_machine_moved_while_a_capture_waits_is_held_still_for_the_point_where
 impl Bench {
     /// Waits until `machine`'s worker says a capture of it is tried again.
     async fn until_capture_waits(&self, machine: &str) {
-        let said = tokio::time::timeout(PATIENCE, async {
-            while crate::waiting::reason(&MachineId::from(machine), crate::waiting::Source::Capture)
+        let said = self
+            .patient(async {
+                while crate::waiting::reason(
+                    &MachineId::from(machine),
+                    crate::waiting::Source::Capture,
+                )
                 .is_none()
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await;
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
         if said.is_err() {
             self.fail("the capture is not said refused");
         }
@@ -2861,28 +2910,30 @@ async fn a_point_refused_at_its_hold_has_its_top_frozen_by_its_own_hold_and_no_l
     bench.until_capture_waits(machine).await;
     bench.capture(machine, "pnt-turn-b").await;
     let real = Arc::clone(&bench.sides[0].real);
-    let seen = tokio::time::timeout(PATIENCE, async {
-        while !real
-            .state()
-            .points
-            .contains_key(&PointId::from("pnt-turn-b"))
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
+    let seen = bench
+        .patient(async {
+            while !real
+                .state()
+                .points
+                .contains_key(&PointId::from("pnt-turn-b"))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
     if seen.is_err() {
         bench.fail("worker-0's view does not have the second capture");
     }
     let before_the_first = writing.answered() - u64::from(guest::DEPTH) - 1;
     // The next pass's two holds: the first refused, the second let through.
     memories.next_freezes.lock().unwrap().extend([false, true]);
-    let drained = tokio::time::timeout(PATIENCE, async {
-        while !memories.next_freezes.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+    let drained = bench
+        .patient(async {
+            while !memories.next_freezes.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
     if drained.is_err() {
         bench.fail("the two holds are not tried");
     }
@@ -2948,18 +2999,19 @@ async fn a_capture_asked_during_a_quiet_pass_has_its_disk_frozen_only_while_its_
     // so no push of its live layer is told.
     writing.pause(true);
     let real = Arc::clone(&bench.sides[0].real);
-    let still = tokio::time::timeout(PATIENCE, async {
-        let mut seen = real.generation();
-        let mut since = std::time::Instant::now();
-        while since.elapsed() < Duration::from_millis(500) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            let now = real.generation();
-            if now != seen {
-                (seen, since) = (now, std::time::Instant::now());
+    let still = bench
+        .patient(async {
+            let mut seen = real.generation();
+            let mut since = std::time::Instant::now();
+            while since.elapsed() < Duration::from_millis(500) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let now = real.generation();
+                if now != seen {
+                    (seen, since) = (now, std::time::Instant::now());
+                }
             }
-        }
-    })
-    .await;
+        })
+        .await;
     if still.is_err() {
         bench.fail("worker-0's view does not stand still");
     }
@@ -2996,12 +3048,13 @@ async fn a_capture_asked_during_a_quiet_pass_has_its_disk_frozen_only_while_its_
         bench.fail("no next pass of worker-0 took its state");
     }
     bench.capture(machine, "pnt-q").await;
-    let seen = tokio::time::timeout(PATIENCE, async {
-        while !real.state().points.contains_key(&PointId::from("pnt-q")) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
+    let seen = bench
+        .patient(async {
+            while !real.state().points.contains_key(&PointId::from("pnt-q")) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
     if seen.is_err() {
         bench.fail("worker-0's view does not have the capture");
     }
@@ -3136,24 +3189,29 @@ async fn a_machine_whose_disk_cannot_be_had_back_is_ended_by_a_stop_by_force_and
     bench.capture(machine, "pnt-lost-a").await;
     bench.capture(machine, "pnt-lost-b").await;
     bench.start_storage(0);
-    let stuck = tokio::time::timeout(PATIENCE, async {
-        loop {
-            let waits =
-                crate::waiting::reason(&MachineId::from(machine), crate::waiting::Source::Capture)
-                    .unwrap_or_default();
-            // Its captures do not go through for its disk, the machine running
-            // on: refused by the storage server ("is not warm here") when a
-            // capture's first try still has what the server said before it
-            // went away; else waiting for the server started again to say
-            // what it writes the disk to, which it never does for a disk it
-            // cannot open. Which of the two comes first is a matter of time.
-            if waits.contains("is not warm here") || waits.contains("has not said what it writes") {
-                return waits;
+    let stuck = bench
+        .patient(async {
+            loop {
+                let waits = crate::waiting::reason(
+                    &MachineId::from(machine),
+                    crate::waiting::Source::Capture,
+                )
+                .unwrap_or_default();
+                // Its captures do not go through for its disk, the machine running
+                // on: refused by the storage server ("is not warm here") when a
+                // capture's first try still has what the server said before it
+                // went away; else waiting for the server started again to say
+                // what it writes the disk to, which it never does for a disk it
+                // cannot open. Which of the two comes first is a matter of time.
+                if waits.contains("is not warm here")
+                    || waits.contains("has not said what it writes")
+                {
+                    return waits;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await;
+        })
+        .await;
     let Ok(stuck) = stuck else {
         bench.fail(&format!(
             "the machine's captures are not refused for its disk, so the case is not tried: {:?}",
@@ -3168,15 +3226,16 @@ async fn a_machine_whose_disk_cannot_be_had_back_is_ended_by_a_stop_by_force_and
             grace: 0,
         }))
         .await;
-    let stopped = tokio::time::timeout(PATIENCE, async {
-        while !bench
-            .placed(machine)
-            .is_some_and(|placed| placed.phase() == model::Phase::Stopped)
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await;
+    let stopped = bench
+        .patient(async {
+            while !bench
+                .placed(machine)
+                .is_some_and(|placed| placed.phase() == model::Phase::Stopped)
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
     if stopped.is_err() {
         bench.fail(&format!(
             "a stop by force does not end the machine whose disk cannot be had back: {:?}",
@@ -3194,25 +3253,26 @@ async fn a_machine_whose_disk_cannot_be_had_back_is_ended_by_a_stop_by_force_and
             .is_some_and(|volume| volume.open.is_none() && volume.held.is_none()),
         "the disk is let go in the record once the machine is stopped: {volume:?}"
     );
-    let failed = tokio::time::timeout(PATIENCE, async {
-        loop {
-            let agreed = bench.agreed();
-            let table = agreed.table::<virtax_cluster::state::Points>();
-            let why: Vec<Option<String>> = ["pnt-lost-a", "pnt-lost-b"]
-                .iter()
-                .map(|point| {
-                    table
-                        .get(&String::from(*point))
-                        .and_then(|found| found.failed.clone())
-                })
-                .collect();
-            if why.iter().all(Option::is_some) {
-                return why;
+    let failed = bench
+        .patient(async {
+            loop {
+                let agreed = bench.agreed();
+                let table = agreed.table::<virtax_cluster::state::Points>();
+                let why: Vec<Option<String>> = ["pnt-lost-a", "pnt-lost-b"]
+                    .iter()
+                    .map(|point| {
+                        table
+                            .get(&String::from(*point))
+                            .and_then(|found| found.failed.clone())
+                    })
+                    .collect();
+                if why.iter().all(Option::is_some) {
+                    return why;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await;
+        })
+        .await;
     let Ok(failed) = failed else {
         bench.fail("the points of the machine stopped are not failed");
     };
@@ -3328,21 +3388,23 @@ async fn a_disk_left_held_by_none_is_held_again_by_the_worker_that_finds_its_mac
         volumes: vec![VolumeName::from(disk)],
         by: crate::names::NodeName::from("worker-0"),
     });
-    tokio::time::timeout(PATIENCE, async {
-        while holder_of(&bench, disk).0.is_some() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the record names no holder, as a build before left it");
+    bench
+        .patient(async {
+            while holder_of(&bench, disk).0.is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the record names no holder, as a build before left it");
     drop(worker);
     bench.restart_worker(0).await;
-    let held = tokio::time::timeout(PATIENCE, async {
-        while holder_of(&bench, disk).0.as_deref() != Some("worker-0") {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+    let held = bench
+        .patient(async {
+            while holder_of(&bench, disk).0.as_deref() != Some("worker-0") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
     assert!(
         held.is_ok(),
         "the worker that finds the machine is named its disk's holder again: {:?}",
@@ -3378,12 +3440,13 @@ fn unplugging(machine: &str, name: &str) -> cluster::change::Change {
 
 /// Waits until `disk` is open on `worker`.
 async fn until_open_on(bench: &Bench, disk: &str, worker: &str) {
-    let open = tokio::time::timeout(PATIENCE, async {
-        while holder_of(bench, disk).1.as_deref() != Some(worker) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+    let open = bench
+        .patient(async {
+            while holder_of(bench, disk).1.as_deref() != Some(worker) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
     assert!(
         open.is_ok(),
         "{disk} is open on {worker}: {:?}",
@@ -3395,34 +3458,36 @@ async fn until_open_on(bench: &Bench, disk: &str, worker: &str) {
 /// has taken up the plug, not only the record.
 async fn until_served_on(bench: &Bench, side: usize, disk: &str) {
     let volume = VolumeName::from(disk);
-    let served = tokio::time::timeout(PATIENCE, async {
-        loop {
-            let shared = bench.sides[side].shared.lock().unwrap().clone();
-            if shared.is_some_and(|shared| {
-                shared
-                    .parts
-                    .link
-                    .heard
-                    .read(|heard| heard.warm.contains(&volume))
-            }) {
-                return;
+    let served = bench
+        .patient(async {
+            loop {
+                let shared = bench.sides[side].shared.lock().unwrap().clone();
+                if shared.is_some_and(|shared| {
+                    shared
+                        .parts
+                        .link
+                        .heard
+                        .read(|heard| heard.warm.contains(&volume))
+                }) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+        })
+        .await;
     assert!(served.is_ok(), "{disk} is served on worker-{side}");
 }
 
 /// Waits until control's own look lets `disk` go to another machine or be
 /// removed: no worker holds it any more.
 async fn until_let_go(bench: &Bench, disk: &str, after: &str) {
-    let let_go = tokio::time::timeout(PATIENCE, async {
-        while virtax_cluster::apply::held_for_another(&bench.agreed(), disk).is_some() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+    let let_go = bench
+        .patient(async {
+            while virtax_cluster::apply::held_for_another(&bench.agreed(), disk).is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
     assert!(
         let_go.is_ok(),
         "{disk} is let go after {after}: control's look still finds it held: {:?}",
@@ -3559,7 +3624,8 @@ async fn plugged_again_while_its_worker_is_busy(applies: Option<cluster::Applies
     bench.propose(unplugging("mch-p", "spare")).await;
     until_let_go(&bench, "dsk-p", "its first unplug").await;
     let held = bench.sides[1].hold.arm();
-    tokio::time::timeout(PATIENCE, held.reached.cancelled())
+    bench
+        .patient(held.reached.cancelled())
         .await
         .expect("a pass of worker-1 is held");
     bench.propose(plugging("mch-p", "spare", "dsk-p")).await;
@@ -3584,19 +3650,21 @@ async fn plugged_again_while_its_worker_is_busy(applies: Option<cluster::Applies
             grace: 0,
         }))
         .await;
-    let stopped = tokio::time::timeout(PATIENCE, async {
-        while bench
-            .placed("mch-z")
-            .is_none_or(|placed| placed.phase() != model::Phase::Stopped || placed.on.is_some())
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+    let stopped = bench
+        .patient(async {
+            while bench
+                .placed("mch-z")
+                .is_none_or(|placed| placed.phase() != model::Phase::Stopped || placed.on.is_some())
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
     assert!(stopped.is_ok(), "mch-z is stopped");
     bench.disk("dsk-z", DISK).await;
     let held = bench.sides[1].hold.arm();
-    tokio::time::timeout(PATIENCE, held.reached.cancelled())
+    bench
+        .patient(held.reached.cancelled())
         .await
         .expect("a pass of worker-1 is held");
     bench.propose(plugging("mch-p", "spare", "dsk-z")).await;
@@ -3684,19 +3752,20 @@ async fn a_move_to_a_worker_with_too_little_memory_for_the_machine_is_called_off
     {
         panic!("the move is refused: {why}");
     }
-    let off = tokio::time::timeout(PATIENCE, async {
-        loop {
-            if let Some(off) = bench
-                .placed("mch-fit-move")
-                .and_then(|placed| placed.called_off)
-            {
-                return off;
+    let off = bench
+        .patient(async {
+            loop {
+                if let Some(off) = bench
+                    .placed("mch-fit-move")
+                    .and_then(|placed| placed.called_off)
+                {
+                    return off;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the move is called off");
+        })
+        .await
+        .expect("the move is called off");
     assert_eq!(off.doing(), cluster::Doing::Move);
     assert!(
         off.why.starts_with(
@@ -3755,33 +3824,35 @@ async fn a_move_asked_of_a_run_that_ended_unseen_moves_the_run_started_again_fro
     // worker-0's own node holds the move before the worker starts again: one
     // that applies it only later starts the machine again from its disks
     // first: the late case, which these tests are not of.
-    tokio::time::timeout(PATIENCE, async {
-        while crate::cluster::Cluster::state(&*bench.sides[0].real)
-            .machines
-            .get(&MachineId::from(machine))
-            .is_none_or(|placed| placed.moving.is_none())
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("worker-0's node holds the move");
+    bench
+        .patient(async {
+            while crate::cluster::Cluster::state(&*bench.sides[0].real)
+                .machines
+                .get(&MachineId::from(machine))
+                .is_none_or(|placed| placed.moving.is_none())
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker-0's node holds the move");
     let side = &mut bench.sides[0];
     side.start_worker(&bench.common, &bench.stop);
-    let settled = tokio::time::timeout(PATIENCE, async {
-        loop {
-            if let Some(placed) = bench.placed(machine).filter(|placed| {
-                placed.moving.is_none()
-                    && placed.arriving.is_none()
-                    && placed.phase() == model::Phase::Running
-            }) {
-                return placed;
+    let settled = bench
+        .patient(async {
+            loop {
+                if let Some(placed) = bench.placed(machine).filter(|placed| {
+                    placed.moving.is_none()
+                        && placed.arriving.is_none()
+                        && placed.phase() == model::Phase::Running
+                }) {
+                    return placed;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the move ends and the machine runs");
+        })
+        .await
+        .expect("the move ends and the machine runs");
     assert_eq!(settled.on.as_deref(), Some("worker-1"), "{settled:?}");
     assert_eq!(settled.wanted(), model::Phase::Running, "{settled:?}");
     bench.down().await;
@@ -3870,16 +3941,17 @@ async fn a_point_left_untaken_at_the_twelfth_rules_is_failed_after_the_raise_by_
             .cloned()
     };
     let point = |bench: &Bench| point_named(bench, "pnt-named");
-    tokio::time::timeout(PATIENCE, async {
-        while bench
-            .placed(machine)
-            .is_none_or(|placed| placed.phase() != model::Phase::Running)
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the machine runs again");
+    bench
+        .patient(async {
+            while bench
+                .placed(machine)
+                .is_none_or(|placed| placed.phase() != model::Phase::Running)
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the machine runs again");
     tokio::time::sleep(Duration::from_secs(3)).await;
     let untaken = point(&bench).expect("the point is there");
     assert!(
@@ -3900,16 +3972,17 @@ async fn a_point_left_untaken_at_the_twelfth_rules_is_failed_after_the_raise_by_
         }))
         .await
         .expect("the stop is asked");
-    tokio::time::timeout(PATIENCE, async {
-        while bench
-            .placed(moved)
-            .is_none_or(|placed| placed.phase() != model::Phase::Stopped)
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the second machine stops");
+    bench
+        .patient(async {
+            while bench
+                .placed(moved)
+                .is_none_or(|placed| placed.phase() != model::Phase::Stopped)
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the second machine stops");
     let away = point_named(&bench, "pnt-named-away").expect("there");
     assert_eq!(
         away.failed.as_deref(),
@@ -3930,24 +4003,25 @@ async fn a_point_left_untaken_at_the_twelfth_rules_is_failed_after_the_raise_by_
         .await;
     bench.restart_control().await;
     bench.raise(virtax_cluster::APPLIES.to).await;
-    let failed = tokio::time::timeout(PATIENCE, async {
-        loop {
-            if let Some(why) = point(&bench).and_then(|point| point.failed) {
-                return why;
+    let failed = bench
+        .patient(async {
+            loop {
+                if let Some(why) = point(&bench).and_then(|point| point.failed) {
+                    return why;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        // Worker-0 names the point within a pass of seeing the raise, and the
-        // record fails it at once: a wait that runs out is a report of it
-        // held on its way, and says where.
-        panic!(
-            "the point is failed after the raise: Elapsed; worker-0's reports: {}",
-            bench.sides[0].real.reports_said()
-        )
-    });
+        })
+        .await
+        .unwrap_or_else(|_| {
+            // Worker-0 names the point within a pass of seeing the raise, and the
+            // record fails it at once: a wait that runs out is a report of it
+            // held on its way, and says where.
+            panic!(
+                "the point is failed after the raise: Elapsed; worker-0's reports: {}",
+                bench.sides[0].real.reports_said()
+            )
+        });
     assert_eq!(
         failed,
         "its worker never takes it: it was asked of its machine's run that ended, or agreed before the worker had seen the run that followed"
@@ -4000,6 +4074,22 @@ async fn the_points_a_worker_of_0_1_24_kept_untaken_are_failed_by_their_names_af
         ))
         .await
         .expect("the capture is asked");
+    // A point kept untaken is one the worker's own view had: its view holds
+    // the capture before the worker starts again over the file. The record
+    // agreeing it is not enough: a first pass over a view without it takes
+    // the point for gone, and the capture that follows for one to take.
+    let seen = tokio::time::timeout(PATIENCE, async {
+        while !bench.sides[0]
+            .real
+            .state()
+            .points
+            .contains_key(&crate::names::PointId::from("pnt-kept-untaken"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(seen.is_ok(), "worker-0's view holds the capture");
     // As 0.1.24 (17d82d22) writes it: `serde_json::to_vec` of the names.
     std::fs::write(
         bench.sides[0].directory.join("untaken.json"),
@@ -4024,16 +4114,17 @@ async fn the_points_a_worker_of_0_1_24_kept_untaken_are_failed_by_their_names_af
     );
     bench.restart_control().await;
     bench.raise(virtax_cluster::APPLIES.to).await;
-    let failed = tokio::time::timeout(PATIENCE, async {
-        loop {
-            if let Some(why) = point(&bench).failed {
-                return why;
+    let failed = bench
+        .patient(async {
+            loop {
+                if let Some(why) = point(&bench).failed {
+                    return why;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the point is failed after the raise");
+        })
+        .await
+        .expect("the point is failed after the raise");
     assert_eq!(
         failed,
         "its worker never takes it: it was asked of its machine's run that ended, or agreed before the worker had seen the run that followed"
@@ -4098,16 +4189,17 @@ async fn left_untaken(bench: &mut Bench, machine: &str, point: &str) {
     // worker-0's own view holds the capture before it starts again: one that
     // applies it only after it has started the machine again cannot tell it
     // from a capture of the run that follows.
-    tokio::time::timeout(PATIENCE, async {
-        while !crate::cluster::Cluster::state(&*bench.sides[0].real)
-            .points
-            .contains_key(&PointId::from(point))
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("worker-0 applies the capture");
+    bench
+        .patient(async {
+            while !crate::cluster::Cluster::state(&*bench.sides[0].real)
+                .points
+                .contains_key(&PointId::from(point))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker-0 applies the capture");
     let side = &mut bench.sides[0];
     side.start_worker(&bench.common, &bench.stop);
     bench
@@ -4137,19 +4229,20 @@ async fn below_the_thirteenth_a_move_waits_for_a_point_never_taken_says_so_and_g
         .move_to(machine, "worker-1", Hold::Generous)
         .await
         .expect("the move is asked");
-    let said = tokio::time::timeout(PATIENCE, async {
-        loop {
-            if let Some(why) = crate::waiting::reason(
-                &MachineId::from(machine),
-                crate::waiting::Source::PointFirst,
-            ) {
-                return why;
+    let said = bench
+        .patient(async {
+            loop {
+                if let Some(why) = crate::waiting::reason(
+                    &MachineId::from(machine),
+                    crate::waiting::Source::PointFirst,
+                ) {
+                    return why;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the move says what it waits for");
+        })
+        .await
+        .expect("the move says what it waits for");
     assert_eq!(
         said,
         "its move to worker-1 waits for as long as point pnt-move-untaken is open: the point is never taken, as the run it was asked of ended before it; removing the point lets the machine move"
@@ -4219,19 +4312,20 @@ async fn a_start_from_a_point_taken_elsewhere_the_host_has_too_little_memory_for
             },
         ))
         .await;
-    let off = tokio::time::timeout(PATIENCE, async {
-        loop {
-            if let Some(off) = bench
-                .placed("mch-fit-far-new")
-                .and_then(|placed| placed.called_off)
-            {
-                return off;
+    let off = bench
+        .patient(async {
+            loop {
+                if let Some(off) = bench
+                    .placed("mch-fit-far-new")
+                    .and_then(|placed| placed.called_off)
+                {
+                    return off;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the start is called off");
+        })
+        .await
+        .expect("the start is called off");
     assert_eq!(off.doing(), cluster::Doing::Start);
     assert!(
         off.why
@@ -4251,5 +4345,43 @@ async fn a_start_from_a_point_taken_elsewhere_the_host_has_too_little_memory_for
         .heard
         .read(|heard| heard.fetched.contains_key(&PointId::from("pnt-fit-far")));
     assert!(!fetched, "nothing of the point was brought to worker-1");
+    bench.down().await;
+}
+
+/// A panic in one of the bench's runtimes fails its waits at once with the
+/// panic's words, never after a wait's whole patience: here a thread of
+/// worker-0's runtime panics, and a wait for a point that is never ready
+/// fails within seconds, saying it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panic_in_a_runtime_of_the_bench_fails_its_waits_at_once_with_its_words() {
+    let bench = Arc::new(Bench::up(3, None).await);
+    let at = bench.sides[0].at;
+    std::thread::Builder::new()
+        .name(panics::thread_name(at))
+        .spawn(|| panic!("a panic planted in worker-0's runtime"))
+        .expect("a thread")
+        .join()
+        .expect_err("it panicked");
+    let waiting = {
+        let bench = Arc::clone(&bench);
+        tokio::spawn(async move { bench.until_ready("pnt-never").await })
+    };
+    let failed = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("the wait fails at once, not after its patience")
+        .expect_err("the wait fails");
+    let said = failed.into_panic();
+    let said = said
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| said.downcast_ref::<&str>().map(|said| (*said).to_owned()))
+        .unwrap_or_default();
+    assert!(
+        said.contains("a panic planted in worker-0's runtime"),
+        "the failure says the panic: {said}"
+    );
+    let Ok(bench) = Arc::try_unwrap(bench) else {
+        panic!("the bench is held only here");
+    };
     bench.down().await;
 }

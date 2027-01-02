@@ -142,12 +142,20 @@ pub struct Setup<'a> {
 }
 
 pub enum Beginning<'a> {
+    /// A boot over memory that may hold what a run before wrote: memory that
+    /// keeps its contents is given back whole first.
     Boot,
+    /// The first boot over memory made for this machine: it reads as zeros
+    /// already, and nothing of it is walked.
+    New,
     /// A boot of a machine that restarted itself: as [`Beginning::Boot`],
-    /// and its making is said only when `said`, beyond the first restarts
-    /// only counted, so that what is written of them stays bounded.
+    /// over memory given back whole just before where `given_back` (only its
+    /// first 16 MiB are written anew then), and its making said only where
+    /// `said`: beyond the first restarts only counted, so that what is
+    /// written of them stays bounded.
     Restart {
         said: bool,
+        given_back: bool,
     },
     Carry(&'a saved::State),
 }
@@ -181,6 +189,8 @@ pub enum Unresizable {
 }
 
 pub struct Vm {
+    /// What gives the machine's memory back.
+    giver: Arc<memory::Giver>,
     processors: Processors,
     root: Arc<Mutex<pci::Root>>,
     serial: Arc<Mutex<serial::Port>>,
@@ -232,11 +242,63 @@ pub struct Vm {
 
 impl Drop for Vm {
     fn drop(&mut self) {
-        self.running.end();
-        self.hotplug.stop();
-        for replug in self.replugs.drain(..) {
-            let _ = replug.join();
+        never_ran(
+            &self.running,
+            &self.hotplug,
+            std::mem::take(&mut self.replugs),
+        );
+    }
+}
+
+/// The machine's processors started by `start`, the replugs set going
+/// beside it kept for it; or, where the start fails, the machine never runs:
+/// what was set going beside it ends as a dropped machine's does
+/// ([`never_ran`]), or a replug would wait on it for good, holding its
+/// maker, its tap and its disks, and the start's error comes back.
+fn started_or_ended(
+    start: impl FnOnce() -> std::io::Result<Processors>,
+    running: &Running,
+    hotplug: &Hotplug,
+    replugs: Vec<std::thread::JoinHandle<()>>,
+) -> anyhow::Result<(Processors, Vec<std::thread::JoinHandle<()>>)> {
+    match start() {
+        Ok(processors) => Ok((processors, replugs)),
+        Err(error) => {
+            never_ran(running, hotplug, replugs);
+            Err(error.into())
         }
+    }
+}
+
+/// One more replug set going by `spawn` beside a machine not yet running,
+/// kept in `replugs`; or, where it cannot be made, the machine never runs:
+/// the replugs set going before it end ([`never_ran`]), and the spawn's
+/// error comes back.
+fn spawned_beside(
+    replugs: &mut Vec<std::thread::JoinHandle<()>>,
+    spawn: impl FnOnce() -> std::io::Result<std::thread::JoinHandle<()>>,
+    running: &Running,
+    hotplug: &Hotplug,
+) -> anyhow::Result<()> {
+    match spawn() {
+        Ok(replug) => {
+            replugs.push(replug);
+            Ok(())
+        }
+        Err(error) => {
+            never_ran(running, hotplug, std::mem::take(replugs));
+            Err(error.into())
+        }
+    }
+}
+
+/// Ends what runs beside a machine that ends, or that never ran: its
+/// replugs, and the hotplug they use, each waited for.
+fn never_ran(running: &Running, hotplug: &Hotplug, replugs: Vec<std::thread::JoinHandle<()>>) {
+    running.end();
+    hotplug.stop();
+    for replug in replugs {
+        let _ = replug.join();
     }
 }
 
@@ -1029,6 +1091,81 @@ mod made_said_tests {
     }
 }
 
+/// What of a machine's memory is made anew before it is built on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clear {
+    /// Nothing: a machine carried on from its state keeps its memory.
+    Nothing,
+    /// Given back whole, and its first 16 MiB written with zeros: a boot.
+    Whole,
+    /// Its first 16 MiB written with zeros, the rest given back already: a
+    /// boot just after a restart's give-back.
+    First,
+}
+
+/// How much of a machine's memory, from its start, is written with zeros at
+/// every boot: where a firmware works before it has memory of its own.
+pub const FIRST_ZEROED: u64 = 16 << 20;
+
+/// Writes zeros over the first [`FIRST_ZEROED`] bytes of the machine's
+/// memory, before anything it is given is written: memory given back reads
+/// as what a layer below holds, a state the machine was carried on from,
+/// and what is written here is the machine's own, over it.
+fn first_zeroed(guest: &vm_memory::GuestMemoryMmap) -> anyhow::Result<()> {
+    use vm_memory::{Bytes, GuestMemoryRegion};
+    let Some(first) = guest.iter().next() else {
+        return Ok(());
+    };
+    let length = usize::try_from(first.len().min(FIRST_ZEROED))?;
+    guest
+        .write_slice(&vec![0_u8; length], first.start_addr())
+        .context("cannot write zeros at the start of the machine's memory")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod first_zeroed_tests {
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+
+    use super::{FIRST_ZEROED, first_zeroed};
+
+    /// The first 16 MiB of the machine's memory read as zeros after it,
+    /// whatever they held; what comes after is left as it was, for the
+    /// give-back to deal with; a machine smaller than that is zeros whole.
+    #[test]
+    fn the_first_16_mib_read_as_zeros_whatever_they_held() {
+        for (at, size) in [(0_u64, 64_u64 << 20), (0x4000_0000, 64 << 20), (0, 4 << 20)] {
+            let memory = GuestMemoryMmap::<()>::from_ranges(&[(
+                GuestAddress(at),
+                usize::try_from(size).unwrap(),
+            )])
+            .unwrap();
+            memory
+                .write_slice(
+                    &vec![2_u8; usize::try_from(size).unwrap()],
+                    GuestAddress(at),
+                )
+                .unwrap();
+            first_zeroed(&memory).unwrap();
+            let byte = |offset: u64| {
+                let mut byte = [9_u8];
+                memory
+                    .read_slice(&mut byte, GuestAddress(at + offset))
+                    .unwrap();
+                byte[0]
+            };
+            let zeroed = FIRST_ZEROED.min(size);
+            assert_eq!(
+                [byte(0), byte(0x80_b000.min(zeroed - 1)), byte(zeroed - 1)],
+                [0, 0, 0]
+            );
+            if size > FIRST_ZEROED {
+                assert_eq!(byte(FIRST_ZEROED), 2, "the rest is left as it was");
+            }
+        }
+    }
+}
+
 /// What a vmm builds a machine as, from the machine or from a state: a state
 /// is restored only into a machine built the same.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1274,7 +1411,7 @@ fn set_back(
 }
 
 impl Built {
-    fn make(setup: Setup<'_>, shape: Shape, defer: bool) -> anyhow::Result<Self> {
+    fn make(setup: Setup<'_>, shape: Shape, defer: bool, clear: Clear) -> anyhow::Result<Self> {
         let Setup {
             machine,
             fittings,
@@ -1304,6 +1441,26 @@ impl Built {
             giver,
         } = memory::make(backing, size, room.memory)?;
         room.memory = growth.as_ref().map_or(0, |growth| growth.size);
+        // A boot starts over memory that reads as zeros where it is given
+        // nothing, before anything of the machine is written into it.
+        if clear != Clear::Nothing {
+            if clear == Clear::Whole {
+                let whole = size + room.memory;
+                let began = std::time::Instant::now();
+                match giver.give_back_whole(whole, || false) {
+                    memory::Given::Whole(given) => tracing::debug!(
+                        given_mib = given >> 20,
+                        took_us = began.elapsed().as_micros(),
+                        "the machine's memory is given back before it boots"
+                    ),
+                    _ => tracing::warn!(
+                        "the machine's memory could not all be given back before it boots: past its first 16 MiB, a part of it may read as its last run left it"
+                    ),
+                }
+            }
+            first_zeroed(&guest)?;
+            steps.mark("cleared");
+        }
         arch::fits(
             arch::address_bits(&kvm),
             size,
@@ -1716,10 +1873,9 @@ impl Built {
             )
             .context("cannot tell the machine it was carried on")?;
         }
-        #[cfg(feature = "testing")]
-        planted_failure(how)?;
-        let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
-        steps.mark("started");
+        // What is done beside the machine's processors is set going before
+        // they start: nothing after their start ends the start with an
+        // error, which would leave the memory they wrote taken for new.
         if how != How::Booted {
             let mut changed: Vec<usize> = lock(&root)
                 .stale()
@@ -1766,29 +1922,48 @@ impl Built {
                 let Some(tap) = fittings.taps.get(&net.name) else {
                     continue;
                 };
-                let (maker, hotplug, running, net, tap) = (
+                let (kept, plugging, runs, net, tap) = (
                     maker.clone(),
                     hotplug.clone(),
                     running.clone(),
                     net.clone(),
                     tap.clone(),
                 );
-                replugs.push(
-                    std::thread::Builder::new()
-                        .name("virtax-replug".into())
-                        .spawn(move || {
-                            if let Err(error) =
-                                replace_stale(&maker, &hotplug, &running, slot, &net, &tap)
-                            {
-                                tracing::error!(net = %net.name, error = format!("{error:#}"), "cannot plug the net in again");
-                            }
-                        })?,
-                );
+                spawned_beside(
+                    &mut replugs,
+                    || {
+                        std::thread::Builder::new()
+                            .name("virtax-replug".into())
+                            .spawn(move || {
+                                if let Err(error) =
+                                    replace_stale(&kept, &plugging, &runs, slot, &net, &tap)
+                                {
+                                    tracing::error!(net = %net.name, error = format!("{error:#}"), "cannot plug the net in again");
+                                }
+                            })
+                    },
+                    &running,
+                    &hotplug,
+                )?;
             }
         }
+        let (processors, replugs) = started_or_ended(
+            || {
+                // A planted failure fails as the start does, so that what was
+                // set going beside the machine ends with it.
+                #[cfg(feature = "testing")]
+                planted_failure(how).map_err(std::io::Error::other)?;
+                Processors::start(gate, vcpus, buses.clone(), endings)
+            },
+            &running,
+            &hotplug,
+            replugs,
+        )?;
+        steps.mark("started");
         steps.mark("told");
         steps.log(how.said());
         Ok(Vm {
+            giver: Arc::clone(&giver),
             paused_us: std::sync::atomic::AtomicU64::new(0),
             still: Mutex::new(still),
             paused,
@@ -1920,6 +2095,13 @@ impl Vm {
             .store(counted, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// What gives the machine's memory back, and how many bytes it has: kept
+    /// past the machine, so that a machine that restarted itself has its
+    /// memory given back once it is let go, and before it boots again.
+    pub fn memory(&self) -> (Arc<memory::Giver>, u64) {
+        (Arc::clone(&self.giver), self.size + self.room.memory)
+    }
+
     pub fn start(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
         Self::start_as(setup, beginning, Wanted::Run)
     }
@@ -1934,10 +2116,22 @@ impl Vm {
         wanted: Wanted,
     ) -> anyhow::Result<Self> {
         match beginning {
-            Beginning::Boot | Beginning::Restart { .. } => {
+            Beginning::Boot | Beginning::New | Beginning::Restart { .. } => {
                 let shape = Shape::of_machine(setup.machine)?;
-                let mut built = Built::make(setup, shape, false)?;
-                let quiet = matches!(beginning, Beginning::Restart { said: false });
+                let clear = match beginning {
+                    Beginning::Restart {
+                        given_back: true, ..
+                    } => Clear::First,
+                    // Plain memory is a file made anew for every boot.
+                    Beginning::Boot | Beginning::Restart { .. }
+                        if setup.memory.keeps_contents() =>
+                    {
+                        Clear::Whole
+                    }
+                    _ => Clear::Nothing,
+                };
+                let mut built = Built::make(setup, shape, false, clear)?;
+                let quiet = matches!(beginning, Beginning::Restart { said: false, .. });
                 built.steps.quiet = quiet;
                 built
                     .maker
@@ -1975,7 +2169,7 @@ impl Vm {
                     machine: &kept,
                     ..setup
                 };
-                let mut built = Built::make(setup, shape, false)?;
+                let mut built = Built::make(setup, shape, false, Clear::Nothing)?;
                 for device in &differing.standing_in {
                     tracing::warn!(kind = ?device.kind(), name = %device.name, "the state has a device the machine no longer has, as a state kept while its unplug was under way: a device that does nothing stands in for it until it is taken away");
                     built.maker.add(
@@ -2000,7 +2194,7 @@ impl Vm {
             setup.memory.keeps_contents(),
             "a machine is restored only into memory that holds what was written into it, and plain memory starts empty"
         );
-        let mut built = Built::make(setup, shape, true)?;
+        let mut built = Built::make(setup, shape, true, Clear::Nothing)?;
         built.steps.log("prepared");
         built.steps = Steps::new();
         Ok(Prepared(built))

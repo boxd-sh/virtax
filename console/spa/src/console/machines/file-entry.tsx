@@ -37,7 +37,7 @@ function readText(machine: Placed, path: string): Promise<Loading<string>> {
           at += part.length;
         }
         try {
-          done({ state: "ready", value: new TextDecoder("utf-8", { fatal: true }).decode(whole, { stream: whole.length >= peek }) });
+          done({ state: "ready", value: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(whole, { stream: whole.length >= peek }) });
         } catch {
           done({ state: "ready", value: "This file is not text" });
         }

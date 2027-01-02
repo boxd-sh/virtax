@@ -101,6 +101,9 @@ impl Cluster for Routed {
 struct Working {
     stop: CancellationToken,
     working: tokio::task::JoinHandle<anyhow::Result<()>>,
+    /// Whether the worker's first look at the host has run and ended, and
+    /// the full apply it asked for has been taken by a pass.
+    looked: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl Working {
@@ -186,9 +189,19 @@ impl Host {
             nets: nets(),
         })
         .unwrap();
+        let shared = worker.shared();
+        let looked = Box::new(move || {
+            lock(&shared.outside_looked).is_some()
+                && !lock(&shared.in_background).contains(&Background::LookAtTheHost)
+                && !shared.look_applies.load(Ordering::SeqCst)
+        });
         let stop = CancellationToken::new();
         let working = tokio::spawn(worker.work(stop.clone()));
-        Working { stop, working }
+        Working {
+            stop,
+            working,
+            looked,
+        }
     }
 
     async fn create(&self) {
@@ -557,8 +570,28 @@ fn as_root_a_route_deleted_behind_the_worker_is_back_within_a_look() {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                     assert!(routed(ADDRESS), "the machine's net is routed");
-                    run("ip", &["route", "del", ADDRESS, "dev", "virtax-net0"]);
-                    assert!(!routed(ADDRESS), "the route is gone");
+                    // The worker's first pass starts a look at the host, and the
+                    // pass after that look applies everything, putting back a
+                    // route deleted before it. So the route is deleted once that
+                    // apply is done, seen so twice 10 ms apart, and under the
+                    // network's lock, which every apply takes: no apply comes
+                    // between the delete and the look at the route.
+                    let mut settled = false;
+                    loop {
+                        assert!(
+                            started.elapsed() < Duration::from_secs(20),
+                            "the worker's first look and its apply end"
+                        );
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        let network = network.lock().unwrap();
+                        let now = (working.looked)() && !network.wants_again();
+                        if now && settled {
+                            run("ip", &["route", "del", ADDRESS, "dev", "virtax-net0"]);
+                            assert!(!routed(ADDRESS), "the route is gone");
+                            break;
+                        }
+                        settled = now;
+                    }
                     let deleted = std::time::Instant::now();
                     while !routed(ADDRESS) && deleted.elapsed() < Duration::from_secs(45) {
                         tokio::time::sleep(Duration::from_millis(200)).await;

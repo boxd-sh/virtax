@@ -447,8 +447,15 @@ impl Bench {
     /// reader needs, from this one run.
     pub(super) fn fail(&self, what: &str) -> ! {
         let (wrong, stale) = self.wrongs(&[]);
+        // A panic in the bench's runtimes is said first: whatever failed
+        // after it may only follow from it (a poisoned lock, a wait).
+        let panicked = self
+            .panics
+            .first()
+            .map(|panic| format!("the first panic in the bench: {panic}\n"))
+            .unwrap_or_default();
         let mut said = format!(
-            "{what}\nthe record and the pool now disagree on {} things:\n",
+            "{panicked}{what}\nthe record and the pool now disagree on {} things:\n",
             wrong.len()
         );
         said.push_str(&self.shown_wrongs(&wrong));

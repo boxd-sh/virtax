@@ -34,6 +34,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
+use openraft::async_runtime::watch::WatchReceiver;
 use serde::{Deserialize, Serialize};
 
 use crate::apply::Outcome;
@@ -311,6 +312,7 @@ async fn started(
     }
     std::fs::create_dir_all(keep).map_err(Unstarted::Log)?;
     let mut log = Log::open(&keep.join("log")).map_err(Unstarted::Log)?;
+    let kept = log.kept();
     let machine = Box::pin(Machine::open_applying(
         &keep.join("state.sqlite"),
         &mut log,
@@ -331,11 +333,199 @@ async fn started(
     }
     .validate()
     .map_err(|error| Unstarted::Raft(error.into()))?;
+    let behind = config.max_in_snapshot_log_to_keep;
     let network = network.following(log.rules());
     let raft = Box::pin(Raft::new(id(name), Arc::new(config), network, log, machine))
         .await
         .map_err(|error| Unstarted::Raft(error.into()))?;
+    purged_at_start(
+        &raft,
+        kept.load(std::sync::atomic::Ordering::Acquire),
+        behind,
+    )
+    .await;
     Ok((raft, shared))
+}
+
+/// Purges the log of a node that starts up to its kept state at `kept`
+/// (one past the last entry that state applied, 0 when none is kept), but
+/// for the `behind` entries before it that openraft keeps after a snapshot.
+/// openraft purges only after a snapshot it builds, and counts the entries
+/// for the next from the state a node starts on: without this a node
+/// restarted more often than a snapshot's entries are agreed would never
+/// purge its log.
+async fn purged_at_start(raft: &Raft, kept: u64, behind: u64) {
+    let Some(upto) = kept
+        .checked_sub(1)
+        .and_then(|last| last.checked_sub(behind))
+    else {
+        return;
+    };
+    if let Err(error) = raft.trigger().purge_log(upto).await {
+        tracing::warn!(%error, upto, "the log was not purged up to the kept state as the node started");
+    }
+}
+
+/// The most bytes of entries a node's log holds before it makes a snapshot
+/// of its state and purges its log up to it, however few entries that is:
+/// as much as the log's journal keeps, and room for sixteen of the largest
+/// changes. A log past it holds more than the state it would bring a node
+/// to; a node behind by more is sent the state.
+pub(crate) const LOG_HELD_AT_MOST: u64 = 64 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// The bound a node started on this thread holds its log to, in a test.
+    pub(crate) static LOG_HELD_AT_MOST_HERE: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(LOG_HELD_AT_MOST) };
+}
+
+/// The bound a node holds its log to: [`LOG_HELD_AT_MOST`] but in a test.
+pub(crate) fn log_held_at_most() -> u64 {
+    #[cfg(test)]
+    return LOG_HELD_AT_MOST_HERE.get();
+    #[cfg(not(test))]
+    LOG_HELD_AT_MOST
+}
+
+/// How long a compaction waits for its snapshot and for its purge.
+const COMPACTING: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long the log's bound waits after a compaction that failed.
+const COMPACTING_AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a compaction came to: the last entry the snapshot holds, and the
+/// last the log let go of.
+pub(crate) struct Compacted {
+    pub(crate) snapshot: u64,
+    pub(crate) purged: u64,
+}
+
+/// Why a compaction did not end.
+pub(crate) enum Uncompacted {
+    NothingApplied,
+    Stopped(String),
+    Late(String),
+}
+
+/// A snapshot of the state as applied, then the log purged up to it, with
+/// nothing kept behind it.
+pub(crate) async fn compact(raft: &Raft) -> Result<Compacted, Uncompacted> {
+    let applied = raft
+        .metrics()
+        .borrow_watched()
+        .last_applied
+        .map(|log| log.index)
+        .ok_or(Uncompacted::NothingApplied)?;
+    let stopped = |error: openraft::errors::Fatal<Types>| Uncompacted::Stopped(error.to_string());
+    let late = |error: openraft::metrics::WaitError| Uncompacted::Late(error.to_string());
+    raft.trigger().snapshot().await.map_err(stopped)?;
+    raft.wait(Some(COMPACTING))
+        .metrics(
+            |metrics| {
+                metrics
+                    .snapshot
+                    .is_some_and(|snapshot| snapshot.index >= applied)
+            },
+            "the snapshot reaches what is applied",
+        )
+        .await
+        .map_err(late)?;
+    raft.trigger().purge_log(applied).await.map_err(stopped)?;
+    let purged = raft
+        .wait(Some(COMPACTING))
+        .metrics(
+            |metrics| metrics.purged.is_some_and(|purged| purged.index >= applied),
+            "the log is purged up to the snapshot",
+        )
+        .await
+        .map_err(late)?;
+    Ok(Compacted {
+        snapshot: purged.snapshot.map_or(0, |log| log.index),
+        purged: purged.purged.map_or(0, |log| log.index),
+    })
+}
+
+/// Holds a node's log to [`LOG_HELD_AT_MOST`] bytes of entries, until it is
+/// dropped.
+pub(crate) struct Bounded(tokio::task::AbortHandle);
+
+impl Drop for Bounded {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// How often a log that its compaction left past its bound looks whether
+/// a keep has moved the state kept on disk on.
+const KEPT_MOVES: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Compacts `raft`'s log each time the entries it holds, as `held` follows
+/// them, pass `most` bytes: once for each entry applied since the last
+/// compaction, so that a log that holds more than `most` in entries after
+/// its snapshot waits for what comes next. A compaction that leaves the log
+/// past `most` had its purge held back to the state kept on disk, at `kept`
+/// (a keep that failed, as on a full disk): the next waits for a keep to
+/// move that on, so that a node whose keeps fail does not try one for each
+/// entry it applies.
+pub(crate) fn bounded(
+    raft: &Raft,
+    mut held: tokio::sync::watch::Receiver<u64>,
+    kept: Arc<std::sync::atomic::AtomicU64>,
+    most: u64,
+) -> Bounded {
+    let raft = raft.clone();
+    let task = tokio::spawn(async move {
+        let mut compacted: Option<u64> = None;
+        loop {
+            if held.wait_for(|bytes| *bytes > most).await.is_err() {
+                return;
+            }
+            let mut metrics = raft.metrics();
+            loop {
+                let applied = metrics.borrow_watched().last_applied.map(|log| log.index);
+                if applied.is_some() && applied > compacted {
+                    break;
+                }
+                if metrics.changed().await.is_err() {
+                    return;
+                }
+            }
+            let bytes = *held.borrow();
+            let kept_before = kept.load(std::sync::atomic::Ordering::Acquire);
+            match compact(&raft).await {
+                Ok(done) => {
+                    tracing::info!(
+                        bytes,
+                        most,
+                        snapshot = done.snapshot,
+                        purged = done.purged,
+                        "the cluster's log held more than its bound: a snapshot of the state is made, and the log purged up to it"
+                    );
+                    compacted = Some(done.snapshot);
+                    let left = *held.borrow();
+                    if left > most {
+                        tracing::warn!(
+                            bytes = left,
+                            most,
+                            kept = kept_before.checked_sub(1),
+                            "the cluster's log still holds more than its bound after its compaction: its purge is held back to the state kept on disk, and it is compacted again once a keep moves that on"
+                        );
+                        while kept.load(std::sync::atomic::Ordering::Acquire) <= kept_before {
+                            tokio::time::sleep(KEPT_MOVES).await;
+                        }
+                    }
+                }
+                Err(Uncompacted::NothingApplied) => {}
+                Err(Uncompacted::Stopped(_)) => return,
+                Err(Uncompacted::Late(why)) => {
+                    tracing::warn!(bytes, most, %why, "the cluster's log holds more than its bound, and was not compacted in time: it is tried again");
+                    tokio::time::sleep(COMPACTING_AGAIN).await;
+                }
+            }
+        }
+    });
+    Bounded(task.abort_handle())
 }
 
 /// How many entries each node is behind the leader `metrics` are of, by its
