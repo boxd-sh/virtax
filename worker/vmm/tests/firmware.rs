@@ -776,3 +776,234 @@ impl Drop for Made {
         let _ = std::fs::remove_file(&self.file);
     }
 }
+
+/// What a Linux system on an efi machine says of its hypervisor, its clock
+/// and its paravirtual ways: one line of `name=value`s.
+const LINUX_SAYS: &str = "echo hypervisor=$(sudo dmesg | grep -o 'Hypervisor detected: [A-Za-z-]*' | cut -d' ' -f3) clocks=$(tr ' ' , < /sys/devices/system/clocksource/clocksource0/available_clocksource) clock=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource) steal=$(sudo dmesg | grep -c 'stealtime') eoi=$(sudo dmesg | grep -ci 'pv eoi') hyperv=$(sudo dmesg | grep -ci 'hyper-v') vmbus=$(test -e /sys/bus/vmbus && echo yes || echo no) hv=$(lsmod | grep -c '^hv_') virt=$(systemd-detect-virt) vendor=$(lscpu | sed -n 's/^ *Hypervisor vendor: *//p' | tr ' ' _) seconds=$(date +%s)";
+
+/// Every processor of the machine whose state is `state` has KVM's clock,
+/// steal time, asynchronous page faults and paravirtual EOI on, as its
+/// Linux turned them on: each MSR's enable bit, as the state carries it.
+fn kvm_s_ways(state: &virtax_vmm::proto::saved::State) {
+    for (id, processor) in state.processors.iter().enumerate() {
+        for (index, what) in [
+            (0x4b56_4d01_u32, "kvm-clock"),
+            (0x4b56_4d02, "asynchronous page faults"),
+            (0x4b56_4d03, "steal time"),
+            (0x4b56_4d04, "paravirtual EOI"),
+        ] {
+            let data = processor
+                .msrs
+                .iter()
+                .find(|msr| msr.index == index)
+                .map(|msr| msr.data);
+            assert!(
+                data.is_some_and(|data| data & 1 == 1),
+                "processor {id}: {what} ({index:#x}) is {data:?}"
+            );
+        }
+    }
+    println!(
+        "\nvirtax-try: the state has kvm-clock, asynchronous page faults, steal time and paravirtual EOI on, on each processor"
+    );
+}
+
+/// The value of `name` in what [`LINUX_SAYS`] said.
+fn said<'a>(line: &'a str, name: &str) -> &'a str {
+    line.split_whitespace()
+        .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("no {name} in {line:?}"))
+}
+
+/// A Linux system on an efi machine, which is shown Hyper-V's leaves beside
+/// KVM's, takes KVM for its hypervisor, kvm-clock for its clock and KVM's
+/// steal time, as on any machine, and nothing of Hyper-V: no VMBus, no hv_
+/// driver. So it stays through a capture (held and let go on), a
+/// hibernation and its wake (saved, gone, carried on a while after) and a
+/// move (carried on again), its clock never going back. VIRTAX_TRY_STATE_IN
+/// starts it from a state a vmm saved (one of a build before), and
+/// VIRTAX_TRY_STATE_OUT keeps the state it ends with, for a build before.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a cloud image by firmware: needs root, KVM and the files that VIRTAX_TRY_* name"]
+async fn a_linux_efi_machine_takes_kvm_s_clock_and_ways_through_a_capture_a_hibernation_and_a_move()
+{
+    virtax_program::logs();
+    let size: u64 = 2048 << 20;
+    let seed = optional("VIRTAX_TRY_SEED");
+    let user = optional("VIRTAX_TRY_USER").unwrap_or_else(|| "debian".to_owned());
+    let password = optional("VIRTAX_TRY_PASSWORD").unwrap_or_else(|| "virtax".to_owned());
+    let mut files = BTreeMap::from([(
+        BlockName::from("root"),
+        HostFile::from(wanted("VIRTAX_TRY_DISK")),
+    )]);
+    if let Some(seed) = &seed {
+        files.insert(BlockName::from("seed"), HostFile::from(seed.clone()));
+    }
+    let fittings = Fittings {
+        interrupt_controller: fitting::InterruptController::GicV3,
+        seen: None,
+        boot: fitting::Boot::Firmware {
+            firmware: HostFile::from(wanted("VIRTAX_TRY_FIRMWARE")),
+        },
+        taps: BTreeMap::new(),
+        memory: None,
+        files,
+        state: None,
+        assets: None,
+    };
+    let machine = machine(2, size, seed.is_some(), None);
+    // A state carried from one process to another needs its memory too:
+    // VIRTAX_TRY_MEMORY_FILE names a file both take it from.
+    let backing = match optional("VIRTAX_TRY_MEMORY_FILE") {
+        Some(path) => {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .expect("the memory's file");
+            file.set_len(size).expect("its size");
+            Backing::File(Arc::new(file))
+        }
+        None => Backing::File(Arc::new(memory::plain(size).unwrap())),
+    };
+    let last = std::sync::Mutex::new(0_i64);
+    let check = |line: &str, when: &str, held: bool| {
+        println!("\nvirtax-try: {when}: {line}");
+        assert_eq!(said(line, "hypervisor"), "KVM", "{when}: {line}");
+        assert!(
+            said(line, "clocks")
+                .split(',')
+                .any(|clock| clock == "kvm-clock"),
+            "{when}: kvm-clock: {line}"
+        );
+        assert_eq!(said(line, "hyperv"), "0", "{when}: {line}");
+        assert_eq!(said(line, "vmbus"), "no", "{when}: {line}");
+        assert_eq!(said(line, "hv"), "0", "{when}: {line}");
+        assert_eq!(said(line, "virt"), "kvm", "{when}: {line}");
+        // lscpu names the vendor of leaf 0x40000000 alone, and knows not
+        // "Linux KVM Hv": on an efi machine shown Hyper-V it names none.
+        println!(
+            "virtax-try: {when}: lscpu's hypervisor vendor: {:?}",
+            said(line, "vendor")
+        );
+        let guest: i64 = said(line, "seconds").parse().expect("seconds");
+        let host = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+        let mut last = last.lock().unwrap();
+        assert!(
+            guest >= *last,
+            "{when}: the guest's clock went back from {} to {guest}",
+            *last
+        );
+        *last = guest;
+        // An efi machine's system has nothing of the vmm's to put its hour
+        // right after a hold: only where none was is its clock the host's.
+        // Nor after a start from a state a process before saved: it was
+        // held from that save on.
+        if !held && optional("VIRTAX_TRY_STATE_IN").is_none() {
+            assert!(
+                (guest - host).abs() <= 2,
+                "{when}: the guest's clock is {guest}, the host's {host}"
+            );
+        }
+    };
+    let carried_from = |state: virtax_vmm::proto::saved::State| {
+        let (machine, fittings, backing) = (machine.clone(), fittings.clone(), backing.clone());
+        async move {
+            let (console, out) = Console::open();
+            let (vm, _ended) = tokio::task::spawn_blocking(move || {
+                start(&machine, &fittings, &backing, out, Some(&state))
+            })
+            .await
+            .unwrap();
+            (vm, console)
+        }
+    };
+    let saved = |vm: &Vm| {
+        let _ = vm.pause();
+        let state =
+            virtax_vmm::saved::decode(&virtax_vmm::saved::encode(&vm.save().expect("saved")))
+                .unwrap();
+        kvm_s_ways(&state);
+        state
+    };
+
+    let (vm, mut console) = match optional("VIRTAX_TRY_STATE_IN") {
+        Some(path) => {
+            let bytes = std::fs::read(&path).expect("the state given");
+            let state = virtax_vmm::saved::decode(&bytes).expect("a state this vmm reads");
+            let (vm, mut console) = carried_from(state).await;
+            check(
+                &console.run(&vm, LINUX_SAYS, "given").await,
+                "carried on from the state given",
+                true,
+            );
+            (vm, console)
+        }
+        None => {
+            let (mut console, out) = Console::open();
+            let (vm, _ended) = {
+                let (machine, fittings, backing) =
+                    (machine.clone(), fittings.clone(), backing.clone());
+                tokio::task::spawn_blocking(move || start(&machine, &fittings, &backing, out, None))
+                    .await
+                    .unwrap()
+            };
+            console.prompt(LOGIN, BOOT).await;
+            type_line(&vm, &user).await;
+            console.prompt("assword:", ANSWER).await;
+            type_line(&vm, &password).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            check(
+                &console.run(&vm, LINUX_SAYS, "booted").await,
+                "booted",
+                false,
+            );
+            (vm, console)
+        }
+    };
+
+    // A capture: held, its state taken, and let go on where it is.
+    let _capture = saved(&vm);
+    vm.resume().expect("let go on");
+    check(
+        &console.run(&vm, LINUX_SAYS, "captured").await,
+        "after a capture",
+        false,
+    );
+
+    // A hibernation and its wake: saved, gone, carried on a while after.
+    let asleep = saved(&vm);
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (vm, mut console) = carried_from(asleep).await;
+    check(
+        &console.run(&vm, LINUX_SAYS, "woken").await,
+        "after a hibernation and its wake",
+        true,
+    );
+
+    // A move: saved and carried on by another vm.
+    let moving = saved(&vm);
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+    let (vm, mut console) = carried_from(moving).await;
+    check(
+        &console.run(&vm, LINUX_SAYS, "moved").await,
+        "after a move",
+        true,
+    );
+
+    if let Some(path) = optional("VIRTAX_TRY_STATE_OUT") {
+        let state = saved(&vm);
+        std::fs::write(&path, virtax_vmm::saved::encode(&state)).expect("the state kept");
+        println!("\nvirtax-try: the state is kept at {path}");
+    }
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+}

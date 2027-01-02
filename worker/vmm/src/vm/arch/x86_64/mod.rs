@@ -2,6 +2,7 @@ mod acpi;
 mod boot;
 mod cpu;
 mod firmware;
+mod hyper_v;
 mod layout;
 mod legacy;
 mod shown;
@@ -381,7 +382,13 @@ pub fn boot(
 }
 
 pub fn processor(kvm: &Kvm, vcpu: &VcpuFd, id: u8, count: u8, entry: Entry) -> anyhow::Result<()> {
-    vcpu.set_cpuid2(&cpu::cpuid(kvm, u32::from(id), u32::from(count))?)?;
+    let guest = match entry {
+        Entry::Firmware(_) => cpu::Guest::Firmware,
+        Entry::Kernel(_) | Entry::Later => cpu::Guest::Kernel,
+    };
+    let cpuid = cpu::cpuid(kvm, u32::from(id), u32::from(count), guest)?;
+    vcpu.set_cpuid2(&cpuid)?;
+    hyper_v::enforced(vcpu, cpuid.as_slice())?;
     cpu::msrs(vcpu)?;
     match entry {
         Entry::Kernel(entry) => cpu::registers(vcpu, entry)?,
