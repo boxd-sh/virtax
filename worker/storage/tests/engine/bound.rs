@@ -135,6 +135,9 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
         .and_then(|mib| mib.parse().ok())
         .unwrap_or(128)
         * MIB;
+    // The reserve production keeps (the test record's default): a pool
+    // that comes short here lends, as production's does; the rule at a pool
+    // that lends nothing is short_pool's to test.
     let place = Place::new(6 * size, *SEGMENT, MIB / 2);
     let rounds: u64 = std::env::var("VIRTAX_BOUND_ROUNDS")
         .ok()

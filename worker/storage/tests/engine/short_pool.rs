@@ -6366,6 +6366,13 @@ fn a_disk_whose_grant_a_pool_refuses_at_a_segment_s_end_writes_again_once_its_ch
     let waited = done.load(Ordering::Acquire);
     let held = stats(&engine, "v-0");
     eprintln!("refused: free {}, {held:?}", free(&place));
+    // Why main never writes again here: its tail is a segment begun with no
+    // place, which no checkpoint after can pass. Here the tail holds its
+    // place before it is begun.
+    assert_eq!(
+        held.unplaced, 0,
+        "the tail holds its place: no segment begun with none, which no checkpoint after could pass: {held:?}"
+    );
     engine.hold_checkpoints(false);
     let since = Instant::now();
     while done.load(Ordering::Acquire) == waited {
@@ -6382,6 +6389,10 @@ fn a_disk_whose_grant_a_pool_refuses_at_a_segment_s_end_writes_again_once_its_ch
         }
         thread::sleep(Duration::from_millis(20));
     }
+    assert!(
+        stats(&engine, "v-0").checkpoint > held.checkpoint,
+        "a checkpoint comes after the refusal: {held:?}"
+    );
     stop.store(true, Ordering::Release);
     writer.join().expect("the writer");
     drop(disk);
@@ -6536,6 +6547,145 @@ fn at_a_pool_that_lends_nothing_writes_wait_for_a_place_while_grants_go_unanswer
     stop.store(true, Ordering::Release);
     let model = writer.join().expect("the writer");
     model.check(&disk);
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// A place taken ahead at a pool that lends nothing, past what the log then
+/// reaches, when the layer is frozen: given back as it is made whole, never
+/// named its own nor held for as long as it lives.
+#[test]
+fn a_place_taken_ahead_past_a_frozen_layer_s_end_is_given_back() {
+    let segment = virtax_storage::engine::SEGMENT;
+    let place = Place::new(64 * segment, segment, virtax_storage::engine::CHUNK);
+    keeps_nothing(&place);
+    let (engine, disk, done, stop, writer) = written_over(&place, 16 * segment, 43);
+    let name = LayerName::from("v-0");
+    let since = Instant::now();
+    let ahead = loop {
+        let end = stats(&engine, "v-0").end;
+        let past: Vec<(PoolName, u64)> = engine
+            .log_places(&name)
+            .into_iter()
+            .filter(|(ordinal, _, _)| u64::from(*ordinal) * segment >= end)
+            .map(|(_, pool, at)| (pool, at))
+            .collect();
+        if !past.is_empty() {
+            stop.store(true, Ordering::Release);
+            break past;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "a place taken ahead past the log's end"
+        );
+        thread::sleep(Duration::from_millis(1));
+    };
+    let model = writer.join().expect("the writer");
+    assert!(done.load(Ordering::Acquire) > 0);
+    // The writer may have reached into the place since: frozen at what it
+    // wrote, only a place still past the end is given back.
+    let end = stats(&engine, "v-0").end;
+    let still: Vec<(PoolName, u64)> = engine
+        .log_places(&name)
+        .into_iter()
+        .filter(|(ordinal, _, _)| u64::from(*ordinal) * segment >= end)
+        .map(|(_, pool, at)| (pool, at))
+        .collect();
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("a freeze");
+    settle(&engine);
+    model.check(&disk);
+    let end = stats(&engine, "v-0").end;
+    let past: Vec<u32> = engine
+        .log_places(&name)
+        .into_iter()
+        .map(|(ordinal, _, _)| ordinal)
+        .filter(|ordinal| u64::from(*ordinal) * segment >= end)
+        .collect();
+    assert!(
+        past.is_empty(),
+        "no place of the log past its end: {past:?}"
+    );
+    // Each place still past the end at the freeze is told given back: it
+    // may be granted again after, the frozen layer's map or checkpoint among
+    // what it is granted to, but never held as a place of its log.
+    let given: Vec<(PoolName, u64)> = place
+        .record
+        .told()
+        .into_iter()
+        .filter_map(|told| match told {
+            Told::GivenBack {
+                layer: AnyLayer::Disk(of),
+                segments,
+            } if of == name => Some(segments),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    for at in &still {
+        assert!(
+            given.contains(at),
+            "the place {at:?} taken ahead past the end is given back: {given:?}"
+        );
+    }
+    assert!(
+        !ahead.is_empty() && !still.is_empty(),
+        "a place taken ahead, still past the end at the freeze: {ahead:?}, {still:?}"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// A place taken ahead at a pool that lends nothing, past what the log
+/// reaches, when the layer goes quiet: given back, and not taken again until
+/// the log grows; the disk then writes on and reads as written.
+#[test]
+fn a_place_taken_ahead_by_a_layer_that_goes_quiet_is_given_back() {
+    let segment = virtax_storage::engine::SEGMENT;
+    let place = Place::new(64 * segment, segment, virtax_storage::engine::CHUNK);
+    keeps_nothing(&place);
+    let (engine, disk, done, stop, writer) = written_over(&place, 16 * segment, 47);
+    let name = LayerName::from("v-0");
+    let past = |engine: &Engine| -> Vec<u32> {
+        let end = stats(engine, "v-0").end;
+        engine
+            .log_places(&name)
+            .into_iter()
+            .map(|(ordinal, _, _)| ordinal)
+            .filter(|ordinal| u64::from(*ordinal) * segment >= end)
+            .collect()
+    };
+    let since = Instant::now();
+    while past(&engine).is_empty() {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "a place taken ahead past the log's end"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    stop.store(true, Ordering::Release);
+    let model = writer.join().expect("the writer");
+    assert!(done.load(Ordering::Acquire) > 0);
+    // Quiet: what it took ahead goes back.
+    let since = Instant::now();
+    while !past(&engine).is_empty() {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the place taken ahead is given back once the layer is quiet: {:?}",
+            past(&engine)
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_secs(1));
+    assert!(past(&engine).is_empty(), "and not taken again while quiet");
+    model.check(&disk);
+    disk.write(0, &pattern(48, MIB as usize))
+        .expect("a write after");
+    disk.flush().expect("a flush");
+    let mut back = vec![0u8; MIB as usize];
+    disk.read(0, &mut back).expect("a read");
+    assert!(back == pattern(48, MIB as usize), "it writes on after");
     drop(disk);
     let _ = engine.stop();
 }
