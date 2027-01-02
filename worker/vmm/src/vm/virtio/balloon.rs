@@ -276,7 +276,7 @@ impl Serving {
         match served {
             Ok(spent) => spent,
             Err(error) => {
-                tracing::warn!(%error, queue = index, "the balloon's queue failed");
+                virtax_program::sparingly!(warn, %error, queue = index, "the balloon's queue failed");
                 false
             }
         }

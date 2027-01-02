@@ -740,6 +740,31 @@ async fn a_machine_stopped_while_init_refuses_a_change_no_longer_says_init_s_wor
     trial.end().await;
 }
 
+/// What the worker counts of the lines a machine caused at will is
+/// forgotten once the machine is stopped and its vmm ended: a worker that
+/// starts machines by the thousand keeps nothing of those gone.
+#[tokio::test]
+async fn what_is_counted_of_a_machine_s_lines_is_forgotten_once_it_is_stopped() {
+    let name = "m-counted-stopped";
+    let trial = running_named(name, None).await;
+    let (local, processes) = (trial.local.clone(), trial.processes.clone());
+    until_did(&processes, name, |did| did.contains(&began(&["eth0"], &[]))).await;
+    let id = MachineId::from(name);
+    super::super::say_reset(&id, &["eth0".to_owned()]);
+    super::super::say_lost(&id, &["data".to_owned()]);
+    assert!(super::super::said_holds(&id), "counted while it runs");
+    change_named(&local, name, &|m| m.wanted = Phase::Stopped);
+    want(&local, phase_of(name, Phase::Stopped)).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while super::super::said_holds(&id) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("nothing is counted of it once it is stopped");
+    trial.end().await;
+}
+
 /// A vmm that will not plug a device into its running machine (an arm64 one,
 /// NoPlugThere): the disk is not plugged, nothing else is done to the
 /// machine, and its words are what holds the machine back, as the worker says

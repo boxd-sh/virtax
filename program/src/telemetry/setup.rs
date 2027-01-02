@@ -220,8 +220,15 @@ pub fn init_vmm() -> VmmTelemetry {
     use opentelemetry::trace::TracerProvider as _;
     use tracing_subscriber::Layer;
 
+    // A vmm's log is bounded by size where its stderr is a file, as the
+    // worker gives it one: what its machine does never makes it grow without
+    // end (crate::bounded_log).
+    let writer = match crate::bounded_log::for_the_vmm() {
+        Some(log) => tracing_subscriber::fmt::writer::BoxMakeWriter::new(log),
+        None => tracing_subscriber::fmt::writer::BoxMakeWriter::new(io::stderr),
+    };
     let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_writer(io::stderr)
+        .with_writer(writer)
         .with_filter(virtax_log_filter(Service::Vmm));
     let (handle, providers) = vmm_telemetry(generate_instance_id());
     let Some((tracer_provider, logger_provider)) = providers else {

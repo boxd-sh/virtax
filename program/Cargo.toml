@@ -46,6 +46,8 @@ pair = ["dep:rustls", "dep:x509-parser"]
 config = ["dep:http", "dep:serde", "dep:url"]
 otel-vmm = [
     "dep:getrandom",
+    "dep:nix",
+    "nix/fs",
     "dep:http",
     "dep:opentelemetry",
     "dep:opentelemetry-appender-tracing",
@@ -63,6 +65,10 @@ otel = [
 
 [dev-dependencies]
 h2 = "0.4.20"
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["fs"] }
 
 [lints]
 workspace = true

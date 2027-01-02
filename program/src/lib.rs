@@ -608,6 +608,8 @@ fn bracketed(host: &str) -> String {
 }
 
 pub mod allocated;
+#[cfg(all(unix, any(feature = "otel-vmm", test)))]
+pub mod bounded_log;
 pub mod checked;
 pub mod kept_free;
 #[cfg(unix)]

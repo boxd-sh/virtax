@@ -27,7 +27,8 @@ pub fn reachable<M: GuestMemory + ?Sized>(queue: &mut Queue, memory: &M) -> bool
     if waiting <= size {
         return true;
     }
-    tracing::error!(
+    virtax_program::sparingly!(
+        error,
         available,
         next,
         waiting,
@@ -45,7 +46,8 @@ pub fn wrong(queue: &mut Queue, why: &str) {
     if !queue.ready() {
         return;
     }
-    tracing::error!(
+    virtax_program::sparingly!(
+        error,
         size = queue.size(),
         why,
         "a queue's ring cannot be followed; the queue takes nothing more until the device is set up again"

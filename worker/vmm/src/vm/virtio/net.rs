@@ -565,7 +565,7 @@ impl Commands {
         match done {
             Ok(()) => OK,
             Err(error) => {
-                tracing::warn!(%error, pairs, "the tap cannot give packets to the queue pairs the guest asks");
+                virtax_program::sparingly!(warn, %error, pairs, "the tap cannot give packets to the queue pairs the guest asks");
                 ERR
             }
         }
