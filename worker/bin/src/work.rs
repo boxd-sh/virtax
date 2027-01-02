@@ -2459,6 +2459,23 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let Some((card, block, unanswered)) = written else {
             return;
         };
+        // The set no rule of this build names, kept for an earlier build given
+        // again: written here, on the look's own thread, never by an apply.
+        let due = network
+            .lock()
+            .expect("the network is not poisoned")
+            .outside_set_due();
+        if let Some(nets) = due {
+            match virtax_network::keep_outside_set(&nets) {
+                Ok(()) => network
+                    .lock()
+                    .expect("the network is not poisoned")
+                    .outside_set_kept(nets),
+                Err(error) => {
+                    tracing::warn!(%card, "the outside card's set of nets, kept for an earlier build given again, cannot be written; it is tried again at the next look: {error:#}");
+                }
+            }
+        }
         let held = virtax_network::outside_holds(&card, block, unanswered);
         if held.is_ok() && self.outside_unread.swap(false, Ordering::SeqCst) {
             tracing::info!(%card, "the outside card's table is read back again");

@@ -288,6 +288,14 @@ pub struct Network {
     /// machines' connections at its last write: a kernel without nft_socket
     /// does not, and is then never asked for it.
     unanswered: bool,
+    /// The cluster's own nets, as the last apply's routes name them (the
+    /// programs' at the open): what the outside table's set is to hold for
+    /// an earlier build given again ([`Self::outside_set_due`]).
+    set_meant: BTreeSet<Ipv4Addr>,
+    /// What the look last wrote the set to hold; none before its first write.
+    set_kept: Option<BTreeSet<Ipv4Addr>>,
+    /// The cluster's nets outside its machines' block already said.
+    outside_the_block: BTreeSet<Ipv4Addr>,
     /// How many times the outside card's table was written, for the tests:
     /// at the open and at a look that finds it wiped, never at an apply.
     pub(crate) translations: u64,
@@ -602,6 +610,9 @@ impl Network {
             walk_again: false,
             nodes,
             unanswered: false,
+            set_meant: BTreeSet::new(),
+            set_kept: None,
+            outside_the_block: BTreeSet::new(),
             translations: 0,
             _watch: watch,
             #[cfg(test)]
@@ -621,8 +632,19 @@ impl Network {
             &network.settings.pins.join(Program::FromThisHost.name()),
         )?;
         network.fabric = network.open_fabric()?;
+        if network.settings.outside.is_some() {
+            let carried: BTreeSet<Ipv4Addr> =
+                table::<Address, maps::Net>(&mut network.ebpf, names::NETS)?
+                    .keys()
+                    .filter_map(Result::ok)
+                    .map(Ipv4Addr::from)
+                    .collect();
+            network.said_outside_the_block(carried.iter().copied());
+            network.set_meant = carried;
+        }
         if let Some(outside) = &network.settings.outside {
-            network.unanswered = outside::keep(outside, network.settings.addresses)?;
+            network.unanswered =
+                outside::keep(outside, network.settings.addresses, &network.set_meant)?;
             network.translations += 1;
         }
         network.edge = match network.settings.edges.as_slice() {
@@ -1673,13 +1695,42 @@ impl Network {
         ))
     }
 
+    /// The nets the outside table's set is to hold, when the look has not
+    /// written them yet: none without an outside card, or when it has. This
+    /// build's rules never name the set; an earlier build's do, and fill it
+    /// only at their first apply.
+    pub fn outside_set_due(&self) -> Option<BTreeSet<Ipv4Addr>> {
+        self.settings.outside.as_ref()?;
+        (self.set_kept.as_ref() != Some(&self.set_meant)).then(|| self.set_meant.clone())
+    }
+
+    /// The look wrote the set to hold `nets`.
+    pub fn outside_set_kept(&mut self, nets: BTreeSet<Ipv4Addr>) {
+        self.set_kept = Some(nets);
+    }
+
+    /// Says loudly, once each, a net of the cluster's own that lies outside
+    /// the addresses the cluster gives its machines: the outside table,
+    /// keyed on those, neither translates nor drops what it sends. The
+    /// control refuses such a net's range (NotInAddresses) and gives no net
+    /// an address outside them; a change of those addresses under running
+    /// machines would make one.
+    fn said_outside_the_block(&mut self, nets: impl IntoIterator<Item = Ipv4Addr>) {
+        let block = self.settings.addresses;
+        for address in nets {
+            if !block.contains(address) && self.outside_the_block.insert(address) {
+                error!(%address, %block, "a net of the cluster's own lies outside the addresses the cluster gives its machines: what its machine sends to the outside is neither translated nor dropped at the outside card; were the cluster's addresses changed under running machines?");
+            }
+        }
+    }
+
     /// Writes the outside card's table again: after the host lost it behind
     /// the worker.
     pub fn outside_again(&mut self) -> Result<(), Error> {
         let Some(outside) = &self.settings.outside else {
             return Ok(());
         };
-        self.unanswered = outside::keep(outside, self.settings.addresses)?;
+        self.unanswered = outside::keep(outside, self.settings.addresses, &self.set_meant)?;
         self.translations += 1;
         self.again.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
@@ -1687,6 +1738,16 @@ impl Network {
 
     pub fn apply(&mut self, routes: &Routes) -> Result<(), Error> {
         let started = std::time::Instant::now();
+        if self.settings.outside.is_some() {
+            let own: BTreeSet<Ipv4Addr> = routes
+                .nets
+                .iter()
+                .filter(|net| net.scope == Scope::Cluster)
+                .map(|net| net.address)
+                .collect();
+            self.said_outside_the_block(own.iter().copied());
+            self.set_meant = own;
+        }
         // First, and its failure told only once the rest is applied: it
         // depends on nothing else here, and no failure elsewhere skips it.
         let published = self.keep_published(&routes.replies);

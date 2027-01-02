@@ -1,4 +1,6 @@
+use std::collections::BTreeSet;
 use std::io::Write as _;
+use std::net::Ipv4Addr;
 use std::process::{Command, Stdio};
 
 use tracing::debug;
@@ -39,8 +41,12 @@ const UNANSWERED_AT_THE_EDGE: &str = "ip virtax-unanswered-edge";
 /// answering its machines' connections, apart: a kernel that refuses the
 /// second (one without nft_socket) has the first all the same, and its
 /// machines their way out. Says whether the second is on the host.
-pub(crate) fn keep(outside: &crate::Outside, block: Block) -> Result<bool, Error> {
-    translating(outside, block)?;
+pub(crate) fn keep(
+    outside: &crate::Outside,
+    block: Block,
+    nets: &BTreeSet<Ipv4Addr>,
+) -> Result<bool, Error> {
+    translating(outside, block, nets)?;
     Ok(loaded(&unanswered(outside), &outside.kept_for_boot))
 }
 
@@ -131,8 +137,17 @@ fn not_kept_for_boot(path: &std::path::Path) {
 /// network's range never shares the block, and a machine of another worker
 /// never leaves by this card under its own address. The set `nets` of
 /// earlier builds is kept, emptied: a table of theirs is taken over in the
-/// same write, and nothing refers to the set.
-fn translating(outside: &crate::Outside, block: Block) -> Result<(), Error> {
+/// same write, and nothing of this build refers to the set. It is never
+/// emptied here, and it is given `nets`, the nets the programs carry: a
+/// worker given an earlier build again, whose rules name the set and which
+/// fills it only at its first apply, finds its machines in it from its open.
+/// Its other nets the look keeps there ([`keep_set`]), off every apply.
+fn translating(
+    outside: &crate::Outside,
+    block: Block,
+    nets: &BTreeSet<Ipv4Addr>,
+) -> Result<(), Error> {
+    let block = masked(block);
     let card = &outside.card;
     // nft maps ports only after a transport is matched: TCP and UDP take
     // their source ports from the span, the rest is translated plainly.
@@ -166,6 +181,10 @@ fn translating(outside: &crate::Outside, block: Block) -> Result<(), Error> {
     // (`leaving` on the forward hook, and `untranslating`) are taken away
     // in the same transaction, whether they are there or not: declared
     // with no hook (nothing when there), emptied, then deleted.
+    let elements = match listing(nets.iter().copied()) {
+        listed if listed.is_empty() => String::new(),
+        listed => format!("add element {TABLE} nets {{ {listed} }}\n"),
+    };
     nft(&format!(
         "table {TABLE} {{\n\
          \tset nets {{ type ipv4_addr; }}\n\
@@ -174,7 +193,7 @@ fn translating(outside: &crate::Outside, block: Block) -> Result<(), Error> {
          \tchain {OUTWARD} {{ type filter hook postrouting priority srcnat + 1; policy accept; }}\n\
          }}\n\
          {earlier}\
-         flush set {TABLE} nets\n\
+         {elements}\
          flush chain {TABLE} out\n\
          flush chain {TABLE} {OUTWARD}\n\
          add rule {TABLE} {OUTWARD} oifname \"{card}\" ip saddr {block} counter name {UNTRANSLATED} drop\n\
@@ -296,12 +315,41 @@ fn kept_for_boot(path: &std::path::Path, ruleset: &str) -> Result<(), Error> {
     std::fs::rename(&written, path).map_err(failed("renaming"))
 }
 
+/// `block` as nft lists it: its address masked to its prefix, whatever host
+/// bits it was configured with.
+fn masked(block: Block) -> String {
+    let address = u32::from(block.address()) & u32::from(block.mask());
+    format!("{}/{}", Ipv4Addr::from(address), block.prefix())
+}
+
+fn listing(addresses: impl IntoIterator<Item = Ipv4Addr>) -> String {
+    addresses
+        .into_iter()
+        .map(|address| address.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Writes the set `nets` of the outside card's table to hold `nets` alone:
+/// nothing of this build's rules refers to it. It is kept for an earlier
+/// build given again, whose rules do, by the worker's look, outside the
+/// network's lock and off every apply.
+pub(crate) fn keep_set(nets: &BTreeSet<Ipv4Addr>) -> Result<(), Error> {
+    let mut ruleset = format!("flush set {TABLE} nets\n");
+    let listed = listing(nets.iter().copied());
+    if !listed.is_empty() {
+        ruleset.push_str(&format!("add element {TABLE} nets {{ {listed} }}\n"));
+    }
+    nft(&ruleset)
+}
+
 /// Whether the host has the worker's table as it was last written: the rule
 /// that translates what leaves by `card` from `block` and the drop after
 /// it; and, when it was loaded (`unanswered`), the table that keeps the host
 /// from answering its machines' connections. Something else on the host may
 /// have wiped them (a flush of every rule); then false is said.
 pub(crate) fn holds(card: &CardName, block: Block, unanswered: bool) -> Result<bool, Error> {
+    let block = masked(block);
     let listed = program()
         .args(["-n", "list", "table", "ip", "virtax-net"])
         .output()
