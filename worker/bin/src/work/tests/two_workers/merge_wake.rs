@@ -11,11 +11,6 @@ use virtax_storage::engine::merge_held;
 
 use super::*;
 
-/// How much slower than a wake with no merge a wake with a merge held may
-/// be: one round of the record for its `asked_on` to end the held let-go,
-/// measured 45 to 70 ms, with room for a loaded host.
-const WAKE_SLACK: Duration = Duration::from_millis(200);
-
 impl Bench {
     async fn hibernate(&self, machine: &str) {
         self.propose(cluster::change::Change::HibernateMachine(
@@ -251,9 +246,31 @@ async fn a_wake_elsewhere_while_a_merge_is_held(place: u8, end: End) {
     eprintln!(
         "a wake on worker-1 took {without:?} with no merge, {with:?} with a merge held on worker-0"
     );
+    // The rule, whatever the host's speed: the wake waits for no merge. It
+    // ended with the merge still at its hold, which only this test releases,
+    // below; and worker-0's held let-go was said for the wake waiting
+    // elsewhere, never by its bound.
+    let still_held = {
+        let held = Arc::clone(&held);
+        blocking(move || !held.done(Duration::ZERO)).await
+    };
+    assert!(still_held, "the wake ended while the merge is still held");
+    let said = bench.sides[0]
+        .shared
+        .lock()
+        .unwrap()
+        .clone()
+        .map(|shared| {
+            shared
+                .parts
+                .link
+                .heard
+                .said_by_bound(&VolumeName::from(disk.as_str()))
+        })
+        .unwrap_or_default();
     assert!(
-        with <= without + WAKE_SLACK,
-        "the wake waits for no merge: {with:?}, against {without:?} with none: at most {WAKE_SLACK:?} more, the record's round for asked_on to end the held let-go (45 to 70 ms measured), far under the hold's bound of {:?}",
+        !said.is_empty() && !said.contains(&true),
+        "worker-0's held let-go of {disk} was said for the wake, not by its bound of {:?}: {said:?}",
         crate::link::MERGE_HOLDS_LET_GO
     );
     match end {
