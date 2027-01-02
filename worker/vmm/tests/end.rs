@@ -773,7 +773,7 @@ async fn a_machine_that_restarts_itself_thirty_times_has_the_twenty_after_the_te
 /// they are let go is said at info, as after any failure, not quieted as a
 /// counted restart's.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "boots a machine from a vhost-user-blk disk: needs KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT, and VIRTAX_TRY_TAP"]
+#[ignore = "boots a machine from a vhost-user-blk disk: needs KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT, VIRTAX_TRY_TAP, and the vmm built with its testing feature (as cargo test builds it) for VIRTAX_VMM_TEST_FAIL_BOOT"]
 async fn a_counted_restart_whose_boot_fails_says_what_its_tap_left_at_info() {
     let each = virtax_program::restarts::EACH as usize;
     // The boot after the restart past the first `each`: a counted one.
