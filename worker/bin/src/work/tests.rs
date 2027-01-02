@@ -1369,6 +1369,11 @@ struct StartsOf {
     old_shows: std::sync::atomic::AtomicBool,
     /// How many Shows, and builds ahead, the vmms were asked.
     shows_asked: std::sync::atomic::AtomicUsize,
+    /// The vmms never answer Shows, as a vmm that hangs.
+    shows_hang: std::sync::atomic::AtomicBool,
+    /// How many of the next vmms to be started are refused, as a host that
+    /// cannot start one now.
+    spawns_refused: std::sync::atomic::AtomicUsize,
     ahead_asked: std::sync::atomic::AtomicUsize,
     unfit: std::sync::atomic::AtomicBool,
     gate: overtaken::Gate,
@@ -1890,6 +1895,9 @@ impl Vmm for FakeVmm {
         self.6
             .shows_asked
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.6.shows_hang.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         let lacks = self.6.cannot_show_ahead.lock().unwrap().clone();
         match lacks {
             Some(lacks) => Err(virtax_program::failure(
@@ -2463,6 +2471,14 @@ impl Processes for FakeProcesses {
     }
 
     fn spawn(&self, socket: &Path) -> anyhow::Result<()> {
+        let refused = self.starts.spawns_refused.try_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |left| left.checked_sub(1),
+        );
+        if refused.is_ok() {
+            anyhow::bail!("no vmm can be started now");
+        }
         let stop = CancellationToken::new();
         let vmm = FakeVmm(
             Arc::default(),
