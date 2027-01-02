@@ -96,13 +96,29 @@ pub(super) fn width(count: u32) -> u32 {
     32 - count.saturating_sub(1).leading_zeros()
 }
 
+/// What a machine's system looks for of its hypervisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guest {
+    /// A kernel the vmm starts: Linux, which looks for KVM.
+    Kernel,
+    /// A system a firmware starts, Windows among them, which looks for
+    /// Hyper-V; Linux there looks for KVM as anywhere.
+    Firmware,
+}
+
 /// What processor `id` of `count` of a machine started here is shown: the
 /// host's features, with every level of its topology (one package of `count`
-/// cores, a thread each).
-pub fn cpuid(kvm: &Kvm, id: u32, count: u32) -> anyhow::Result<CpuId> {
+/// cores, a thread each); to a `guest` started by firmware, Hyper-V as the
+/// host's KVM serves it beside KVM's own.
+pub fn cpuid(kvm: &Kvm, id: u32, count: u32, guest: Guest) -> anyhow::Result<CpuId> {
     let supported = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
     let mut entries = shown(supported.as_slice(), id, count);
     carried_only(&mut entries, super::state::carried());
+    if guest == Guest::Firmware
+        && let Some(hyper_v) = super::hyper_v::served(kvm)
+    {
+        entries = super::hyper_v::with(&entries, hyper_v);
+    }
     CpuId::from_entries(&entries).map_err(|error| anyhow::anyhow!("{error:?}"))
 }
 

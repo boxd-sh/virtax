@@ -15,6 +15,38 @@ const SHADOW_STACKS: u32 = 1 << 7;
 
 type Place = (u32, u32, Register);
 
+/// The places of Hyper-V's leaves a machine started by firmware is compared
+/// by: its interface (Hv#1), the MSRs and features it may use, and what it
+/// is asked to do. They are said apart from the processor's (`hyper-v`, not
+/// `leaf`), so that a worker of a build before, which cannot read them,
+/// compares nothing and leaves such a machine to its restore.
+const HYPER_V: [Place; 4] = [
+    (0x4000_0001, 0, Register::Eax),
+    (0x4000_0003, 0, Register::Eax),
+    (0x4000_0003, 0, Register::Edx),
+    (0x4000_0004, 0, Register::Eax),
+];
+
+/// Whether `function` is a leaf of a hypervisor's, not of the processor's.
+fn of_a_hypervisor(function: u32) -> bool {
+    (0x4000_0000..0x4000_0100).contains(&function)
+}
+
+/// The bits of `entries`, Hyper-V's leaves as a machine is shown them or as
+/// a host serves them, at the places a machine is compared by.
+fn hyper_v_of(entries: &[kvm_cpuid_entry2], into: &mut BTreeMap<Place, u32>) {
+    for entry in entries {
+        for (function, index, register) in HYPER_V {
+            if (entry.function, entry.index) == (function, index) {
+                let bits = register.of(entry);
+                if bits != 0 {
+                    *into.entry((function, index, register)).or_default() |= bits;
+                }
+            }
+        }
+    }
+}
+
 /// Each leaf's register's bits: for a machine, those of [`cpu::FEATURES`] it
 /// was given; for a host, all it can give.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -42,7 +74,20 @@ impl Shown {
                 }
             }
         }
+        if super::hyper_v::shown(entries) {
+            hyper_v_of(entries, &mut shown);
+        }
         Self(shown)
+    }
+
+    /// This, with what a host that serves `hyper_v` (its Hyper-V as a machine
+    /// started by firmware is shown it) can show of Hyper-V; as it is, where
+    /// it serves none.
+    pub fn with_hyper_v(mut self, hyper_v: Option<&[kvm_cpuid_entry2]>) -> Self {
+        if let Some(hyper_v) = hyper_v {
+            hyper_v_of(hyper_v, &mut self.0);
+        }
+        self
     }
 
     /// Whether the machine is shown VMX (CPUID leaf 1, ECX bit 5): a
@@ -82,10 +127,34 @@ impl Shown {
     /// shown it ([`super::cpu::cpuid`]).
     pub fn here() -> anyhow::Result<Self> {
         let kvm = Kvm::new()?;
-        Self::carried_of_host(
+        Ok(Self::carried_of_host(
             &kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?,
             super::state::carried(),
-        )
+        )?
+        .with_hyper_v(super::hyper_v::served(&kvm)))
+    }
+
+    /// What this host can show a machine shown `machine`: as [`Self::here`],
+    /// but of Hyper-V only where `machine` shows it, so that a kernel's
+    /// machine asks this host's KVM nothing of it.
+    pub fn here_for(machine: &Self) -> anyhow::Result<Self> {
+        let kvm = Kvm::new()?;
+        let here = Self::carried_of_host(
+            &kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?,
+            super::state::carried(),
+        )?;
+        Ok(match machine.shows_hyper_v() {
+            true => here.with_hyper_v(super::hyper_v::served(&kvm)),
+            false => here,
+        })
+    }
+
+    /// Whether this shows any of Hyper-V, as a machine started by firmware is
+    /// shown it.
+    pub fn shows_hyper_v(&self) -> bool {
+        self.0
+            .keys()
+            .any(|(function, ..)| of_a_hypervisor(*function))
     }
 
     /// What a host whose KVM supports `supported`, and that carries
@@ -121,6 +190,12 @@ impl Shown {
                     ));
                     lacking &= !SHADOW_STACKS;
                 }
+                if lacking != 0 && of_a_hypervisor(function) {
+                    said.push(format!(
+                        "Hyper-V's leaf {function:#x} {register:?} {lacking:#x}, which this host's KVM does not serve or cannot keep to (it needs Hyper-V in its KVM, and Linux 5.14 or later)"
+                    ));
+                    lacking = 0;
+                }
                 if lacking != 0 {
                     let named: Vec<String> = (0..32)
                         .filter(|bit| lacking & (1 << bit) != 0)
@@ -149,7 +224,12 @@ impl fmt::Display for Shown {
                 f.write_str(", ")?;
             }
             first = false;
-            write!(f, "leaf {function:#x}.{index} {register:?} {bits:#x}")?;
+            let word = if of_a_hypervisor(*function) {
+                "hyper-v"
+            } else {
+                "leaf"
+            };
+            write!(f, "{word} {function:#x}.{index} {register:?} {bits:#x}")?;
         }
         Ok(())
     }
@@ -180,7 +260,7 @@ impl std::str::FromStr for Shown {
         for part in text.split(", ").filter(|part| !part.is_empty()) {
             let read = || -> Option<(Place, u32)> {
                 let mut words = part.split(' ');
-                let (Some("leaf"), Some(leaf), Some(named), Some(bits), None) = (
+                let (Some(word), Some(leaf), Some(named), Some(bits), None) = (
                     words.next(),
                     words.next(),
                     words.next(),
@@ -190,8 +270,18 @@ impl std::str::FromStr for Shown {
                     return None;
                 };
                 let (function, index) = leaf.split_once('.')?;
+                let function = number(function)?;
+                // A hypervisor's leaf is said so, a processor's as a leaf.
+                let hypervisor = match word {
+                    "leaf" => false,
+                    "hyper-v" => true,
+                    _ => return None,
+                };
+                if hypervisor != of_a_hypervisor(function) {
+                    return None;
+                }
                 Some((
-                    (number(function)?, index.parse().ok()?, register(named)?),
+                    (function, index.parse().ok()?, register(named)?),
                     number(bits)?,
                 ))
             };
@@ -216,6 +306,73 @@ mod tests {
             ebx,
             ..Default::default()
         }
+    }
+
+    /// Hyper-V as a host's KVM 6.18 serves it, masked as a machine started by
+    /// firmware is shown it (hyper_v::with), and the processor's leaf 1.
+    fn firmware_s() -> Vec<kvm_cpuid_entry2> {
+        let leaf = |function: u32, eax: u32, edx: u32| kvm_cpuid_entry2 {
+            function,
+            eax,
+            edx,
+            ..Default::default()
+        };
+        super::super::hyper_v::with(
+            &[entry(1, 0, 0x8000_0000, 0)],
+            &[
+                leaf(0x4000_0000, 0x4000_0082, 0),
+                leaf(0x4000_0001, 0x3123_7648, 0),
+                leaf(0x4000_0003, 0xaaff, 0x0008_4d12),
+                leaf(0x4000_0004, 0x0004_0e2c, 0),
+            ],
+        )
+    }
+
+    /// A machine started by firmware carries what it is shown of Hyper-V in
+    /// what it is shown, said apart from the processor's (`hyper-v`), and read
+    /// back whole; a host that serves no Hyper-V, or cannot keep to it, is
+    /// found lacking it before the machine is held, in words; one that serves
+    /// it as much is not. A kernel's machine carries none.
+    #[test]
+    fn a_firmware_s_machine_is_compared_by_its_hyper_v_before_it_is_held() {
+        let entries = firmware_s();
+        let machine = Shown::of_machine(&entries);
+        let said = machine.to_string();
+        assert!(
+            said.contains("hyper-v 0x40000001.0 Eax 0x31237648"),
+            "{said}"
+        );
+        assert!(!said.contains("leaf 0x4000"), "{said}");
+        assert_eq!(said.parse::<Shown>().expect("read back"), machine);
+        let host = CpuId::from_entries(&[entry(1, 0, 0x8000_0000, 0)]).expect("fits");
+        let lacking = machine.lacks(&Shown::of_host(&host).with_hyper_v(None));
+        assert_eq!(lacking.len(), 4, "{lacking:?}");
+        assert!(
+            lacking
+                .iter()
+                .all(|said| said.starts_with("Hyper-V's leaf 0x4000000")
+                    && said.contains("Linux 5.14 or later")),
+            "{lacking:?}"
+        );
+        let serving = Shown::of_host(&host).with_hyper_v(Some(&entries));
+        assert!(machine.lacks(&serving).is_empty());
+        assert_eq!(
+            Shown::of_machine(&[entry(1, 0, 0x8000_0000, 0)]).to_string(),
+            "",
+            "a kernel's machine shows no Hyper-V to compare"
+        );
+    }
+
+    /// A hypervisor's leaf is read only as Hyper-V's and a processor's only
+    /// as a leaf: so a worker of a build before, which reads leaves alone,
+    /// cannot read a firmware machine's Hyper-V, and leaves it to its
+    /// restore, as it does for anything it cannot read.
+    #[test]
+    fn a_hypervisor_s_leaf_is_read_only_as_hyper_v_s() {
+        assert!("leaf 0x40000001.0 Eax 0x31237648".parse::<Shown>().is_err());
+        assert!("hyper-v 0x7.0 Ebx 0x1".parse::<Shown>().is_err());
+        assert!("hyper-v 0x40000003.0 Edx 0x4110".parse::<Shown>().is_ok());
+        assert!("leaf 0x7.0 Ebx 0x1".parse::<Shown>().is_ok());
     }
 
     /// What a host can show a machine leaves out a feature whose state it

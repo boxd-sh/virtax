@@ -14,6 +14,24 @@ use crate::proto::saved;
 const CHUNK: usize = 128;
 const TSC: u32 = 0x10;
 const TSC_DEADLINE: u32 = 0x6e0;
+/// Hyper-V's: the guest system's identity, and the hypercall page, which
+/// KVM leaves off, even when the host sets it, while the identity is 0.
+const GUEST_OS_ID: u32 = 0x4000_0000;
+const HYPERCALL: u32 = 0x4000_0001;
+
+/// Where MSR `index` is set among a restore's: the TSC first, as the rest
+/// count from it; Hyper-V's guest identity before its hypercall page, which
+/// KVM takes only once the identity is set; the TSC's deadline last, as it
+/// counts from the TSC.
+fn restored_order(index: u32) -> u8 {
+    match index {
+        TSC => 0,
+        GUEST_OS_ID => 1,
+        HYPERCALL => 3,
+        TSC_DEADLINE => 4,
+        _ => 2,
+    }
+}
 /// AMD's TSC ratio, whose reset value is 1.0 in its fixed point.
 const TSC_RATIO: u32 = 0xc000_0104;
 const PAT: u32 = 0x277;
@@ -878,9 +896,13 @@ pub fn shown_saved<'a>(
 }
 
 /// What a machine started here with `count` processors is shown.
-pub fn shown_here(kvm: &Kvm, count: u8) -> anyhow::Result<Shown> {
+pub fn shown_here(kvm: &Kvm, count: u8, boot: &crate::fitting::Boot) -> anyhow::Result<Shown> {
+    let guest = match boot {
+        crate::fitting::Boot::Firmware { .. } => cpu::Guest::Firmware,
+        crate::fitting::Boot::Kernel { .. } => cpu::Guest::Kernel,
+    };
     Ok(Shown::of_machine(
-        cpu::cpuid(kvm, 0, u32::from(count))?.as_slice(),
+        cpu::cpuid(kvm, 0, u32::from(count), guest)?.as_slice(),
     ))
 }
 
@@ -901,8 +923,10 @@ pub fn processor_as(
     id: u8,
     count: u8,
 ) -> anyhow::Result<()> {
-    vcpu.set_cpuid2(&placed_as(first, id, count)?)
+    let cpuid = placed_as(first, id, count)?;
+    vcpu.set_cpuid2(&cpuid)
         .context("this host does not take the machine's CPUID")?;
+    super::hyper_v::enforced(vcpu, cpuid.as_slice())?;
     count_as(vcpu, first)?;
     cpu::msrs(vcpu)?;
     cpu::local_interrupts(vcpu)
@@ -925,8 +949,12 @@ fn count_as(vcpu: &VcpuFd, saved: &saved::Processor) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn check_features(saved: &[kvm_cpuid_entry2], host: &CpuId) -> anyhow::Result<()> {
-    let missing = Shown::of_machine(saved).lacks(&Shown::of_host(host));
+fn check_features(
+    saved: &[kvm_cpuid_entry2],
+    host: &CpuId,
+    hyper_v: Option<&[kvm_cpuid_entry2]>,
+) -> anyhow::Result<()> {
+    let missing = Shown::of_machine(saved).lacks(&Shown::of_host(host).with_hyper_v(hyper_v));
     anyhow::ensure!(
         missing.is_empty(),
         "this host's processor lacks features the machine uses: {}",
@@ -972,10 +1000,18 @@ pub fn restore_processor(
     host: &Host,
 ) -> anyhow::Result<()> {
     let entries = entries(saved)?;
-    check_features(&entries, &host.cpuid)?;
+    // Hyper-V is asked of this host's KVM only for a machine shown it: a
+    // kernel's machine pays nothing for it.
+    let hyper_v = if super::hyper_v::shown(&entries) {
+        Kvm::new().ok().and_then(|kvm| super::hyper_v::served(&kvm))
+    } else {
+        None
+    };
+    check_features(&entries, &host.cpuid, hyper_v)?;
     let cpuid = CpuId::from_entries(&entries).map_err(|error| anyhow::anyhow!("{error:?}"))?;
     vcpu.set_cpuid2(&cpuid)
         .context("this host does not take the machine's CPUID")?;
+    super::hyper_v::enforced(vcpu, &entries)?;
     count_as(vcpu, saved)?;
     vcpu.set_regs(&read(&saved.regs, "registers")?)
         .context("this host does not take the machine's registers")?;
@@ -1021,11 +1057,7 @@ pub fn restore_processor(
             ..Default::default()
         })
         .collect();
-    msrs.sort_by_key(|entry| match entry.index {
-        TSC => 0,
-        TSC_DEADLINE => 2,
-        _ => 1,
-    });
+    msrs.sort_by_key(|entry| restored_order(entry.index));
     for chunk in msrs.chunks(CHUNK) {
         let wrapped = Msrs::from_entries(chunk).map_err(|error| anyhow::anyhow!("{error:?}"))?;
         let written = vcpu
@@ -1391,9 +1423,9 @@ mod tests {
     #[test]
     fn a_feature_the_host_lacks_keeps_the_machine_from_carrying_on() {
         let host = CpuId::from_entries(&[entry(1, 0b0110, 0)]).expect("a CPUID fits");
-        assert!(check_features(&[entry(1, 0b0010, 0)], &host).is_ok());
+        assert!(check_features(&[entry(1, 0b0010, 0)], &host, None).is_ok());
         let refused =
-            check_features(&[entry(1, 0b1010, 0)], &host).expect_err("the host lacks bit 3");
+            check_features(&[entry(1, 0b1010, 0)], &host, None).expect_err("the host lacks bit 3");
         assert!(refused.to_string().contains("0x8"), "{refused}");
     }
 
@@ -1642,7 +1674,7 @@ mod tests {
         let saving = made();
         let first = saving.create_vcpu(0).expect("processor 0");
         first
-            .set_cpuid2(&cpu::cpuid(&kvm, 0, 1).expect("this host's CPUID"))
+            .set_cpuid2(&cpu::cpuid(&kvm, 0, 1, cpu::Guest::Kernel).expect("this host's CPUID"))
             .expect("KVM takes it");
         cpu::msrs(&first).expect("its MSRs");
         let mut sregs = first.get_sregs().expect("its special registers");
@@ -1739,7 +1771,7 @@ mod tests {
         const VM_HSAVE_PA: u32 = 0xc001_0117;
         let kvm = Kvm::new().expect("KVM");
         let host = Host::new(&kvm).expect("the host");
-        let cpuid = cpu::cpuid(&kvm, 0, 1).expect("this host's CPUID");
+        let cpuid = cpu::cpuid(&kvm, 0, 1, cpu::Guest::Kernel).expect("this host's CPUID");
         let svm = cpuid
             .as_slice()
             .iter()
@@ -2014,7 +2046,7 @@ mod tests {
         const GUEST_MODE: u16 = 0x1;
         let kvm = Kvm::new().expect("KVM");
         let host = Host::new(&kvm).expect("the host");
-        let cpuid = cpu::cpuid(&kvm, 0, 1).expect("this host's CPUID");
+        let cpuid = cpu::cpuid(&kvm, 0, 1, cpu::Guest::Kernel).expect("this host's CPUID");
         let svm = cpuid
             .as_slice()
             .iter()
@@ -2141,7 +2173,7 @@ mod tests {
         const POINTER: u64 = 0x2_1000;
         let kvm = Kvm::new().expect("KVM");
         let host = Host::new(&kvm).expect("the host");
-        let cpuid = cpu::cpuid(&kvm, 0, 1).expect("this host's CPUID");
+        let cpuid = cpu::cpuid(&kvm, 0, 1, cpu::Guest::Kernel).expect("this host's CPUID");
         let vmx = cpuid
             .as_slice()
             .iter()
@@ -2232,7 +2264,7 @@ mod tests {
         let saving = made();
         let first = saving.create_vcpu(0).expect("processor 0");
         first
-            .set_cpuid2(&cpu::cpuid(&kvm, 0, 1).expect("this host's CPUID"))
+            .set_cpuid2(&cpu::cpuid(&kvm, 0, 1, cpu::Guest::Kernel).expect("this host's CPUID"))
             .expect("KVM takes it");
         let regs = first.get_regs().expect("its registers");
         let sregs = first.get_sregs().expect("its special registers");
@@ -2266,8 +2298,11 @@ mod tests {
         let vcpus: Vec<VcpuFd> = (0..2u8)
             .map(|id| {
                 let vcpu = vm.create_vcpu(u64::from(id)).expect("a processor");
-                vcpu.set_cpuid2(&cpu::cpuid(&kvm, u32::from(id), 2).expect("this host's CPUID"))
-                    .expect("KVM takes it");
+                vcpu.set_cpuid2(
+                    &cpu::cpuid(&kvm, u32::from(id), 2, cpu::Guest::Kernel)
+                        .expect("this host's CPUID"),
+                )
+                .expect("KVM takes it");
                 cpu::msrs(&vcpu).expect("its MSRs");
                 vcpu
             })
@@ -2357,7 +2392,8 @@ mod tests {
                 .map(|id| {
                     let vcpu = vm.create_vcpu(u64::from(id)).expect("a processor");
                     vcpu.set_cpuid2(
-                        &cpu::cpuid(&kvm, u32::from(id), 2).expect("this host's CPUID"),
+                        &cpu::cpuid(&kvm, u32::from(id), 2, cpu::Guest::Kernel)
+                            .expect("this host's CPUID"),
                     )
                     .expect("KVM takes it");
                     cpu::msrs(&vcpu).expect("its MSRs");
@@ -2469,8 +2505,11 @@ mod tests {
         let vcpus: Vec<VcpuFd> = (0..2u8)
             .map(|id| {
                 let vcpu = vm.create_vcpu(u64::from(id)).expect("a processor");
-                vcpu.set_cpuid2(&cpu::cpuid(kvm, u32::from(id), 2).expect("this host's CPUID"))
-                    .expect("KVM takes it");
+                vcpu.set_cpuid2(
+                    &cpu::cpuid(kvm, u32::from(id), 2, cpu::Guest::Kernel)
+                        .expect("this host's CPUID"),
+                )
+                .expect("KVM takes it");
                 cpu::msrs(&vcpu).expect("its MSRs");
                 vcpu
             })
@@ -2690,8 +2729,11 @@ mod tests {
         let mut plain_vcpus: Vec<VcpuFd> = (0..2u8)
             .map(|id| {
                 let vcpu = plain.create_vcpu(u64::from(id)).expect("a processor");
-                vcpu.set_cpuid2(&cpu::cpuid(&kvm, u32::from(id), 2).expect("this host's CPUID"))
-                    .expect("KVM takes it");
+                vcpu.set_cpuid2(
+                    &cpu::cpuid(&kvm, u32::from(id), 2, cpu::Guest::Kernel)
+                        .expect("this host's CPUID"),
+                )
+                .expect("KVM takes it");
                 cpu::msrs(&vcpu).expect("its MSRs");
                 vcpu
             })
@@ -2768,8 +2810,11 @@ mod tests {
         let mut off_vcpus: Vec<VcpuFd> = (0..2u8)
             .map(|id| {
                 let vcpu = off.create_vcpu(u64::from(id)).expect("a processor");
-                vcpu.set_cpuid2(&cpu::cpuid(&kvm, u32::from(id), 2).expect("this host's CPUID"))
-                    .expect("KVM takes it");
+                vcpu.set_cpuid2(
+                    &cpu::cpuid(&kvm, u32::from(id), 2, cpu::Guest::Kernel)
+                        .expect("this host's CPUID"),
+                )
+                .expect("KVM takes it");
                 vcpu
             })
             .collect();
@@ -2873,7 +2918,8 @@ mod tests {
 
         let saving = made();
         let first = saving.create_vcpu(0).expect("processor 0");
-        let mut older = cpu::cpuid(&kvm, 0, 2).expect("this host's CPUID, for a room of two");
+        let mut older = cpu::cpuid(&kvm, 0, 2, cpu::Guest::Kernel)
+            .expect("this host's CPUID, for a room of two");
         let dropped = {
             let used = cpu::FEATURES
                 .iter()
@@ -2922,7 +2968,7 @@ mod tests {
             "processor 1 shows leaf 7 as processor 0 was saved with it"
         );
         assert_eq!(leaf(&given, 7).ebx & dropped, 0, "not this host's leaf 7");
-        let here = shown_here(&kvm, 2).expect("this host's set");
+        let here = shown_here(&kvm, 2, &kernel_s_boot()).expect("this host's set");
         let older = shown_saved([&saved]).expect("its CPUID reads");
         assert!(
             older.lacks(&here).is_empty() && !here.lacks(&older).is_empty(),
@@ -2957,7 +3003,7 @@ mod tests {
         );
         assert_ne!(
             Shown::of_machine(given.as_slice()),
-            shown_here(&kvm, 2).expect("this host's set"),
+            shown_here(&kvm, 2, &kernel_s_boot()).expect("this host's set"),
             "it is not this host's set"
         );
 
@@ -2995,7 +3041,7 @@ mod tests {
     fn what_the_vmm_or_the_guest_sets_itself_is_not_asked_of_the_host() {
         let host = CpuId::from_entries(&[entry(1, 0, 0)]).expect("a CPUID fits");
         let ours = (1 << 31) | (1 << 24) | (1 << 27);
-        assert!(check_features(&[entry(1, ours, (1 << 28) | (1 << 9))], &host).is_ok());
+        assert!(check_features(&[entry(1, ours, (1 << 28) | (1 << 9))], &host, None).is_ok());
     }
 
     #[test]
@@ -3028,7 +3074,7 @@ mod tests {
         let saving = made();
         let first = saving.create_vcpu(0).expect("processor 0");
         first
-            .set_cpuid2(&cpu::cpuid(&kvm, 0, 1).expect("this host's CPUID"))
+            .set_cpuid2(&cpu::cpuid(&kvm, 0, 1, cpu::Guest::Kernel).expect("this host's CPUID"))
             .expect("KVM takes it");
         let saved = save_processor(&first, &host).expect("processor 0 is saved");
         let with = |data: u64| {
@@ -3137,7 +3183,7 @@ mod tests {
         super::super::create(&vm, crate::fitting::InterruptController::GicV3, 1)
             .expect("its interrupt controllers");
         let vcpu = vm.create_vcpu(0).expect("processor 0");
-        vcpu.set_cpuid2(&cpu::cpuid(&kvm, 0, 1).expect("this host's CPUID"))
+        vcpu.set_cpuid2(&cpu::cpuid(&kvm, 0, 1, cpu::Guest::Kernel).expect("this host's CPUID"))
             .expect("KVM takes it");
         let unlike: Vec<String> = read_msrs(&vcpu, &host.msrs)
             .expect("its MSRs read")
@@ -3231,7 +3277,7 @@ mod tests {
     /// The processor, of a machine of its own, of a host whose KVM shows
     /// shadow stacks to a machine; none, said, where it does not.
     fn shadow_stacked(kvm: &Kvm) -> Option<(VmFd, VcpuFd)> {
-        let cpuid = cpu::cpuid(kvm, 0, 1).expect("this host's CPUID");
+        let cpuid = cpu::cpuid(kvm, 0, 1, cpu::Guest::Kernel).expect("this host's CPUID");
         if !cpu::shows_shadow_stacks(cpuid.as_slice()) {
             crate::lacking::lacks(
                 "this host's KVM shows a machine no shadow stacks (it has none, or keeps no pointer of them as a register of its own, before Linux 6.18): nothing to carry",
@@ -3303,5 +3349,165 @@ mod tests {
         };
         restore_processor(&zero, &saved, &host).expect("carried on");
         assert_eq!(pointer(&zero), 0);
+    }
+
+    /// How a kernel's machine boots, for what it is shown.
+    fn kernel_s_boot() -> crate::fitting::Boot {
+        crate::fitting::Boot::Kernel {
+            kernel: virtax_machine::HostFile::from(String::from("/nowhere/bzImage")),
+            command_line: String::new(),
+            initramfs: None,
+        }
+    }
+
+    /// On KVM: what a machine started by firmware is built as shown (the
+    /// `shown` the vmm says it was built with, which the worker carries and
+    /// the next placement and prepare compare) holds its Hyper-V; so it is
+    /// refused where a host serves none, before it is held, though it was
+    /// never restored. A kernel's machine holds none.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn on_kvm_a_firmware_s_machine_is_built_shown_its_hyper_v_and_refused_where_none_is_served() {
+        let kvm = Kvm::new().expect("KVM");
+        let firmware = crate::fitting::Boot::Firmware {
+            firmware: virtax_machine::HostFile::from(String::from("/nowhere/CLOUDHV.fd")),
+        };
+        let built = shown_here(&kvm, 2, &firmware).expect("what it is built shown");
+        let said = built.to_string();
+        assert!(
+            said.contains("hyper-v 0x40000001.0 Eax 0x31237648"),
+            "{said}"
+        );
+        let carried: Shown = said.parse().expect("carried by the worker as words");
+        let supported = kvm
+            .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
+            .expect("CPUID");
+        let lacking = carried.lacks(&Shown::of_host(&supported).with_hyper_v(None));
+        assert!(
+            !lacking.is_empty() && lacking.iter().all(|said| said.starts_with("Hyper-V's")),
+            "refused where none is served: {lacking:?}"
+        );
+        assert!(
+            carried
+                .lacks(&Shown::here_for(&carried).expect("here"))
+                .is_empty(),
+            "taken here, which serves it"
+        );
+        let kernel = shown_here(&kvm, 2, &kernel_s_boot()).expect("a kernel's");
+        assert!(!kernel.shows_hyper_v());
+        assert!(!kernel.to_string().contains("hyper-v"));
+    }
+
+    /// A restore sets the TSC first, Hyper-V's guest identity before its
+    /// hypercall page, and the TSC's deadline last, whatever order the state
+    /// lists them in; the rest as the state lists them.
+    #[test]
+    fn a_restore_sets_hyper_v_s_guest_identity_before_its_hypercall_page() {
+        let mut listed = [TSC_DEADLINE, HYPERCALL, 0x174, GUEST_OS_ID, TSC, 0x175];
+        listed.sort_by_key(|index| restored_order(*index));
+        assert_eq!(
+            listed,
+            [TSC, GUEST_OS_ID, 0x174, 0x175, HYPERCALL, TSC_DEADLINE]
+        );
+    }
+
+    /// On KVM: a machine started by firmware whose system set Hyper-V's
+    /// guest identity and enabled its hypercall page is saved with both, and
+    /// restored with the page enabled, though its state lists the page first:
+    /// KVM leaves the page off while the identity is 0.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn on_kvm_hyper_v_s_hypercall_page_is_restored_whatever_order_the_state_lists() {
+        const SIZE: usize = 0x10000;
+        const PAGE: u64 = 0x3000;
+        let kvm = Kvm::new().expect("KVM");
+        // SAFETY: a fresh anonymous mapping, unmapped once the test is done.
+        let memory = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                SIZE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(memory, libc::MAP_FAILED);
+        let made = || {
+            let vm = kvm.create_vm().expect("a VM");
+            super::super::create(&vm, crate::fitting::InterruptController::GicV3, 1)
+                .expect("its interrupt controllers");
+            let region = kvm_bindings::kvm_userspace_memory_region {
+                slot: 0,
+                flags: 0,
+                guest_phys_addr: 0,
+                memory_size: SIZE as u64,
+                userspace_addr: memory as u64,
+            };
+            // SAFETY: the mapping outlives both VMs.
+            unsafe { vm.set_user_memory_region(region) }.expect("its memory");
+            vm
+        };
+        let host = Host::new(&kvm).expect("the host");
+        let firmware = cpu::cpuid(&kvm, 0, 1, cpu::Guest::Firmware).expect("a firmware's CPUID");
+        assert!(
+            super::super::hyper_v::shown(firmware.as_slice()),
+            "this host's KVM serves Hyper-V"
+        );
+        let saving = made();
+        let first = saving.create_vcpu(0).expect("processor 0");
+        first.set_cpuid2(&firmware).expect("KVM takes it");
+        super::super::hyper_v::enforced(&first, firmware.as_slice()).expect("enforced");
+        cpu::msrs(&first).expect("its MSRs");
+        let enabled = PAGE | 1;
+        let set = Msrs::from_entries(&[
+            kvm_msr_entry {
+                index: GUEST_OS_ID,
+                data: 0x8100_0a00_0000_4a61,
+                ..Default::default()
+            },
+            kvm_msr_entry {
+                index: HYPERCALL,
+                data: enabled,
+                ..Default::default()
+            },
+        ])
+        .expect("two");
+        assert_eq!(first.set_msrs(&set).expect("KVM takes them"), 2);
+        let mut saved = save_processor(&first, &host).expect("processor 0 is saved");
+        let held = |index: u32| {
+            saved
+                .msrs
+                .iter()
+                .find(|msr| msr.index == index)
+                .map(|msr| msr.data)
+        };
+        assert_eq!(
+            held(GUEST_OS_ID),
+            Some(0x8100_0a00_0000_4a61),
+            "the identity is carried"
+        );
+        assert_eq!(held(HYPERCALL), Some(enabled), "the page is carried");
+        saved
+            .msrs
+            .sort_by_key(|msr| u8::from(msr.index != HYPERCALL));
+        let restoring = made();
+        let zero = restoring.create_vcpu(0).expect("processor 0");
+        restore_processor(&zero, &saved, &host).expect("restored");
+        let mut read = Msrs::from_entries(&[kvm_msr_entry {
+            index: HYPERCALL,
+            ..Default::default()
+        }])
+        .expect("one");
+        assert_eq!(zero.get_msrs(&mut read).expect("read"), 1);
+        assert_eq!(
+            read.as_slice()[0].data,
+            enabled,
+            "the page is enabled again"
+        );
+        drop(restoring);
+        drop(saving);
+        // SAFETY: the mapping made above, no VM left that maps it.
+        unsafe { libc::munmap(memory, SIZE) };
     }
 }

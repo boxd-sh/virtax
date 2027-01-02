@@ -2,6 +2,7 @@ mod acpi;
 mod boot;
 mod cpu;
 mod firmware;
+mod hyper_v;
 mod layout;
 mod legacy;
 mod shown;
@@ -381,7 +382,17 @@ pub fn boot(
 }
 
 pub fn processor(kvm: &Kvm, vcpu: &VcpuFd, id: u8, count: u8, entry: Entry) -> anyhow::Result<()> {
-    vcpu.set_cpuid2(&cpu::cpuid(kvm, u32::from(id), u32::from(count))?)?;
+    // `Later` is a processor of a restored machine whose state holds none
+    // to copy (`Built::set`): a save holds processor 0 of every machine, so
+    // none is ever set so; were one, it would be shown KVM alone, as a
+    // kernel's machine is, and show no Hyper-V it does not serve.
+    let guest = match entry {
+        Entry::Firmware(_) => cpu::Guest::Firmware,
+        Entry::Kernel(_) | Entry::Later => cpu::Guest::Kernel,
+    };
+    let cpuid = cpu::cpuid(kvm, u32::from(id), u32::from(count), guest)?;
+    vcpu.set_cpuid2(&cpuid)?;
+    hyper_v::enforced(vcpu, cpuid.as_slice())?;
     cpu::msrs(vcpu)?;
     match entry {
         Entry::Kernel(entry) => cpu::registers(vcpu, entry)?,
@@ -395,6 +406,121 @@ pub fn processor(kvm: &Kvm, vcpu: &VcpuFd, id: u8, count: u8, entry: Entry) -> a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the guest of a processor set up as [`processor`] sets up one of a
+    /// machine started by firmware (or by a kernel: `firmware` false) says as
+    /// it reads Hyper-V's MSR for the processor's index (shown), then the
+    /// reset's (not shown): each value it writes to port 0x80, 0x0d from its
+    /// handler of a general protection fault.
+    fn hyper_v_msrs_read(firmware: bool) -> Vec<u8> {
+        const SIZE: usize = 0x10000;
+        const CODE: u64 = 0x500;
+        const HANDLER: u64 = 0x1000;
+        let kvm = kvm_ioctls::Kvm::new().expect("KVM");
+        // SAFETY: a fresh anonymous mapping, unmapped once the test is done.
+        let memory = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                SIZE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(memory, libc::MAP_FAILED);
+        let guest = memory.cast::<u8>();
+        // Each end says so at port 0x81 before it waits for good, so that
+        // its last run leaves KVM_RUN.
+        let code: [u8; 28] = [
+            0x66, 0xb9, 0x02, 0x00, 0x00, 0x40, // mov ecx, 0x40000002 (VP_INDEX)
+            0x0f, 0x32, // rdmsr
+            0xb0, 0x01, 0xe6, 0x80, // mov al, 1; out 0x80, al
+            0x66, 0xb9, 0x03, 0x00, 0x00, 0x40, // mov ecx, 0x40000003 (RESET)
+            0x0f, 0x32, // rdmsr
+            0xb0, 0x02, 0xe6, 0x80, // mov al, 2; out 0x80, al
+            0xe6, 0x81, 0xeb, 0xfe, // out 0x81, al; jmp $
+        ];
+        let handler: [u8; 8] = [0xb0, 0x0d, 0xe6, 0x80, 0xe6, 0x81, 0xeb, 0xfe];
+        // SAFETY: every offset lies inside the mapping.
+        unsafe {
+            // The real-mode IVT's entry for vector 13: offset HANDLER, segment 0.
+            guest
+                .add(13 * 4)
+                .cast::<u16>()
+                .write_unaligned(HANDLER as u16);
+            guest.add(13 * 4 + 2).cast::<u16>().write_unaligned(0);
+            for (at, byte) in code.into_iter().enumerate() {
+                guest.add(CODE as usize + at).write(byte);
+            }
+            for (at, byte) in handler.into_iter().enumerate() {
+                guest.add(HANDLER as usize + at).write(byte);
+            }
+        }
+        let vm = kvm.create_vm().expect("a VM");
+        create(&vm, crate::fitting::InterruptController::GicV3, 1).expect("its interrupt chips");
+        let region = kvm_bindings::kvm_userspace_memory_region {
+            slot: 0,
+            flags: 0,
+            guest_phys_addr: 0,
+            memory_size: SIZE as u64,
+            userspace_addr: memory as u64,
+        };
+        // SAFETY: the mapping outlives the VM.
+        unsafe { vm.set_user_memory_region(region) }.expect("its memory");
+        let mut vcpu = vm.create_vcpu(0).expect("processor 0");
+        let reset = vcpu.get_sregs().expect("its special registers at reset");
+        let entry = if firmware {
+            Entry::Firmware(CODE)
+        } else {
+            Entry::Later
+        };
+        processor(&kvm, &vcpu, 0, 1, entry).expect("set up as a machine's processor is");
+        // Then in real mode at CODE, whatever the entry set.
+        let mut sregs = reset;
+        sregs.cs.base = 0;
+        sregs.cs.selector = 0;
+        vcpu.set_sregs(&sregs).expect("set");
+        let mut regs = vcpu.get_regs().expect("its registers");
+        regs.rip = CODE;
+        regs.rflags = 2;
+        regs.rsp = 0x8000;
+        vcpu.set_regs(&regs).expect("set");
+        let mut said = Vec::new();
+        for _ in 0..16 {
+            match vcpu.run().expect("it runs") {
+                kvm_ioctls::VcpuExit::IoOut(0x80, data) => said.push(data[0]),
+                kvm_ioctls::VcpuExit::IoOut(0x81, _) => break,
+                kvm_ioctls::VcpuExit::IoOut(..) | kvm_ioctls::VcpuExit::IoIn(..) => {}
+                other => panic!("the guest left for {other:?}, having said {said:?}"),
+            }
+        }
+        drop(vcpu);
+        drop(vm);
+        // SAFETY: the mapping made above, no VM left that maps it.
+        unsafe { libc::munmap(memory, SIZE) };
+        said
+    }
+
+    /// On KVM: a machine started by firmware whose guest reads a Hyper-V MSR
+    /// it is shown (the processor's index) reads it, and one it is not shown
+    /// (the reset's) takes a general protection fault: KVM keeps to what the
+    /// processor is shown for the guest's own reads, not for the host's
+    /// alone. A kernel's machine, shown no Hyper-V, reads neither.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn on_kvm_a_firmware_s_guest_is_refused_the_hyper_v_it_is_not_shown() {
+        assert_eq!(
+            hyper_v_msrs_read(true),
+            [1, 0x0d],
+            "the index read, the reset refused"
+        );
+        assert_eq!(
+            hyper_v_msrs_read(false)[0],
+            0x0d,
+            "no Hyper-V for a kernel's machine"
+        );
+    }
 
     /// On KVM: a first processor that holds an NMI injected (one a state
     /// carried, whose delivery a save's exit cut short) is told by it alone:

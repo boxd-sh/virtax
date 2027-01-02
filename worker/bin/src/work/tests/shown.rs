@@ -53,6 +53,8 @@ pub(super) fn here_for(machine: &str) -> Option<Shown> {
         SHOWN
     } else if machine.contains("shows-more") {
         words::MORE
+    } else if machine.contains("hyper-v-unserved") {
+        SHOWN
     } else {
         return None;
     };
@@ -369,6 +371,42 @@ async fn a_worker_whose_processors_show_less_refuses_the_machine_at_once_and_it_
     let machine = &state.machines[&MachineId::from("shows-less")];
     assert_eq!(machine.on, Some("worker-0".into()));
     assert_eq!(machine.moving, None);
+}
+
+/// A machine started by firmware, built shown Hyper-V and never restored,
+/// is refused by a worker whose KVM serves no Hyper-V (or cannot keep to
+/// it), at once and in words: the move ends before the machine is held
+/// still, as for any processor's feature that worker lacks.
+#[cfg(not(target_arch = "aarch64"))]
+#[tokio::test]
+async fn a_worker_that_serves_no_hyper_v_refuses_a_firmware_s_machine_before_it_is_held_still() {
+    let shown =
+        format!("{SHOWN}, hyper-v 0x40000001.0 Eax 0x31237648, hyper-v 0x40000003.0 Eax 0xa73");
+    let Handed {
+        expected,
+        stayed,
+        pauses,
+        state,
+        ..
+    } = hand_over_ending("hyper-v-unserved", Some(built(&shown)), "worker-0").await;
+    assert!(
+        expected.is_empty(),
+        "worker-1 keeps nothing for the machine: {expected:?}"
+    );
+    assert_eq!(pauses, 0, "the machine is never held still");
+    let [why] = stayed.as_slice() else {
+        panic!("the move ends once, and says why: {stayed:?}");
+    };
+    for named in [
+        "worker-1 can never run the machine",
+        "Hyper-V's leaf 0x40000001 Eax 0x31237648",
+        "Hyper-V's leaf 0x40000003 Eax 0xa73",
+        "Linux 5.14 or later",
+    ] {
+        assert!(why.contains(named), "it names {named}: {why}");
+    }
+    let machine = &state.machines[&MachineId::from("hyper-v-unserved")];
+    assert_eq!(machine.on, Some("worker-0".into()));
 }
 
 #[tokio::test]
