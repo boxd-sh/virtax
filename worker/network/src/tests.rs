@@ -7698,9 +7698,14 @@ fn a_held_nets_segments_are_translated_through_fifty_applies_that_change_other_n
                 }
                 sent
             });
-            for turn in 0..50 {
+            // Fifty applies at least, over half a second at least: an apply
+            // that writes no table takes about a millisecond.
+            let applying = std::time::Instant::now();
+            let mut turn = 0;
+            while turn < 50 || applying.elapsed() < Duration::from_millis(500) {
                 let given = if turn % 2 == 0 { &without } else { &with };
                 carded.network.apply(given).expect("apply");
+                turn += 1;
             }
             sending.store(false, std::sync::atomic::Ordering::SeqCst);
             let sent = sender.join().expect("the sender");
