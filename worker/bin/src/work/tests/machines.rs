@@ -538,7 +538,8 @@ async fn work_on_orders_the_storage_server_never_answers_fails_with_the_reason_a
     .await;
     assert!(
         why.starts_with("the machine stays held here, paused, until its hibernation is safe in the pool: the storage server said nothing for ")
-            && why.ends_with(" seconds, 3 times, while waiting for its memory and state to be in the pool"),
+            && why.ends_with(", 3 times in a row, while waiting for its memory and state to be in the pool")
+            && !why.contains("for 0 seconds"),
         "{why}"
     );
     assert_eq!(bench.regions(), 1, "nothing of the machine is given up");
