@@ -201,11 +201,63 @@ pub struct Vm {
 
 impl Drop for Vm {
     fn drop(&mut self) {
-        self.running.end();
-        self.hotplug.stop();
-        for replug in self.replugs.drain(..) {
-            let _ = replug.join();
+        never_ran(
+            &self.running,
+            &self.hotplug,
+            std::mem::take(&mut self.replugs),
+        );
+    }
+}
+
+/// The machine's processors started by `start`, the replugs set going
+/// beside it kept for it; or, where the start fails, the machine never runs:
+/// what was set going beside it ends as a dropped machine's does
+/// ([`never_ran`]), or a replug would wait on it for good, holding its
+/// maker, its tap and its disks, and the start's error comes back.
+fn started_or_ended(
+    start: impl FnOnce() -> std::io::Result<Processors>,
+    running: &Running,
+    hotplug: &Hotplug,
+    replugs: Vec<std::thread::JoinHandle<()>>,
+) -> anyhow::Result<(Processors, Vec<std::thread::JoinHandle<()>>)> {
+    match start() {
+        Ok(processors) => Ok((processors, replugs)),
+        Err(error) => {
+            never_ran(running, hotplug, replugs);
+            Err(error.into())
         }
+    }
+}
+
+/// One more replug set going by `spawn` beside a machine not yet running,
+/// kept in `replugs`; or, where it cannot be made, the machine never runs:
+/// the replugs set going before it end ([`never_ran`]), and the spawn's
+/// error comes back.
+fn spawned_beside(
+    replugs: &mut Vec<std::thread::JoinHandle<()>>,
+    spawn: impl FnOnce() -> std::io::Result<std::thread::JoinHandle<()>>,
+    running: &Running,
+    hotplug: &Hotplug,
+) -> anyhow::Result<()> {
+    match spawn() {
+        Ok(replug) => {
+            replugs.push(replug);
+            Ok(())
+        }
+        Err(error) => {
+            never_ran(running, hotplug, std::mem::take(replugs));
+            Err(error.into())
+        }
+    }
+}
+
+/// Ends what runs beside a machine that ends, or that never ran: its
+/// replugs, and the hotplug they use, each waited for.
+fn never_ran(running: &Running, hotplug: &Hotplug, replugs: Vec<std::thread::JoinHandle<()>>) {
+    running.end();
+    hotplug.stop();
+    for replug in replugs {
+        let _ = replug.join();
     }
 }
 
@@ -1287,12 +1339,16 @@ impl Built {
             if clear == Clear::Whole {
                 let whole = size + room.memory;
                 let began = std::time::Instant::now();
-                let given = giver.give_back_whole(whole, || false).unwrap_or_default();
-                tracing::debug!(
-                    given_mib = given >> 20,
-                    took_us = began.elapsed().as_micros(),
-                    "the machine's memory is given back before it boots"
-                );
+                match giver.give_back_whole(whole, || false) {
+                    memory::Given::Whole(given) => tracing::debug!(
+                        given_mib = given >> 20,
+                        took_us = began.elapsed().as_micros(),
+                        "the machine's memory is given back before it boots"
+                    ),
+                    _ => tracing::warn!(
+                        "the machine's memory could not all be given back before it boots: past its first 16 MiB, a part of it may read as its last run left it"
+                    ),
+                }
             }
             first_zeroed(&guest)?;
             steps.mark("cleared");
@@ -1699,8 +1755,9 @@ impl Built {
             )
             .context("cannot tell the machine it was carried on")?;
         }
-        let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
-        steps.mark("started");
+        // What is done beside the machine's processors is set going before
+        // they start: nothing after their start ends the start with an
+        // error, which would leave the memory they wrote taken for new.
         if how != How::Booted {
             let mut changed: Vec<usize> = lock(&root)
                 .stale()
@@ -1747,26 +1804,38 @@ impl Built {
                 let Some(tap) = fittings.taps.get(&net.name) else {
                     continue;
                 };
-                let (maker, hotplug, running, net, tap) = (
+                let (kept, plugging, runs, net, tap) = (
                     maker.clone(),
                     hotplug.clone(),
                     running.clone(),
                     net.clone(),
                     tap.clone(),
                 );
-                replugs.push(
-                    std::thread::Builder::new()
-                        .name("virtax-replug".into())
-                        .spawn(move || {
-                            if let Err(error) =
-                                replace_stale(&maker, &hotplug, &running, slot, &net, &tap)
-                            {
-                                tracing::error!(net = %net.name, error = format!("{error:#}"), "cannot plug the net in again");
-                            }
-                        })?,
-                );
+                spawned_beside(
+                    &mut replugs,
+                    || {
+                        std::thread::Builder::new()
+                            .name("virtax-replug".into())
+                            .spawn(move || {
+                                if let Err(error) =
+                                    replace_stale(&kept, &plugging, &runs, slot, &net, &tap)
+                                {
+                                    tracing::error!(net = %net.name, error = format!("{error:#}"), "cannot plug the net in again");
+                                }
+                            })
+                    },
+                    &running,
+                    &hotplug,
+                )?;
             }
         }
+        let (processors, replugs) = started_or_ended(
+            || Processors::start(gate, vcpus, buses.clone(), endings),
+            &running,
+            &hotplug,
+            replugs,
+        )?;
+        steps.mark("started");
         steps.mark("told");
         steps.log(how.said());
         Ok(Vm {

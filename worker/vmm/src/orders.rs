@@ -79,6 +79,10 @@ struct Held {
     phase: Phase,
     run: u64,
     boots: u64,
+    /// How many times the machine was begun in this vmm, a boot or a
+    /// restore, whether it was made or not: its memory is new only before
+    /// the first, since one that failed may have run, or been written.
+    tried: u64,
     vm: Option<Vm>,
     assets: Option<Shown>,
     /// The connections to init the run's calls are made on.
@@ -953,11 +957,13 @@ impl Shared {
             endings,
         };
         let start = if paused { Vm::start_paused } else { Vm::start };
+        let first = held.tried == 0;
+        held.tried += 1;
         let vm = match state {
             None if given_back => start(setup, Beginning::Again)?,
-            // The machine's memory is made for its take: its first boot finds
+            // The machine's memory is made for its take: its first try finds
             // nothing there, and walks none of it.
-            None if held.boots == 0 => start(setup, Beginning::New)?,
+            None if first => start(setup, Beginning::New)?,
             None => start(setup, Beginning::Boot)?,
             Some(saved) => {
                 let decoding = std::time::Instant::now();
@@ -1042,6 +1048,7 @@ impl Shared {
         let Some((prepared, ended)) = held.prepared.take() else {
             return Err(wrong_phase(held.phase));
         };
+        held.tried += 1;
         match prepared.restore(&state, paused) {
             Ok(vm) => {
                 self.install(held, vm, ended);
@@ -1150,12 +1157,20 @@ impl Shared {
         {
             let began = std::time::Instant::now();
             let given = giver.give_back_whole(whole, || leaving.is_gone());
-            given_back = given.is_some();
-            tracing::debug!(
-                given_mib = given.map(|given| given >> 20),
-                took_ms = began.elapsed().as_millis(),
-                "the memory of a machine that restarted itself is given back"
-            );
+            given_back = given.whole();
+            match given {
+                crate::vm::memory::Given::Whole(given) => tracing::debug!(
+                    given_mib = given >> 20,
+                    took_ms = began.elapsed().as_millis(),
+                    "the memory of a machine that restarted itself is given back"
+                ),
+                crate::vm::memory::Given::Stopped => {}
+                // Its boot gives the whole back again, as a boot over memory
+                // of the run before does.
+                crate::vm::memory::Given::Failed => tracing::warn!(
+                    "the memory of a machine that restarted itself could not all be given back: it is given back again as it boots"
+                ),
+            }
         }
         let mut holding = lock(&self.holding);
         let Holding::Busy(held) = &mut *holding else {
@@ -1461,6 +1476,7 @@ impl vmm_server::Vmm for Orders {
                 phase: Phase::Stopped,
                 run: 0,
                 boots: 0,
+                tried: 0,
                 vm: None,
                 assets,
                 connections: crate::call::Connections::default(),
