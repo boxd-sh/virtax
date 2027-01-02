@@ -92,6 +92,9 @@ pub struct Forwarding {
 struct Connector {
     preface: Preface,
     controls: Option<Controls>,
+    /// For a machine's host: what its connects are raced against, as a pass
+    /// or tls host's dial is.
+    standing: Option<Standing>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,13 +112,17 @@ impl Forwarding {
         name: DnsName,
         admitted: super::bounds::Admitted,
     ) -> Self {
-        let controls = match &to {
-            Upstream::Machine { .. } => None,
-            Upstream::Console(controls, _) => Some(controls.clone()),
+        let (controls, standing) = match &to {
+            Upstream::Machine { standing, .. } => (None, Some(standing.clone())),
+            Upstream::Console(controls, _) => (Some(controls.clone()), None),
         };
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
-            .build(Connector { preface, controls });
+            .build(Connector {
+                preface,
+                controls,
+                standing,
+            });
         Self {
             learned,
             to,
@@ -277,9 +284,14 @@ impl Forwarding {
             Ok(response) => response,
             Err(error) => {
                 tracing::debug!(error = ?anyhow::Error::from(error), %at, "a request was not answered");
-                return unanswered(match self.to {
-                    Upstream::Machine { .. } => Gone::Silent,
-                    Upstream::Console(..) => Gone::NoConsole,
+                return unanswered(match (&self.to, &held) {
+                    (Upstream::Machine { .. }, Some(Watch::Host(holding, holds)))
+                        if holding.still(holds).is_err() =>
+                    {
+                        Gone::Nowhere
+                    }
+                    (Upstream::Machine { .. }, _) => Gone::Silent,
+                    (Upstream::Console(..), _) => Gone::NoConsole,
                 });
             }
         };
@@ -747,6 +759,7 @@ impl tower::Service<Uri> for Connector {
 
     fn call(&mut self, uri: Uri) -> Self::Future {
         let preface = self.preface;
+        let standing = self.standing.clone();
         if let Some(controls) = self.controls.clone() {
             return Box::pin(
                 async move { controls.dial(control::CONSOLE).await.map(TokioIo::new) },
@@ -762,7 +775,22 @@ impl tower::Service<Uri> for Connector {
                         "no address to dial",
                     ))
                 })?;
-            machine::dial(at, preface).await.map(TokioIo::new)
+            let dialing = machine::dial(at, preface);
+            let Some(standing) = standing else {
+                return dialing.await.map(TokioIo::new);
+            };
+            // Raced against the host going, or pointing elsewhere than where
+            // it pointed when the connect began: a request whose host holds no
+            // longer by the time its machine answers has nothing sent to it.
+            let holds = match standing.now() {
+                Ok(current) => Holds::Target(current.host().to.clone()),
+                Err(lost) => return Err(Unanswered::Refused(io::Error::other(lost))),
+            };
+            tokio::select! {
+                biased;
+                lost = standing.lost(holds) => Err(Unanswered::Refused(io::Error::other(lost))),
+                dialed = dialing => dialed.map(TokioIo::new),
+            }
         })
     }
 }
