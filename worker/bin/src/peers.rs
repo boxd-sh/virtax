@@ -125,6 +125,10 @@ pub struct Pages {
 pub enum NotHeld {
     Refused(String),
     Stalled(String),
+    /// This worker can never run the machine (its vmm refused it ahead):
+    /// said as at an expect, and as a refusal, not as a stall, so that a
+    /// worker of an older build calls its move off too, not asks again.
+    Never(String),
 }
 
 /// A moved machine runs here: microseconds from the call to it running, and
@@ -266,6 +270,20 @@ fn cannot_run_here(machine: &str, why: String) -> Status {
     virtax_program::failure(
         tonic::Code::Unavailable,
         "the machine cannot be run on this worker",
+        CANNOT_RUN_HERE,
+        &wire::CannotRunHere {
+            machine: machine.to_owned(),
+            why,
+        },
+    )
+}
+
+/// A round's pages refused as of a machine this worker can never run: the
+/// refusal an expect gives, with a code no worker takes for a stall.
+fn never_held(machine: &str, why: String) -> Status {
+    virtax_program::failure(
+        tonic::Code::FailedPrecondition,
+        format!("the machine cannot be run on this worker: {why}"),
         CANNOT_RUN_HERE,
         &wire::CannotRunHere {
             machine: machine.to_owned(),
@@ -597,6 +615,7 @@ impl Workers for Peers {
             .map_err(|not| match not {
                 NotHeld::Refused(why) => Status::failed_precondition(why),
                 NotHeld::Stalled(why) => Status::unavailable(why),
+                NotHeld::Never(why) => never_held(&machine, why),
             })?;
         Ok(Response::new(wire::PagesHeld {
             machine,

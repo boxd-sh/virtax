@@ -1102,6 +1102,17 @@ fn prepared_by(id: &MachineId, started: Instant, built: anyhow::Result<()>) -> P
             Prepared::Ready
         }
         Err(error) => {
+            let lacks = error.downcast_ref::<tonic::Status>().and_then(|status| {
+                virtax_program::failure_detail::<vmm::CannotShow>(status, "virtax.vmm.CannotShow")
+            });
+            if let Some(cannot) = lacks {
+                let why = format!(
+                    "its processors lack what the machine's processors were shown: {}",
+                    cannot.lacks.join(", ")
+                );
+                tracing::warn!(%id, why, "the vmm kept for a coming machine refuses it: this worker can never run it");
+                return Prepared::Never(why);
+            }
             let unimplemented = error
                 .downcast_ref::<tonic::Status>()
                 .is_some_and(|status| status.code() == tonic::Code::Unimplemented);
@@ -1175,6 +1186,12 @@ enum Prepared {
     /// Building it ahead failed part of the way: the machine is taken and
     /// started at its carry-on by another vmm.
     Failed(String),
+    /// Its vmm refused it as a machine this worker can never run (what its
+    /// processors were shown that this host's cannot show), with why: the
+    /// move's rounds are refused from then on, so that the worker it moves
+    /// from calls the move off before it holds the machine still. Taken, were
+    /// it carried on all the same, as after [`Prepared::Failed`].
+    Never(String),
 }
 
 struct Expected {
@@ -4941,6 +4958,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         let _ = held.send(Err(crate::peers::NotHeld::Refused(why)));
                         return;
                     }
+                    if let Some(why) = shared.never_runs_here(&id).await {
+                        let _ = held.send(Err(crate::peers::NotHeld::Never(why)));
+                        return;
+                    }
                     let written = shared.take_pages(first, rest).await;
                     let _ = held.send(written.map_err(|error| {
                         let why = format!("{error:#}");
@@ -8641,6 +8662,21 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Writes one sender's pages of a round into the machine's memory here,
     /// making its regions first when they are not made yet, and says how many
     /// bytes the call carried.
+    /// Why the vmm kept for coming machine `id` refused it as one this
+    /// worker can never run, when it did.
+    async fn never_runs_here(&self, id: &MachineId) -> Option<String> {
+        let ahead = self
+            .receiving
+            .lock()
+            .await
+            .get(id)
+            .map(|receiving| Arc::clone(&receiving.prepared))?;
+        match &ahead.borrow().said {
+            Some(Prepared::Never(why)) => Some(why.clone()),
+            _ => None,
+        }
+    }
+
     async fn take_pages(
         self: &Arc<Self>,
         first: crate::proto::PageChunk,
@@ -12244,7 +12280,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 tracing::info!(%id, "the machine is taken and started: {why}");
                 None
             }
-            (Some(Prepared::Failed(why)), _) => {
+            (Some(Prepared::Failed(why) | Prepared::Never(why)), _) => {
                 tracing::info!(%id, "the machine is taken and started by another vmm: {why}");
                 // The vmm built ahead may still map its regions: no other
                 // takes the machine until it is gone.
@@ -14117,6 +14153,20 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         };
         let rounds = match rounds {
             Ok(rounds) => rounds,
+            // The worker it moves to refused the rounds as of a machine it
+            // can never run (its vmm refused it ahead): called off as at the
+            // expect, and that worker not asked again in this run of it.
+            Err(ref error)
+                if let Some(straight::NeverThere(never)) =
+                    error.downcast_ref::<straight::NeverThere>() =>
+            {
+                let never = never.clone();
+                self.never_runs_on(to, &never);
+                let why = format!("{to} can never run the machine: {never}");
+                tracing::warn!(%id, %to, "the move is called off before the machine is held still: {why}");
+                self.stay(id, wanted, to, &why, None).await;
+                return Ok(());
+            }
             Err(why) => {
                 let why = format!("{why:#}");
                 tracing::warn!(%id, %to, "the move is called off: {why}");
