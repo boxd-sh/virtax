@@ -68,6 +68,7 @@ async fn two_small_frozen_layers_of_a_running_disk_are_merged_taken_by_the_recor
     assert_eq!(
         into,
         crate::work::disk_merges::into_of(
+            &"worker-0".into(),
             &VolumeName::from("m.root"),
             &[LayerName::from("m.root.a"), LayerName::from("m.root.b")]
         )
@@ -197,7 +198,7 @@ fn the_merge() -> (String, Vec<String>, String) {
     (
         String::from("m.root"),
         run.iter().map(|layer| layer.0.clone()).collect(),
-        crate::work::disk_merges::into_of(&VolumeName::from("m.root"), &run).0,
+        crate::work::disk_merges::into_of(&"worker-0".into(), &VolumeName::from("m.root"), &run).0,
     )
 }
 
@@ -441,9 +442,11 @@ async fn a_reader_with_no_volume_here_that_names_the_merge_lets_the_run_go() {
 }
 
 /// A merge the record refuses is given up by an OrderForget of its layer,
-/// its loan ended, and its disk merged again at a later pass.
+/// its loan ended, and its disk left for MERGE_AGAIN, as after a failure: a
+/// refusal that stands (a namer pinned elsewhere) is not a loan and a
+/// refusal at every pass.
 #[tokio::test]
-async fn a_merge_the_record_refuses_is_forgotten_and_the_disk_merged_again() {
+async fn a_merge_the_record_refuses_is_forgotten_and_its_disk_left_a_while() {
     let bench = Bench::prepared(Silences::default(), |_, local, here| {
         local.at_rules(virtax_cluster::rules::SEVENTEENTH);
         let mut here = here.lock().unwrap();
@@ -456,10 +459,12 @@ async fn a_merge_the_record_refuses_is_forgotten_and_the_disk_merged_again() {
     bench.local.change(two_small_frozen).unwrap();
     let (_, _, into) = the_merge();
     eventually("the refused merge is forgotten", || forgets(&bench, &into)).await;
-    eventually("and the disk merged again", || {
-        bench.here.lock().unwrap().merged.len() >= 2
-    })
-    .await;
+    tokio::time::sleep(crate::work::TICK + Duration::from_secs(1)).await;
+    assert_eq!(
+        bench.here.lock().unwrap().merged.len(),
+        1,
+        "not merged again at once"
+    );
     assert!(
         bench.local.state().volumes[&VolumeName::from("m.root")].frozen
             == [LayerName::from("m.root.a"), LayerName::from("m.root.b")],

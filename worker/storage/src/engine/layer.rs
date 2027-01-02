@@ -931,6 +931,13 @@ impl Layer {
         }
     }
 
+    /// What letting go of the local copies down to `droppable_to` would
+    /// free now.
+    pub fn droppable_bytes(&self) -> u64 {
+        self.droppable_to()
+            .map_or(0, |to| self.store.bytes_below(to))
+    }
+
     /// Lets go of the local copies below `to` (see `droppable_to`) while no
     /// read is in the layer, and answers the files to delete, which the
     /// caller deletes after this, with no lock held.
