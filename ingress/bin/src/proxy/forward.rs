@@ -126,52 +126,78 @@ impl Forwarding {
         }
     }
 
+    /// Where a request for the machine goes, and what it holds to there: its
+    /// machine reached, and the connection's host still its own at that
+    /// moment. What refuses it is its answer.
+    async fn toward_machine(
+        &self,
+        standing: &Standing,
+        wakes: &Wakes,
+        headers: &HeaderMap,
+        uri: &Uri,
+    ) -> Result<(String, Option<Watch>, Sent), Refusal> {
+        let current = match standing.now() {
+            Ok(current) => current,
+            Err(lost) => {
+                tracing::debug!(reason = %lost, "a request came as its connection ended");
+                return Err(Refusal::Gone(Gone::Nowhere));
+            }
+        };
+        let asking = match asked(headers, uri) {
+            Asked::Differ => return Err(Refusal::Gone(Gone::TwoNames)),
+            Asked::Malformed => return Err(Refusal::Malformed),
+            Asked::NotAName => return Err(Refusal::Gone(Gone::AnotherName)),
+            Asked::Name(None) => None,
+            Asked::Name(Some(asking)) => match self.ours(&current, &asking.name) {
+                true => Some(asking),
+                false => return Err(Refusal::Gone(Gone::AnotherName)),
+            },
+        };
+        // A request for another name than the connection's, one its
+        // host's wildcard covers, holds to that name, its stream once
+        // upgraded and its response's body alike: they end once that
+        // name is no longer this host's, or no longer lets the caller
+        // in, as the connection does for its own; an upgraded stream
+        // ends too once the host is pointed elsewhere.
+        let holding = match &asking {
+            Some(asking) if asking.name != self.name => Standing::new(
+                self.learned.clone(),
+                asking.name.clone(),
+                self.caller,
+                current.host(),
+            ),
+            _ => standing.clone(),
+        };
+        let at = match wakes.reach(&self.learned, current.host()).await {
+            Ok(at) => at,
+            Err(unreachable) => return Err(Refusal::Gone(Gone::from(&unreachable))),
+        };
+        // The view asked once more between the wait and the request, whichever of
+        // its waiters was woken first: a request whose host holds no longer once its
+        // machine runs is passed to none (public 3354).
+        let holds = Holds::Target(current.host().to.clone());
+        if let Err(lost) = holding.still(&holds) {
+            tracing::debug!(reason = %lost, "a request's host went while its machine woke");
+            return Err(Refusal::Gone(Gone::Nowhere));
+        }
+        Ok((
+            at.to_string(),
+            Some(Watch::Host(holding, holds)),
+            Sent::Machine(asking),
+        ))
+    }
+
     async fn pass(&self, mut request: Request<Incoming>) -> Response<Body> {
         let upgrading = upgrading(&request);
         let (at, held, sent) = match &self.to {
             Upstream::Machine { standing, wakes } => {
-                let current = match standing.now() {
-                    Ok(current) => current,
-                    Err(lost) => {
-                        tracing::debug!(reason = %lost, "a request came as its connection ended");
-                        return unanswered(Gone::Nowhere);
-                    }
-                };
-                let asking = match asked(request.headers(), request.uri()) {
-                    Asked::Differ => return unanswered(Gone::TwoNames),
-                    Asked::Malformed => return malformed_request(),
-                    Asked::NotAName => return unanswered(Gone::AnotherName),
-                    Asked::Name(None) => None,
-                    Asked::Name(Some(asking)) => match self.ours(&current, &asking.name) {
-                        true => Some(asking),
-                        false => return unanswered(Gone::AnotherName),
-                    },
-                };
-                // A request for another name than the connection's, one its
-                // host's wildcard covers, holds to that name, its stream once
-                // upgraded and its response's body alike: they end once that
-                // name is no longer this host's, or no longer lets the caller
-                // in, as the connection does for its own; an upgraded stream
-                // ends too once the host is pointed elsewhere.
-                let holding = match &asking {
-                    Some(asking) if asking.name != self.name => Standing::new(
-                        self.learned.clone(),
-                        asking.name.clone(),
-                        self.caller,
-                        current.host(),
-                    ),
-                    _ => standing.clone(),
-                };
-                match wakes.reach(&self.learned, current.host()).await {
-                    Ok(at) => (
-                        at.to_string(),
-                        Some(Watch::Host(
-                            holding,
-                            Holds::Target(current.host().to.clone()),
-                        )),
-                        Sent::Machine(asking),
-                    ),
-                    Err(unreachable) => return unanswered(Gone::from(&unreachable)),
+                match self
+                    .toward_machine(standing, wakes, request.headers(), request.uri())
+                    .await
+                {
+                    Ok(toward) => toward,
+                    Err(Refusal::Gone(gone)) => return unanswered(gone),
+                    Err(Refusal::Malformed) => return malformed_request(),
                 }
             }
             // The console is asked for by its own name only, checked as a
@@ -644,6 +670,13 @@ async fn carried<O, M>(
     drop(admitted);
 }
 
+/// Why a request for the machine is refused before it is passed on.
+#[derive(Debug, Clone, Copy)]
+enum Refusal {
+    Gone(Gone),
+    Malformed,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Gone {
     Stopped,
@@ -754,3 +787,5 @@ fn vouched_browser(
 
 #[cfg(test)]
 mod carried_tests;
+#[cfg(test)]
+mod while_waking_tests;

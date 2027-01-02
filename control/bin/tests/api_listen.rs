@@ -24,7 +24,7 @@ async fn the_api_answers_at_api_listen_as_at_listen_and_stops_with_the_node() {
         let directory = tempfile::tempdir().unwrap();
         let address = loopback();
         let [_, b, c, d] = address.octets();
-        let api = Ipv4Addr::new(127, b, c, if d == 254 { 253 } else { d + 1 });
+        let api = Ipv4Addr::new(127, b, c, if d >= 254 { d - 1 } else { d + 1 });
         let api_listen = SocketAddr::new(api.into(), 8400);
         let config = directory.path().join("control.toml");
         std::fs::write(

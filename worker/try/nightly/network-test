@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Tests of the network stage's certificate part, with stand-ins for vx and for the control host: a certificate
+issued is a check passed; one not issued while the authority answers is the product's failure; one not issued
+while the authority's directory or newNonce answers a 5xx or nothing makes the stage one that could not run its
+host path (BROKEN), with no failed check of the certificate. No staging is reached."""
+import importlib.machinery
+import importlib.util
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+loader = importlib.machinery.SourceFileLoader("network_stage", str(HERE / "network"))
+network = importlib.util.module_from_spec(importlib.util.spec_from_loader("network_stage", loader))
+loader.exec_module(network)
+import nightly  # noqa: E402
+
+failed = []
+
+
+def expect(what, held, detail=""):
+    print(f"{'ok' if held else 'FAILED'}: {what}" + ("" if held else f": {detail}"))
+    if not held:
+        failed.append(what)
+
+
+class Stage:
+    """The stage's part the certificate uses, with vx answered from WAIT (ok, said) and the issuer's directory."""
+
+    run = "run-1"
+    label = "virtax.test=nightly-run-1"
+
+    def __init__(self, wait, directory="https://acme.example/directory"):
+        self.wait, self.directory = wait, directory
+        self.checks, self.figures, self.kept, self.said, self.asked = [], {}, [], [], []
+
+    def vx(self, *args, timeout=120, as_json=True):
+        self.asked.append(args[:2])
+        if args[:2] == ("certificate", "issue"):
+            return True, {"id": "crt_1"}, 0.1
+        if args[:2] == ("certificate", "wait"):
+            return self.wait[0], self.wait[1], 0.1
+        if args[:2] == ("issuer", "get"):
+            return True, ({"kind": "acme", "directory": self.directory} if self.directory else {"kind": "ca"}), 0.1
+        return False, "unknown", 0.1
+
+    def check(self, name, ok, detail=""):
+        self.checks.append((name, ok, detail))
+
+    def figure(self, name, value, unit, better):
+        self.figures[name] = value
+
+    def keep(self, kind, ident):
+        self.kept.append((kind, ident))
+
+    def left(self):
+        return 1200
+
+    def say(self, words):
+        self.said.append(words)
+
+
+def answering(line):
+    """A stand-in for the control host that answers AUTHORITY with LINE."""
+    def ssh(host, command, timeout=60):
+        assert "newNonce" in command and "acme.example" in command, command
+        return 0, line, ""
+    return ssh
+
+
+FAILED_WAIT = (False, "error: the certificate was not issued state: failed why: the authority could not be reached: "
+                      "missing data: error response from newNonce resource")
+
+expect("directory and newNonce answering is no outage", network.authority_down("directory 200 nonce 200") is None)
+expect("a HEAD on newNonce answered 405 is no outage either", network.authority_down("directory 200 nonce 405\n") is None)
+expect("newNonce answering 504 is said", network.authority_down("directory 200 nonce 504") == "its newNonce answered 504")
+expect("a directory answering 503 is said, and its newNonce not found",
+       network.authority_down("directory 503 nonce 000") == "its directory answered 503; its newNonce answered nothing")
+expect("nothing said is an outage too", network.authority_down("") is not None)
+
+stage = Stage((True, "issued"))
+nightly.ssh = answering("directory 200 nonce 200")
+got = network.certificate(stage)
+expect("issued: the check passes", stage.checks == [("a certificate for the host is issued", True,
+                                                     f"{got[0]} (crt_1)")], stage.checks)
+expect("issued: its id given, no outage", got[1:] == ("crt_1", None), got)
+expect("issued: the authority is not asked", ("issuer", "get") not in stage.asked, stage.asked)
+
+stage = Stage(FAILED_WAIT)
+nightly.ssh = answering("directory 200 nonce 504")
+got = network.certificate(stage)
+expect("not issued, newNonce at 504: no failed check of the certificate", not any(not ok for _, ok, _ in stage.checks),
+       stage.checks)
+expect("and the outage given, with the authority's address and the cluster's words",
+       got[1] is None and got[2] and "newNonce answered 504" in got[2] and "acme.example" in got[2]
+       and "could not be reached" in got[2], got)
+
+stage = Stage(FAILED_WAIT)
+nightly.ssh = answering("directory 200 nonce 200")
+got = network.certificate(stage)
+expect("not issued while the authority answers: the product's failure",
+       [(name, ok) for name, ok, _ in stage.checks] == [("a certificate for the host is issued", False)], stage.checks)
+expect("and no outage given", got[1:] == (None, None), got)
+
+stage = Stage(FAILED_WAIT, directory=None)
+got = network.certificate(stage)
+expect("an issuer that is no ACME authority is judged as before",
+       [(name, ok) for name, ok, _ in stage.checks] == [("a certificate for the host is issued", False)], stage.checks)
+
+stage = Stage(FAILED_WAIT)
+nightly.ssh = lambda host, command, timeout=60: (255, "", "ssh: connect to host ctl-0 port 22: Connection timed out")
+got = network.certificate(stage)
+expect("the control host not reached: said as nothing answered, not as the product's failure",
+       got[2] is not None and not stage.checks, (got, stage.checks))
+
+print("PASS" if not failed else "FAIL")
+sys.exit(1 if failed else 0)

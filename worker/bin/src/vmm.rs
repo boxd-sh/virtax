@@ -217,6 +217,53 @@ pub struct Program {
     pub program: PathBuf,
     pub blocks: PathBuf,
     pub assets: Option<PathBuf>,
+    /// What this host's KVM carries and gives a machine, in the vmm's words
+    /// ([`carried_here`]): each vmm started is told it, in a word of its own
+    /// environment that a vmm of another build ignores ([`HOST`]), and none
+    /// learns it in a start or a hold. None: each learns it itself.
+    pub carried: Option<String>,
+}
+
+/// The environment word each vmm is told this host's facts in.
+pub const HOST: &str = "VIRTAX_VMM_HOST";
+
+/// How long the vmm is given to say what this host's KVM carries.
+const CARRIED_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What this host's KVM carries and gives a machine, asked once of the vmm
+/// `program` (`--carried-here`: it makes machines of its own, some 30 ms
+/// each), so that no vmm started here makes one in a start or a hold. None,
+/// said, when it cannot say all of it (it ends with an error then): each vmm
+/// then learns it itself.
+pub async fn carried_here(program: &Path) -> Option<String> {
+    let asked = tokio::process::Command::new(program)
+        .arg("--carried-here")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let said = match tokio::time::timeout(CARRIED_WITHIN, asked).await {
+        Ok(Ok(output)) if output.status.success() => String::from_utf8(output.stdout).ok(),
+        Ok(Ok(output)) => {
+            tracing::warn!(status = %output.status, "the vmm cannot say what this host carries of a machine's state: each vmm learns it at its first start");
+            None
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "the vmm cannot say what this host carries of a machine's state: each vmm learns it at its first start");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(within = ?CARRIED_WITHIN, "the vmm did not say what this host carries of a machine's state in time: each vmm learns it at its first start");
+            None
+        }
+    }?;
+    let words = said.trim();
+    (!words.is_empty() && !words.contains(['\n', '\r'])).then(|| {
+        tracing::info!(
+            carried = words,
+            "what this host carries of a machine's state is told each vmm"
+        );
+        words.to_owned()
+    })
 }
 
 impl Processes for Program {
@@ -256,6 +303,7 @@ impl Processes for Program {
                     .iter()
                     .flat_map(|assets| [std::ffi::OsStr::new("--assets"), assets.as_os_str()]),
             )
+            .envs(self.carried.iter().map(|carried| (HOST, carried)))
             .env(
                 "VIRTAX_LOG",
                 std::env::var("VIRTAX_LOG").unwrap_or_else(|_| "info".into()),
@@ -715,6 +763,7 @@ mod tests {
             program: PathBuf::from("/nonexistent/virtax-vmm"),
             blocks: PathBuf::from("/nonexistent/blocks"),
             assets: None,
+            carried: None,
         }
     }
 
@@ -783,6 +832,72 @@ mod tests {
         program
     }
 
+    /// What the vmm says its host carries, asked once, is told each vmm
+    /// the worker starts; a vmm that cannot say leaves each to learn it.
+    #[tokio::test]
+    async fn each_vmm_is_told_what_its_host_carries_as_the_vmm_said_it_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().expect("a directory");
+        let program = directory.path().join("virtax-vmm");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nif [ \"$1\" = --carried-here ]; then echo carried=shadow-stacks,indirect-branches msrs=10,1b vmx=none; exit 0; fi\necho \"$@ host=$VIRTAX_VMM_HOST\" > \"$2.args\"\n",
+        )
+        .expect("the stand-in");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("its mode");
+        let carried = carried_here(&program).await;
+        assert_eq!(
+            carried.as_deref(),
+            Some("carried=shadow-stacks,indirect-branches msrs=10,1b vmx=none")
+        );
+        let socket = directory.path().join("vmm.told.sock");
+        Program {
+            program,
+            blocks: directory.path().join("blocks.sock"),
+            assets: None,
+            carried,
+        }
+        .spawn(&socket)
+        .expect("the vmm starts");
+        let args = directory.path().join("vmm.told.sock.args");
+        let began = std::time::Instant::now();
+        while !args.exists() {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "the stand-in ran"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let said = std::fs::read_to_string(&args).expect("its arguments");
+        assert!(
+            said.trim_end()
+                .ends_with("host=carried=shadow-stacks,indirect-branches msrs=10,1b vmx=none")
+                && !said.contains("--carried"),
+            "{said}"
+        );
+        assert_eq!(
+            carried_here(Path::new("/bin/false")).await,
+            None,
+            "a vmm that cannot say"
+        );
+        // A vmm that learned nothing ends with an error: nothing is told.
+        let failing = directory.path().join("virtax-vmm-failing");
+        std::fs::write(
+            &failing,
+            "#!/bin/sh\necho carried=nothing msrs=none vmx=none\nexit 1\n",
+        )
+        .expect("the stand-in");
+        std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755))
+            .expect("its mode");
+        assert_eq!(
+            carried_here(&failing).await,
+            None,
+            "a vmm that learned nothing"
+        );
+    }
+
     /// The log of a vmm this worker starts is read and written by its
     /// owner alone, the worker's: it carries what the vmm and its machine
     /// said.
@@ -795,6 +910,7 @@ mod tests {
             program: PathBuf::from("/bin/true"),
             blocks: PathBuf::from("/nonexistent/blocks"),
             assets: None,
+            carried: None,
         };
         program.spawn(&socket).expect("started");
         let mode = std::fs::metadata(log_of(&socket))
@@ -820,6 +936,7 @@ mod tests {
             program: PathBuf::from("/bin/true"),
             blocks: PathBuf::from("/nonexistent/blocks"),
             assets: None,
+            carried: None,
         };
         program.spawn(&socket).expect("started");
         let mode = std::fs::metadata(log_of(&socket))
@@ -845,6 +962,7 @@ mod tests {
             program: takes_no_connection(vmms.path()),
             blocks: PathBuf::from("/nonexistent/blocks"),
             assets: None,
+            carried: None,
         };
         program.spawn(&socket).expect("started");
         let started = Instant::now();
