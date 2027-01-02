@@ -539,7 +539,7 @@ pub(super) async fn hand_over_shaped(
                     }
                     _ => {}
                 }
-                let _ = asking.answer.send(answer);
+                let _ = asking.answer.send(answer.map_err(Into::into));
             }
         })
     };

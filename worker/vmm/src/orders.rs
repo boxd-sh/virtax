@@ -1541,6 +1541,19 @@ impl vmm_server::Vmm for Orders {
         .await
     }
 
+    async fn shows(
+        &self,
+        request: Request<proto::ShowsRequest>,
+    ) -> Result<Response<proto::ShowsAnswer>, Status> {
+        let shown = request.into_inner().shown;
+        if !shown.is_empty() {
+            tokio::task::spawn_blocking(move || shows_here(&shown))
+                .await
+                .map_err(|error| Status::internal(format!("an order failed: {error}")))??;
+        }
+        Ok(Response::new(proto::ShowsAnswer {}))
+    }
+
     async fn prepare(
         &self,
         request: Request<proto::PrepareRequest>,

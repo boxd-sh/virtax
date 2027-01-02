@@ -125,6 +125,10 @@ pub struct Pages {
 pub enum NotHeld {
     Refused(String),
     Stalled(String),
+    /// This worker can never run the machine (its vmm refused it ahead):
+    /// said as at an expect, and as a refusal, not as a stall, so that a
+    /// worker of an older build calls its move off too, not asks again.
+    Never(String),
 }
 
 /// A moved machine runs here: microseconds from the call to it running, and
@@ -135,10 +139,32 @@ pub struct Ran {
     pub ran_ago_us: Option<u64>,
 }
 
+/// Why a call of another worker's was not done, as its answer says it.
+#[derive(Debug)]
+pub enum Refused {
+    /// Refused, in words.
+    Said(String),
+    /// This worker can never run `machine`, with why: answered as an
+    /// expect's CannotRunHere, which every worker a machine moves from reads.
+    CannotRun { machine: String, why: String },
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self::Said(why)
+    }
+}
+
+/// This worker can never run the machine an expect is of, with why: its vmm
+/// said this host cannot show it what it is shown.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NeverRunsHere(pub String);
+
 #[derive(Debug)]
 pub struct Asking {
     pub asked: Asked,
-    pub answer: oneshot::Sender<Result<(), String>>,
+    pub answer: oneshot::Sender<Result<(), Refused>>,
     pub since: std::time::Instant,
 }
 
@@ -266,6 +292,20 @@ fn cannot_run_here(machine: &str, why: String) -> Status {
     virtax_program::failure(
         tonic::Code::Unavailable,
         "the machine cannot be run on this worker",
+        CANNOT_RUN_HERE,
+        &wire::CannotRunHere {
+            machine: machine.to_owned(),
+            why,
+        },
+    )
+}
+
+/// A round's pages refused as of a machine this worker can never run: the
+/// refusal an expect gives, with a code no worker takes for a stall.
+fn never_held(machine: &str, why: String) -> Status {
+    virtax_program::failure(
+        tonic::Code::FailedPrecondition,
+        format!("the machine cannot be run on this worker: {why}"),
         CANNOT_RUN_HERE,
         &wire::CannotRunHere {
             machine: machine.to_owned(),
@@ -482,7 +522,13 @@ impl Peers {
         answered
             .await
             .map_err(|_| Status::unavailable("this worker stopped before it answered"))?
-            .map_err(Status::failed_precondition)
+            .map_err(|refused| match refused {
+                Refused::Said(why) => Status::failed_precondition(why),
+                Refused::CannotRun { machine, why } => {
+                    tracing::warn!(%machine, "a coming machine is refused: {why}");
+                    cannot_run_here(&machine, why)
+                }
+            })
     }
 }
 
@@ -597,6 +643,7 @@ impl Workers for Peers {
             .map_err(|not| match not {
                 NotHeld::Refused(why) => Status::failed_precondition(why),
                 NotHeld::Stalled(why) => Status::unavailable(why),
+                NotHeld::Never(why) => never_held(&machine, why),
             })?;
         Ok(Response::new(wire::PagesHeld {
             machine,
@@ -813,6 +860,45 @@ pub fn connections_of(connections: &wire::Connections) -> virtax_network::Connec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An expect refused because this worker's vmm says it can never run the
+    /// machine is answered as every refusal of an expect for that has been
+    /// (`cannot_run_here`, Unavailable, CannotRunHere in its details): what a
+    /// worker of an older build reads at its expect, where it calls the move
+    /// off before any round and does not ask again (not a worker that does
+    /// not answer yet).
+    #[tokio::test]
+    async fn an_expect_this_worker_can_never_take_is_refused_as_every_worker_reads_it() {
+        let (peers, mut asked) = peers();
+        tokio::spawn(async move {
+            let asking = asked.recv().await.expect("the expect is asked of the work");
+            let _ = asking.answer.send(Err(Refused::CannotRun {
+                machine: String::from("mch-a"),
+                why: String::from(
+                    "its processors lack what the machine's processors were shown: x",
+                ),
+            }));
+        });
+        let refused = peers
+            .expect(Request::new(wire::ExpectRequest {
+                machine: String::from("mch-a"),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("refused");
+        let before = cannot_run_here(
+            "mch-a",
+            String::from("its processors lack what the machine's processors were shown: x"),
+        );
+        assert_eq!(
+            (refused.code(), refused.message(), refused.details()),
+            (before.code(), before.message(), before.details())
+        );
+        assert_eq!(
+            crate::work::cannot_run_there(&refused).as_deref(),
+            Some("its processors lack what the machine's processors were shown: x")
+        );
+    }
 
     async fn asked_for(peers: &Peers, seen: &str) -> Result<Vec<wire::AssetsChunk>, Status> {
         use tokio_stream::StreamExt;
