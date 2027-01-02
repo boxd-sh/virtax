@@ -918,6 +918,9 @@ struct Asked {
     moving: bool,
     /// End.
     end: bool,
+    /// The machine is ended by force next: its session is cut, as a vmm's
+    /// is, not ended as for a save.
+    by_force: bool,
 }
 
 /// A read back: the worker it was read from, and each slot that did not
@@ -997,7 +1000,11 @@ impl Writing {
                             // a move, or gone. The device stops as a vmm's
                             // does, every request answered.
                             let (side, number, session) = open.take().expect("open");
-                            guest.disconnect(session);
+                            let by_force = std::mem::take(&mut asked.lock().unwrap().by_force);
+                            match by_force {
+                                true => guest.cut(session),
+                                false => guest.disconnect(session),
+                            }
                             sides[side].starts.rings.lock().unwrap().remove(&machine);
                             detach(&runtime, &sides[side], &volume, number);
                             ended = Some(std::time::Instant::now());
@@ -1086,6 +1093,12 @@ impl Writing {
     /// Writes nothing more, or writes again, as `paused`.
     fn pause(&self, paused: bool) {
         self.asked.lock().unwrap().paused = paused;
+    }
+
+    /// Has the guest's next session end as a vmm's does when its machine is
+    /// ended by force: cut, nothing drained, what is in flight lost.
+    fn ends_by_force(&self) {
+        self.asked.lock().unwrap().by_force = true;
     }
 
     /// Has the guest write at [`WRITES_PER_SECOND_MOVING`] while `moving`.

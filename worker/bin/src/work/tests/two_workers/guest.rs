@@ -192,6 +192,21 @@ impl Guest {
         session.frontend.get_vring_base(0).expect("the base");
     }
 
+    /// Ends `session` as a vmm ended by force does, its process gone: nothing
+    /// drained and no base asked, since the storage server may have let the
+    /// disk go already. What was in flight is lost, its slots free again;
+    /// the next session's ring goes on past it. A slot a lost write was
+    /// handed for may hold an older write after.
+    pub(in crate::work::tests) fn cut(&mut self, session: Session) {
+        drop(session);
+        let lost = std::mem::take(&mut self.in_flight);
+        self.free.extend(lost.into_keys());
+        self.used = self.available;
+        self.memory
+            .write_obj(self.available, GuestAddress(USED + 2))
+            .expect("written");
+    }
+
     fn descriptor(&self, index: u16, at: u64, len: u32, flags: u16, next: u16) {
         let base = TABLE + u64::from(index) * 16;
         let memory = &self.memory;

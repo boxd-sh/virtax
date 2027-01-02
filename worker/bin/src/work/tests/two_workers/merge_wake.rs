@@ -601,6 +601,9 @@ async fn a_worker_started_again_while_a_stops_let_go_waits_for_a_merge_lets_a_st
         writing.until_written(LEG / 4).await,
     );
     writing.moving(true);
+    // Ended by force, grace 0: its vmm is ended before the disk is let go,
+    // so the guest's session is cut as that vmm's is, nothing drained.
+    writing.ends_by_force();
     bench
         .propose(cluster::change::Change::StopMachine(cluster::StopMachine {
             machine: machine.as_str().into(),
