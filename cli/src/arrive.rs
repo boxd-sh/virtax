@@ -121,8 +121,10 @@ impl Arrived {
         Json::from(answer)
     }
 
-    pub fn phase_view(&self) -> View {
-        View::Text(format!("The machine {} is {}.", self.0.id, self.0.phase))
+    /// The phase the wait was for, reached: the read's own phase on any arrival but a stop's ended by the event that
+    /// the machine stopped, whose read may already be started again.
+    pub fn phase_view(&self, reached: Phase) -> View {
+        View::Text(format!("The machine {} is {reached}.", self.0.id))
     }
 
     pub fn on_view(&self) -> View {
@@ -167,6 +169,8 @@ enum Next {
     /// What was asked of it was called off: which of its operations, and
     /// the failure that says so.
     CalledOff(Doing, Failure),
+    /// It reached this phase.
+    Reached(Phase),
 }
 
 /// Whether a read shows the move to `to` landed: the machine on `to` and no longer arriving there, so that the move
@@ -180,14 +184,14 @@ fn landed(machine: &Machine, to: &NodeName) -> bool {
 /// The one predicate of a waited move from `from` to `to`, the same as the SDKs', judged on each read in this order:
 /// landed (`Ok`), whatever is asked of the machine afterwards; a call-off the cluster recorded, counted only while the
 /// machine is not on `to` and only once a read is known to be at or past this move (`Seen`), before which it may be
-/// the move's before it; undone, on `from` with nothing under way, nothing arriving and no call-off, as a bring-back
-/// leaves it on a cluster below rules 9, which records none, and only once the switch was seen (a read with it on `to`,
-/// or the event that it moved to `to`), since a read from a node behind the move's agreement shows the
-/// very same record from before the move; on a third worker with nothing under way and nothing arriving (`Ok`): moved
-/// on, or placed again, before a read saw it land, and the wait says where it is now, with no error; otherwise
-/// `None`, read again. The SDKs end a wait as overtaken when the machine is meanwhile wanted other than running or
-/// paused; vx has no such ending and reads on. Known and left so: a move that lands and a second that lands it back
-/// on `from` before any read saw the first reads as undone, since the switch was seen.
+/// the move's before it; overtaken, once someone has meanwhile asked for it to be other than running or paused;
+/// undone, on `from` with nothing under way, nothing arriving and no call-off, as a bring-back leaves it on a cluster
+/// below rules 9, which records none, and only once the switch was seen (a read with it on `to`, or the event that it
+/// moved to `to`), since a read from a node behind the move's agreement shows the very same record from before the
+/// move; on a third worker with nothing under way and nothing arriving: moved on, or placed again, before a read saw
+/// it land, overtaken as well; otherwise `None`, read again. Known and left so, as the SDKs leave it: a move that
+/// lands and a second that lands it back on `from` before any read saw the first reads as undone, since the switch
+/// was seen.
 fn moved(
     machine: &Machine,
     from: Option<&NodeName>,
@@ -208,12 +212,15 @@ fn moved(
             off.why.clone(),
         )));
     }
+    if !matches!(machine.wanted, Phase::Running | Phase::Paused) {
+        return Some(Err(overtaken(machine, "move")));
+    }
     if machine.moving.is_some() || machine.arriving.is_some() {
         return None;
     }
     match machine.on.as_ref() {
         Some(on) if Some(on) == from => seen.switched.then(|| Err(undone(machine.id.as_str(), on))),
-        Some(on) if on != to => Some(Ok(())),
+        Some(on) if on != to => Some(Err(overtaken(machine, "move"))),
         _ => None,
     }
 }
@@ -267,6 +274,29 @@ fn called_off_as(machine: &str, doing: Doing, why: String) -> Failure {
         .detail("why", why)
 }
 
+/// The phase an event says a machine reached, as the SDK names it.
+fn reached(phase: virtax_machine::proto::Phase) -> Phase {
+    use virtax_machine::proto::Phase as Wire;
+    match phase {
+        Wire::Stopped => Phase::Stopped,
+        Wire::Running => Phase::Running,
+        Wire::Paused => Phase::Paused,
+        Wire::Hibernated => Phase::Hibernated,
+    }
+}
+
+/// A wait that ends because someone asked for something else of the machine while it waited, as the SDKs' waits end as
+/// overtaken: what the wait was for, and what the machine is wanted as now.
+fn overtaken(machine: &Machine, doing: &str) -> Failure {
+    Failure::new(
+        Class::Conflict,
+        "something else was asked of the machine meanwhile",
+    )
+    .detail("machine", machine.id.as_str())
+    .detail("doing", doing)
+    .detail("wanted", machine.wanted.as_str())
+}
+
 fn about(what: &What, machine: &str) -> bool {
     match what {
         What::MachineCreated(one) => one.machine == machine,
@@ -295,7 +325,18 @@ impl Following {
     /// said at the switch, while the worker it came from can still bring it back, so it only has the machine read
     /// again: a move brought back ends in its call-off, never as landed. A drain or another move that takes it on
     /// from there does not undo a move that landed, and its own call-off is not this move's.
-    pub async fn until(mut self, out: Out, doing: &str, until: Until) -> Result<Arrived, Failure> {
+    ///
+    /// It ends too once someone has meanwhile asked for something else of the machine, as the SDKs' waits do: the
+    /// machine wanted otherwise than `until`, judged after a call-off and before the phase, as they judge it; `asked`
+    /// names what the wait was for in that failure. A stop is not overtaken by what is asked after it has stopped the
+    /// machine: an event that the machine reached stopped ends a stop's wait as arrived.
+    pub async fn until(
+        mut self,
+        out: Out,
+        doing: &str,
+        until: Until,
+        asked: &str,
+    ) -> Result<Arrived, Failure> {
         out.status(Status::Doing, doing);
         let mut said: Option<String> = None;
         let mut seen = Seen::default();
@@ -318,6 +359,17 @@ impl Following {
                     && until.called_off_by(off.doing)
                 {
                     return Err(called_off_as(&self.machine, off.doing, off.why.clone()));
+                }
+                // Overtaken as the SDKs judge it: a phase wanted otherwise, or a move whose answer named no
+                // worker with the machine wanted other than running or paused.
+                let otherwise = match &until {
+                    Until::Phase(phase) => machine.wanted != *phase,
+                    Until::Moved { .. } => {
+                        !matches!(machine.wanted, Phase::Running | Phase::Paused)
+                    }
+                };
+                if otherwise {
+                    return Err(overtaken(&machine, asked));
                 }
                 if arrived(&machine, &until) {
                     return Ok(Arrived(machine));
@@ -344,6 +396,12 @@ impl Following {
                     return Err(off);
                 }
                 (Next::CalledOff(..), _) => seen.current = true,
+                // The machine stopped: what is asked after that does not overtake the stop.
+                // What is answered is a read of its own, the machine as it is now, never one record mixed from two.
+                (Next::Reached(Phase::Stopped), Until::Phase(Phase::Stopped)) => {
+                    let now = self.client.machines().get(self.machine.as_str()).await?;
+                    return Ok(Arrived(now));
+                }
                 _ => {}
             }
         }
@@ -376,6 +434,9 @@ impl Following {
                 }
                 Some(What::MachineMoved(moved)) if moved.machine == self.machine => {
                     return Next::Moved(moved.to.clone());
+                }
+                Some(What::MachinePhase(phase)) if phase.machine == self.machine => {
+                    return Next::Reached(reached(phase.to()));
                 }
                 Some(what) if about(what, &self.machine) => return Next::About,
                 _ => {}

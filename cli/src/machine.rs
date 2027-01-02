@@ -575,7 +575,13 @@ impl Create {
         };
         let saying = format!("Creating machine {}", made.id);
         let until = arrive::Until::Phase(virtax::Phase::Running);
-        match interruptible(following.of(made.id.as_str()).until(out, &saying, until)).await {
+        match interruptible(
+            following
+                .of(made.id.as_str())
+                .until(out, &saying, until, "create"),
+        )
+        .await
+        {
             Some(arrived) => {
                 let running = arrived?.0;
                 placed_answer(cx, &running, machine_item(&running))
@@ -806,28 +812,34 @@ async fn lifecycle(lifecycle: Lifecycle, id: Lifecycled, cx: &mut Cx) -> Ran {
         false => None,
     };
     let machine = client.machine(id.machine);
-    let (doing, asked) = match lifecycle {
-        Lifecycle::Start => ("Starting", machine.start()),
-        Lifecycle::Pause => ("Pausing", machine.pause()),
-        Lifecycle::Resume => ("Resuming", machine.resume()),
-        Lifecycle::Hibernate => ("Hibernating", machine.hibernate()),
-        Lifecycle::Wake => ("Waking", machine.wake()),
+    let (doing, what, asked) = match lifecycle {
+        Lifecycle::Start => ("Starting", "start", machine.start()),
+        Lifecycle::Pause => ("Pausing", "pause", machine.pause()),
+        Lifecycle::Resume => ("Resuming", "resume", machine.resume()),
+        Lifecycle::Hibernate => ("Hibernating", "hibernate", machine.hibernate()),
+        Lifecycle::Wake => ("Waking", "wake", machine.wake()),
     };
     let wanted = asked.await?;
     match following {
-        Some(following) => waited(cx, following, doing, &wanted).await,
+        Some(following) => waited(cx, following, doing, what, &wanted).await,
         None => wanted_answer(cx, doing, &wanted),
     }
 }
 
-async fn waited(cx: &mut Cx, following: arrive::Following, doing: &str, wanted: &Wanted) -> Ran {
+async fn waited(
+    cx: &mut Cx,
+    following: arrive::Following,
+    doing: &str,
+    what: &str,
+    wanted: &Wanted,
+) -> Ran {
     let out = cx.out;
     let saying = format!("{doing} machine {}", wanted.machine);
     let until = arrive::Until::Phase(wanted.wanted);
-    match interruptible(following.until(out, &saying, until)).await {
+    match interruptible(following.until(out, &saying, until, what)).await {
         Some(arrived) => {
             let arrived = arrived?;
-            out.answer(arrived.json(), arrived.phase_view());
+            out.answer(arrived.json(), arrived.phase_view(wanted.wanted));
             Ok(0)
         }
         None => Ok(INTERRUPTED),
@@ -866,7 +878,7 @@ impl Stop {
         }
         let wanted = stop.await?;
         match following {
-            Some(following) => waited(cx, following, "Stopping", &wanted).await,
+            Some(following) => waited(cx, following, "Stopping", "stop", &wanted).await,
             None => wanted_answer(cx, "Stopping", &wanted),
         }
     }
@@ -959,7 +971,7 @@ impl Move {
             from: machine.moving.as_ref().and(machine.on.clone()),
             to: machine.moving.clone(),
         };
-        match interruptible(following.until(out, &saying, until)).await {
+        match interruptible(following.until(out, &saying, until, "move")).await {
             Some(arrived) => {
                 let arrived = arrived?;
                 out.answer(arrived.json(), arrived.on_view());

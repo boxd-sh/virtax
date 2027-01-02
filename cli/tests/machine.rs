@@ -200,7 +200,15 @@ fn waited_for(machine: &str) -> Option<Placed> {
             None,
             None,
         ),
-        ("m-off", _) => (
+        // Wanted hibernated until the hibernation is called off, which sets it back to running and records the
+        // call-off in the same change, as control does.
+        ("m-off", false) => (
+            model::Phase::Running,
+            model::Phase::Hibernated,
+            Some("worker-1"),
+            None,
+        ),
+        ("m-off", true) => (
             model::Phase::Running,
             model::Phase::Running,
             Some("worker-1"),
@@ -259,6 +267,11 @@ fn waited_for(machine: &str) -> Option<Placed> {
         on: on.map(str::to_owned),
         moving: moving.map(str::to_owned),
         waiting: (machine == "m-sleep" && !arrived).then(|| "its memory to be put away".to_owned()),
+        called_off: (machine == "m-off" && arrived).then(|| virtax_cluster_proto::LastCalledOff {
+            doing: virtax_cluster_proto::Doing::Hibernation.into(),
+            why: "the pool has no room for its memory".to_owned(),
+            at: None,
+        }),
         ..placed()
     })
 }
