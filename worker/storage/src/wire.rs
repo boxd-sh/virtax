@@ -413,11 +413,16 @@ pub fn told(told: &Told) -> crate::Told {
             }),
             Told::Waiting {
                 pool,
+                placeless,
                 disk,
                 free,
                 reserve,
             } => crate::told::Told::Waiting(crate::TellWaiting {
                 volumes: pool
+                    .iter()
+                    .map(|volume| volume.as_str().to_owned())
+                    .collect(),
+                placeless: placeless
                     .iter()
                     .map(|volume| volume.as_str().to_owned())
                     .collect(),

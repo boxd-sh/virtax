@@ -180,7 +180,7 @@ pub struct Engine {
     /// What the last look at the worker's room gave a live layer that does
     /// not write: whether the pool is short, and how many segments with no
     /// place it may begin. None while the worker does not say its room.
-    last_look: Mutex<Option<(bool, u64)>>,
+    last_look: Mutex<Option<(bool, u64, bool)>>,
     /// The places granted to a held live layer that hold no header of it, by
     /// volume: given back once it is resumed, as the worker it came from may
     /// still write them until then.
@@ -495,8 +495,21 @@ impl Engine {
         // that a write after a quiet while does not wait for a look.
         let room = free.saturating_sub(kept + band);
         let idle_share = u64::from(room > writing + idle);
+        // A loan is a grant that may take what is kept for what is new,
+        // to the last free place: with nothing kept, or nothing free, the
+        // pool lends nothing.
+        let lends = kept > 0 && free > 0;
         if let Ok(mut look) = self.last_look.lock() {
-            *look = Some((short, idle_share));
+            *look = Some((short, idle_share, lends));
+        }
+        for layer in &layers {
+            if layer
+                .pool_lends
+                .swap(lends, std::sync::atomic::Ordering::AcqRel)
+                != lends
+            {
+                layer.trace(|| format!("the pool lends: {lends}"));
+            }
         }
         // With any room above the band each writer may begin at least one:
         // what that takes past the room is at most a segment a writer, which
@@ -591,6 +604,20 @@ impl Engine {
             .collect();
         waiting.sort();
         waiting
+    }
+
+    /// Of `waiting`, the volumes whose live layer is at a pool that lends
+    /// nothing: their writes wait for the place of the segment they begin.
+    pub fn placeless_volumes(&self, waiting: &[VolumeName]) -> Vec<VolumeName> {
+        waiting
+            .iter()
+            .filter(|volume| {
+                self.disk(volume)
+                    .and_then(|disk| disk.chain().live.clone())
+                    .is_some_and(|live| !live.pool_lends())
+            })
+            .cloned()
+            .collect()
     }
 
     /// The volumes warm here, in order; none answered from a poisoned lock.
@@ -1335,9 +1362,12 @@ impl Engine {
         {
             return;
         }
-        let Some((short, share)) = self.last_look.lock().ok().and_then(|look| *look) else {
+        let Some((short, share, lends)) = self.last_look.lock().ok().and_then(|look| *look) else {
             return;
         };
+        layer
+            .pool_lends
+            .store(lends, std::sync::atomic::Ordering::Release);
         layer
             .may_begin
             .store(share, std::sync::atomic::Ordering::Release);

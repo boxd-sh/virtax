@@ -97,6 +97,7 @@ async fn a_disk_that_waits_for_the_workers_own_disk_says_so_before_init_and_stop
             disk: vec!["dsk_mch_short_here".into()],
             free: 13258 << 20,
             reserve: 20 << 30,
+            placeless: Vec::new(),
         },
     )
     .await;
@@ -148,6 +149,7 @@ fn a_worker_of_the_build_before_reads_the_pool_alone_from_the_new_telling() {
         disk: vec!["dsk_here".into()],
         free: 13258 << 20,
         reserve: 20 << 30,
+        placeless: vec!["dsk_pool".into()],
     };
     assert_eq!(
         TellWaitingBefore::decode(new.encode_to_vec().as_slice()).unwrap(),
@@ -196,6 +198,52 @@ async fn a_disk_that_waits_for_room_in_the_pool_says_what_is_free_for_its_worker
     assert_eq!(
         reason(&id, Source::PoolRoom).as_deref(),
         Some("its disk waits for room in the pool to be freed")
+    );
+    tell(&cluster, wire::TellWaiting::default()).await;
+    assert_eq!(reason(&id, Source::PoolRoom), None);
+}
+
+/// A disk whose write waits for the place of the segment it begins, at a
+/// pool that lends nothing, says so in those words, whatever the pool has
+/// free; once it waits for room as before, it says the pool's room; and a
+/// worker of the build before reads it as a disk that waits for the pool.
+#[tokio::test]
+async fn a_disk_that_waits_for_a_place_at_a_pool_that_lends_nothing_says_so_plainly() {
+    let directory = tempfile::tempdir().unwrap();
+    let id = MachineId::from("mch_placeless");
+    let cluster = worker(&["mch_placeless"], &directory);
+    let segment = cluster.state().segment;
+    cluster.say_pool_room(Some(((3 << 30) / segment, (16 << 30) / segment)));
+    let placeless = wire::TellWaiting {
+        volumes: vec!["dsk_mch_placeless".into()],
+        placeless: vec!["dsk_mch_placeless".into()],
+        ..Default::default()
+    };
+    tell(&cluster, placeless.clone()).await;
+    assert_eq!(
+        reason(&id, Source::PoolRoom).as_deref(),
+        Some("its disk waits for the place of the segment it begins: the pool lends nothing")
+    );
+    tell(
+        &cluster,
+        wire::TellWaiting {
+            placeless: Vec::new(),
+            ..placeless.clone()
+        },
+    )
+    .await;
+    assert_eq!(
+        reason(&id, Source::PoolRoom),
+        Some(String::from(
+            "its disk waits for room in the pool, which has 3 GiB free for the worker w-1, under the 16 GiB it keeps for new disks, points and memory"
+        ))
+    );
+    assert_eq!(
+        TellWaitingBefore::decode(placeless.encode_to_vec().as_slice()).unwrap(),
+        TellWaitingBefore {
+            volumes: vec!["dsk_mch_placeless".into()],
+        },
+        "the build before hears a disk that waits for the pool"
     );
     tell(&cluster, wire::TellWaiting::default()).await;
     assert_eq!(reason(&id, Source::PoolRoom), None);

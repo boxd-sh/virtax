@@ -283,6 +283,9 @@ struct Run {
 
 impl Run {
     fn new(seed: u64, size: u64, known: Vec<Known>) -> Self {
+        // The reserve production keeps (the test record's default): a pool
+        // that comes short here lends, as production's does; the rule at a
+        // pool that lends nothing is short_pool's to test.
         let place = Place::new(24 * size, SEGMENT, 2 * MIB);
         place
             .record

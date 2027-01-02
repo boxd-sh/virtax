@@ -263,15 +263,19 @@ async fn tell_waiting(
     // less is not told again. So for the pool's room while a disk waits for
     // it: told again as its free or kept moves by a tenth of a GiB, so that
     // the machine's words say the pool as it is now, not as its wait began.
-    let mut told = (Vec::new(), None, None);
+    let mut told = (Vec::new(), None, None, Vec::new());
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
             () = tokio::time::sleep(WAITING_EVERY) => {}
         }
         let looked = engine.clone();
-        let Ok(pool) =
-            tokio::task::spawn_blocking(move || looked.waiting_volumes(WAITING_LONG)).await
+        let Ok((pool, placeless)) = tokio::task::spawn_blocking(move || {
+            let pool = looked.waiting_volumes(WAITING_LONG);
+            let placeless = looked.placeless_volumes(&pool);
+            (pool, placeless)
+        })
+        .await
         else {
             return;
         };
@@ -296,6 +300,7 @@ async fn tell_waiting(
                 )
             }),
             pool_room,
+            placeless,
         );
         if seen != told {
             let (disk, free, reserve) = here.map_or((Vec::new(), 0, 0), |here| {
@@ -310,6 +315,7 @@ async fn tell_waiting(
             });
             link.tell(engine::Told::Waiting {
                 pool: seen.0.clone(),
+                placeless: seen.3.clone(),
                 disk,
                 free,
                 reserve,

@@ -15,6 +15,13 @@ const RESERVE_ONCE_ROOM_CAME: usize = 4;
 /// test that stops can hang the suite.
 const WATCHED: Duration = Duration::from_secs(300);
 
+/// The pool of `place` keeps nothing for what is new, as no production
+/// pool does: it lends nothing, and the rule that a layer there begins no
+/// segment before it holds its place is what is tested.
+fn keeps_nothing(place: &Place) {
+    place.record.state.lock().expect("record").kept = 0;
+}
+
 /// A pool of `segments` whose worker keeps KEPT for what is new.
 fn short_place(segments: u64) -> Place {
     let place = Place::new(segments * SEGMENT, SEGMENT, 2 * MIB);
@@ -6063,6 +6070,7 @@ fn small_writes_waiting_together_for_room_read_back_as_the_newest_answered() {
 fn a_pool_full_of_what_was_written_over_comes_free_by_itself() {
     let segment = virtax_storage::engine::SEGMENT;
     let place = Place::new(24 * segment, segment, virtax_storage::engine::CHUNK);
+    keeps_nothing(&place);
     let size = 16 * segment;
     place
         .record
@@ -6104,13 +6112,656 @@ fn a_pool_full_of_what_was_written_over_comes_free_by_itself() {
             std::mem::forget(disk);
             std::mem::forget(engine);
             panic!(
-                "the writes go on: none for 30 s after {seen}, the pool's free {free}: {stats:?}"
+                "the writes go on: none for 180 s after {seen}, the pool's free {free}: {stats:?}"
             );
         }
         thread::sleep(Duration::from_millis(20));
     }
     writer.join().expect("the writer");
     eprintln!("written over: {seen} writes of 1 MiB in 20 s");
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// As [`a_pool_full_of_what_was_written_over_comes_free_by_itself`], with
+/// the layer's checkpoint made to lag its push, as a loaded host makes it
+/// now and then: what the newest checkpoint reaches and the map no longer
+/// does is held until a newer checkpoint, and the layer takes no new log
+/// segment while the room left would not carry that checkpoint past it. Let
+/// go, the checkpoint comes, what it held comes free, and the writes go on.
+#[test]
+fn writes_go_on_once_a_checkpoint_that_lagged_its_push_comes() {
+    let segment = virtax_storage::engine::SEGMENT;
+    let place = Place::new(24 * segment, segment, virtax_storage::engine::CHUNK);
+    keeps_nothing(&place);
+    let size = 16 * segment;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let done = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let disk = Arc::clone(&disk);
+        let done = Arc::clone(&done);
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || {
+            let piece = pattern(15, MIB as usize);
+            let mut at = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                disk.write((at * MIB) % size, &piece).expect("a write");
+                at += 1;
+                done.store(at, Ordering::Release);
+            }
+        })
+    };
+    // A first checkpoint, then none: the layer's checkpoint lags its push
+    // by as much as it writes from here on.
+    let since = Instant::now();
+    while stats(&engine, "v-0").checkpoint == 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "a first checkpoint"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    engine.hold_checkpoints(true);
+    // Until the writes wait: nothing written for two seconds.
+    let since = Instant::now();
+    loop {
+        let before = done.load(Ordering::Acquire);
+        thread::sleep(Duration::from_secs(2));
+        if done.load(Ordering::Acquire) == before {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(120),
+            "the writes come to wait for the checkpoint held back"
+        );
+    }
+    let waited = done.load(Ordering::Acquire);
+    engine.hold_checkpoints(false);
+    let since = Instant::now();
+    while done.load(Ordering::Acquire) == waited {
+        if since.elapsed() >= Duration::from_secs(60) {
+            let free = free(&place);
+            let stats = stats(&engine, "v-0");
+            let traced = engine.traced(&LayerName::from("v-0"));
+            eprintln!("its last decisions about room:\n{}", traced.join("\n"));
+            // Left as they are: the writer still waits in them.
+            std::mem::forget(disk);
+            std::mem::forget(engine);
+            panic!(
+                "the writes go on once the checkpoint that lagged comes: none for 60 s after {waited}, the pool's free {free}: {stats:?}"
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    stop.store(true, Ordering::Release);
+    writer.join().expect("the writer");
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// As [`writes_go_on_once_a_checkpoint_that_lagged_its_push_comes`], with a
+/// look at the room late as well, so that the layer begins the segment its
+/// log goes on into before it knows the pool has no place for it: at a pool
+/// that keeps nothing to lend, what the newest checkpoint holds must still
+/// come free, and the writes go on.
+#[test]
+fn writes_go_on_at_a_pool_with_nothing_to_lend_after_a_late_look_and_a_lagging_checkpoint() {
+    let segment = virtax_storage::engine::SEGMENT;
+    let place = Place::new(24 * segment, segment, virtax_storage::engine::CHUNK);
+    keeps_nothing(&place);
+    let size = 16 * segment;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let done = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let disk = Arc::clone(&disk);
+        let done = Arc::clone(&done);
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || {
+            let piece = pattern(16, MIB as usize);
+            let mut at = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                disk.write((at * MIB) % size, &piece).expect("a write");
+                at += 1;
+                done.store(at, Ordering::Release);
+            }
+        })
+    };
+    let since = Instant::now();
+    while stats(&engine, "v-0").checkpoint == 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "a first checkpoint"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    engine.hold_checkpoints(true);
+    engine.hold_looks(true);
+    let since = Instant::now();
+    loop {
+        let before = done.load(Ordering::Acquire);
+        thread::sleep(Duration::from_secs(2));
+        if done.load(Ordering::Acquire) == before {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(120),
+            "the writes come to wait for the checkpoint held back"
+        );
+    }
+    let waited = done.load(Ordering::Acquire);
+    let held = stats(&engine, "v-0");
+    eprintln!("held back: free {}, {held:?}", free(&place));
+    engine.hold_looks(false);
+    engine.hold_checkpoints(false);
+    let since = Instant::now();
+    while done.load(Ordering::Acquire) == waited {
+        if since.elapsed() >= Duration::from_secs(60) {
+            let free = free(&place);
+            let stats = stats(&engine, "v-0");
+            let traced = engine.traced(&LayerName::from("v-0"));
+            eprintln!("its last decisions about room:\n{}", traced.join("\n"));
+            std::mem::forget(disk);
+            std::mem::forget(engine);
+            panic!(
+                "the writes go on once a late look and a lagging checkpoint are let go: none for 60 s after {waited}, the pool's free {free}: {stats:?}"
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    stop.store(true, Ordering::Release);
+    writer.join().expect("the writer");
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// The race of a pool with nothing to lend: the layer's checkpoint lags
+/// its push, its log reaches the end of a segment while its grant is on its
+/// way, and the last free places go elsewhere (to new disks) before the
+/// grant is answered, so it is refused. The log holds the place of a
+/// segment before it begins it, so what it wrote all has a place: the push
+/// passes it, the checkpoint comes once let go, what it pinned comes free,
+/// and the writes go on though no room came back from outside.
+#[test]
+fn a_disk_whose_grant_a_pool_refuses_at_a_segment_s_end_writes_again_once_its_checkpoint_comes() {
+    let segment = virtax_storage::engine::SEGMENT;
+    let place = Place::new(24 * segment, segment, virtax_storage::engine::CHUNK);
+    keeps_nothing(&place);
+    let size = 16 * segment;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let done = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let disk = Arc::clone(&disk);
+        let done = Arc::clone(&done);
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || {
+            let piece = pattern(17, MIB as usize);
+            let mut at = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                disk.write((at * MIB) % size, &piece).expect("a write");
+                at += 1;
+                done.store(at, Ordering::Release);
+            }
+        })
+    };
+    let since = Instant::now();
+    while stats(&engine, "v-0").checkpoint == 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "a first checkpoint"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    engine.hold_checkpoints(true);
+    // Free still above what the layer's band keeps: the log goes on into
+    // its next segment as a pool with room lets it.
+    let since = Instant::now();
+    while free(&place) > 4 {
+        assert!(since.elapsed() < Duration::from_secs(120), "the pool fills");
+        thread::sleep(Duration::from_millis(5));
+    }
+    place.record.state.lock().expect("record").grants_held = true;
+    let stalled = |what: &str| {
+        let since = Instant::now();
+        loop {
+            let before = done.load(Ordering::Acquire);
+            thread::sleep(Duration::from_secs(2));
+            if done.load(Ordering::Acquire) == before {
+                return;
+            }
+            assert!(since.elapsed() < Duration::from_secs(120), "{what}");
+        }
+    };
+    stalled("the writes come to wait for the grant held");
+    // The last free places go to new disks meanwhile: nothing to lend.
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for at in state
+            .segments
+            .iter_mut()
+            .filter(|segment| segment.usage == Use::Free)
+        {
+            at.usage = Use::Held {
+                by: NodeName::from("worker-9"),
+                layer: AnyLayer::Disk(LayerName::from("new-disk")),
+            };
+        }
+        state.grants_held = false;
+    }
+    stalled("the grant refused, the writes still wait");
+    let waited = done.load(Ordering::Acquire);
+    let held = stats(&engine, "v-0");
+    eprintln!("refused: free {}, {held:?}", free(&place));
+    // Why main never writes again here: its tail is a segment begun with no
+    // place, which no checkpoint after can pass. Here the tail holds its
+    // place before it is begun.
+    assert_eq!(
+        held.unplaced, 0,
+        "the tail holds its place: no segment begun with none, which no checkpoint after could pass: {held:?}"
+    );
+    engine.hold_checkpoints(false);
+    let since = Instant::now();
+    while done.load(Ordering::Acquire) == waited {
+        if since.elapsed() >= Duration::from_secs(60) {
+            let free = free(&place);
+            let stats = stats(&engine, "v-0");
+            let traced = engine.traced(&LayerName::from("v-0"));
+            eprintln!("its last decisions about room:\n{}", traced.join("\n"));
+            std::mem::forget(disk);
+            std::mem::forget(engine);
+            panic!(
+                "the writes go on once the checkpoint comes, with nothing lent: none for 60 s after {waited}, the pool's free {free}: {stats:?}"
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        stats(&engine, "v-0").checkpoint > held.checkpoint,
+        "a checkpoint comes after the refusal: {held:?}"
+    );
+    stop.store(true, Ordering::Release);
+    writer.join().expect("the writer");
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// A writer at `place`'s volume `v` on worker-0, writing 1 MiB over and
+/// over within `size`, each write into `model`: the engine, the disk, how
+/// many writes ended, the stop, and the writer to join for the model.
+#[allow(clippy::type_complexity)]
+fn written_over(
+    place: &Place,
+    size: u64,
+    seed: u64,
+) -> (
+    Arc<Engine>,
+    Arc<Disk>,
+    Arc<AtomicU64>,
+    Arc<AtomicBool>,
+    thread::JoinHandle<Model>,
+) {
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let done = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (disk, done, stop) = (Arc::clone(&disk), Arc::clone(&done), Arc::clone(&stop));
+        thread::spawn(move || {
+            let mut model = Model::new(size);
+            let mut at = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                model.write(&disk, (at * MIB) % size, &pattern(seed + at, MIB as usize));
+                at += 1;
+                done.store(at, Ordering::Release);
+            }
+            model
+        })
+    };
+    (engine, disk, done, stop, writer)
+}
+
+/// Whether `done` goes on within `within`.
+fn goes_on(done: &AtomicU64, within: Duration) -> bool {
+    let before = done.load(Ordering::Acquire);
+    let since = Instant::now();
+    while since.elapsed() < within {
+        if done.load(Ordering::Acquire) > before {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+/// A layer whose pool comes to lend nothing while it writes (its reserve
+/// used up), and to lend again: its writes go on through both, the log
+/// begins no segment with no place while nothing is lent, and the disk reads
+/// as written.
+#[test]
+fn a_layer_writes_on_as_its_pool_comes_to_lend_nothing_and_to_lend_again() {
+    let segment = virtax_storage::engine::SEGMENT;
+    let place = Place::new(64 * segment, segment, virtax_storage::engine::CHUNK);
+    place.record.state.lock().expect("record").kept = 8;
+    let (engine, disk, done, stop, writer) = written_over(&place, 16 * segment, 21);
+    assert!(goes_on(&done, Duration::from_secs(30)), "it writes");
+    place.record.state.lock().expect("record").kept = 0;
+    let since = Instant::now();
+    while !engine
+        .traced(&LayerName::from("v-0"))
+        .iter()
+        .any(|line| line.contains("the pool lends: false"))
+    {
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "a look says the pool lends nothing"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    for _ in 0..20 {
+        assert!(
+            goes_on(&done, Duration::from_secs(30)),
+            "it writes on, lending nothing"
+        );
+        assert_eq!(
+            stats(&engine, "v-0").unplaced,
+            0,
+            "no segment begun with no place"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    place.record.state.lock().expect("record").kept = 8;
+    let since = Instant::now();
+    while !engine
+        .traced(&LayerName::from("v-0"))
+        .iter()
+        .any(|line| line.contains("the pool lends: true"))
+    {
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "a look says the pool lends again"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        goes_on(&done, Duration::from_secs(30)),
+        "it writes on, lending again"
+    );
+    stop.store(true, Ordering::Release);
+    let model = writer.join().expect("the writer");
+    model.check(&disk);
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// A worker whose cluster answers no grant, at a pool that lends nothing:
+/// its machine's writes go on into the place taken ahead and then wait
+/// for the next place, beginning no segment without one; once grants are
+/// answered again they go on.
+#[test]
+fn at_a_pool_that_lends_nothing_writes_wait_for_a_place_while_grants_go_unanswered() {
+    let segment = virtax_storage::engine::SEGMENT;
+    let place = Place::new(64 * segment, segment, virtax_storage::engine::CHUNK);
+    keeps_nothing(&place);
+    let (engine, disk, done, stop, writer) = written_over(&place, 16 * segment, 31);
+    assert!(goes_on(&done, Duration::from_secs(30)), "it writes");
+    place.record.state.lock().expect("record").grants_held = true;
+    // Into what it holds, then no further.
+    let since = Instant::now();
+    while goes_on(&done, Duration::from_secs(2)) {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "the writes come to wait for a place while grants go unanswered"
+        );
+    }
+    let now = stats(&engine, "v-0");
+    assert_eq!(now.unplaced, 0, "no segment begun with no place: {now:?}");
+    assert!(now.waiters > 0, "a write waits: {now:?}");
+    let waiting = engine.waiting_volumes(Duration::from_secs(1));
+    assert_eq!(
+        engine.placeless_volumes(&waiting),
+        vec![VolumeName::from("v")],
+        "told as a disk that waits for a place, of those that wait: {waiting:?}"
+    );
+    place.record.state.lock().expect("record").grants_held = false;
+    assert!(
+        goes_on(&done, Duration::from_secs(30)),
+        "the writes go on once grants are answered"
+    );
+    stop.store(true, Ordering::Release);
+    let model = writer.join().expect("the writer");
+    model.check(&disk);
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// A place taken ahead at a pool that lends nothing, past what the log then
+/// reaches, when the layer is frozen: given back as it is made whole, never
+/// named its own nor held for as long as it lives.
+#[test]
+fn a_place_taken_ahead_past_a_frozen_layer_s_end_is_given_back() {
+    let segment = virtax_storage::engine::SEGMENT;
+    let place = Place::new(64 * segment, segment, virtax_storage::engine::CHUNK);
+    keeps_nothing(&place);
+    let (engine, disk, done, stop, writer) = written_over(&place, 16 * segment, 43);
+    let name = LayerName::from("v-0");
+    let since = Instant::now();
+    let ahead = loop {
+        let end = stats(&engine, "v-0").end;
+        let past: Vec<(PoolName, u64)> = engine
+            .log_places(&name)
+            .into_iter()
+            .filter(|(ordinal, _, _)| u64::from(*ordinal) * segment >= end)
+            .map(|(_, pool, at)| (pool, at))
+            .collect();
+        if !past.is_empty() {
+            stop.store(true, Ordering::Release);
+            break past;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "a place taken ahead past the log's end"
+        );
+        thread::sleep(Duration::from_millis(1));
+    };
+    let model = writer.join().expect("the writer");
+    assert!(done.load(Ordering::Acquire) > 0);
+    // The writer may have reached into the place since: frozen at what it
+    // wrote, only a place still past the end is given back.
+    let end = stats(&engine, "v-0").end;
+    let still: Vec<(PoolName, u64)> = engine
+        .log_places(&name)
+        .into_iter()
+        .filter(|(ordinal, _, _)| u64::from(*ordinal) * segment >= end)
+        .map(|(_, pool, at)| (pool, at))
+        .collect();
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("a freeze");
+    settle(&engine);
+    model.check(&disk);
+    let end = stats(&engine, "v-0").end;
+    let past: Vec<u32> = engine
+        .log_places(&name)
+        .into_iter()
+        .map(|(ordinal, _, _)| ordinal)
+        .filter(|ordinal| u64::from(*ordinal) * segment >= end)
+        .collect();
+    assert!(
+        past.is_empty(),
+        "no place of the log past its end: {past:?}"
+    );
+    // Each place still past the end at the freeze is told given back: it
+    // may be granted again after, the frozen layer's map or checkpoint among
+    // what it is granted to, but never held as a place of its log.
+    let given: Vec<(PoolName, u64)> = place
+        .record
+        .told()
+        .into_iter()
+        .filter_map(|told| match told {
+            Told::GivenBack {
+                layer: AnyLayer::Disk(of),
+                segments,
+            } if of == name => Some(segments),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    for at in &still {
+        assert!(
+            given.contains(at),
+            "the place {at:?} taken ahead past the end is given back: {given:?}"
+        );
+    }
+    assert!(
+        !ahead.is_empty() && !still.is_empty(),
+        "a place taken ahead, still past the end at the freeze: {ahead:?}, {still:?}"
+    );
+    drop(disk);
+    let _ = engine.stop();
+}
+
+/// A place taken ahead at a pool that lends nothing, with nothing written
+/// into it, when the storage server stops: started again, the layer takes
+/// it by its header as a segment of its log and carries on past it, and its
+/// checkpoints give it back as any segment passed; the record holds no place
+/// for the layer that the layer does not. Frozen then, the place is the
+/// frozen layer's own (kept, or granted to it again after it went back) or
+/// given back: nothing held for no one, nothing freed twice.
+#[test]
+fn a_place_taken_ahead_and_never_written_is_not_held_for_good_after_a_restart() {
+    let segment = virtax_storage::engine::SEGMENT;
+    let place = Place::new(64 * segment, segment, virtax_storage::engine::CHUNK);
+    keeps_nothing(&place);
+    let (engine, disk, done, stop, writer) = written_over(&place, 16 * segment, 41);
+    // Until a place is taken ahead of the log's end.
+    let since = Instant::now();
+    loop {
+        let ahead = engine
+            .traced(&LayerName::from("v-0"))
+            .iter()
+            .any(|line| line.contains("is taken ahead"));
+        if ahead {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "a place taken ahead"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    stop.store(true, Ordering::Release);
+    let model = writer.join().expect("the writer");
+    assert!(done.load(Ordering::Acquire) > 0);
+    let layer = LayerName::from("v-0");
+    let end = stats(&engine, "v-0").end;
+    let ahead: Vec<(PoolName, u64)> = engine
+        .log_places(&layer)
+        .into_iter()
+        .filter(|(ordinal, _, _)| u64::from(*ordinal) * segment >= end)
+        .map(|(_, pool, at)| (pool, at))
+        .collect();
+    assert!(!ahead.is_empty(), "a place past the log's end at the stop");
+    drop(disk);
+    let _ = engine.stop();
+    drop(engine);
+    let engine = place.worker("worker-0");
+    let disk = engine
+        .warm(&VolumeName::from("v"))
+        .expect("warm after the restart");
+    model.check(&disk);
+    settle(&engine);
+    let name = AnyLayer::Disk(LayerName::from("v-0"));
+    let since = Instant::now();
+    loop {
+        let now = stats(&engine, "v-0");
+        let holds =
+            engine.log_places(&LayerName::from("v-0")).len() as u64 + now.checkpoint_segments;
+        let recorded = place
+            .record
+            .state
+            .lock()
+            .expect("record")
+            .segments
+            .iter()
+            .filter(|segment| segment.layer() == Some(&name))
+            .count() as u64;
+        if recorded <= holds {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "the record holds {recorded} places for the layer, the layer {holds}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let held: Vec<(PoolName, u64)> = engine
+        .log_places(&layer)
+        .into_iter()
+        .map(|(_, pool, at)| (pool, at))
+        .collect();
+    // The reopened layer takes the place by its header as a segment of its
+    // log, and carries on past it (a live log opened again goes on at the
+    // next segment): it holds it, or its checkpoints have given it back, as
+    // any segment the log has passed, once.
+    let given_once = |at: &(PoolName, u64)| {
+        place
+            .record
+            .told()
+            .iter()
+            .filter(|told| matches!(told, Told::GivenBack { layer: AnyLayer::Disk(of), segments } if *of == layer && segments.contains(at)))
+            .count()
+    };
+    for at in &ahead {
+        assert!(
+            held.contains(at) || given_once(at) == 1,
+            "the reopened layer holds the place taken ahead, {at:?}, or gave it back once: {held:?}, given {}",
+            given_once(at)
+        );
+    }
+    // Frozen: each such place is the frozen layer's own, or given back once.
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("a freeze");
+    settle(&engine);
+    model.check(&disk);
+    let told = place.record.told();
+    let state = place.record.state.lock().expect("record");
+    for at in &ahead {
+        let given = told
+            .iter()
+            .filter(|told| matches!(told, Told::GivenBack { layer: AnyLayer::Disk(of), segments } if *of == layer && segments.contains(at)))
+            .count();
+        let usage = state
+            .segments
+            .iter()
+            .find(|segment| (segment.on.clone(), segment.at) == *at)
+            .map(|segment| segment.usage.clone());
+        let own = matches!(&usage, Some(Use::Sealed { layer: of } | Use::Held { layer: of, .. }) if *of == name);
+        // Given back at most once; and the frozen layer's own (kept, or
+        // granted to it again after it went back) or given back.
+        assert!(
+            given <= 1 && (own || given == 1),
+            "the place {at:?} is the frozen layer's own ({own}, {usage:?}) or given back, never twice ({given} times)"
+        );
+    }
+    drop(state);
     drop(disk);
     let _ = engine.stop();
 }
@@ -6352,4 +7003,43 @@ fn a_loan_one_of_whose_headers_the_pool_refuses_leaves_none_of_its_places_held()
         }
     }
     panic!("no loan of more than one segment met the refusal in ten attempts");
+}
+
+/// For the figure of a writer at a pool with room, before and after a
+/// change to how a live layer begins its segments: 2 GiB written over a
+/// 16-segment disk 1 MiB at a time, at a pool of 256 segments that keeps
+/// nothing (so lends nothing) and one that keeps a quarter; the rate and
+/// the longest single write, printed.
+#[test]
+#[ignore = "a figure, printed: run it alone"]
+fn a_writer_s_rate_and_longest_write_at_a_pool_with_room() {
+    for kept in [0usize, 64] {
+        let segment = virtax_storage::engine::SEGMENT;
+        let place = Place::new(256 * segment, segment, virtax_storage::engine::CHUNK);
+        place.record.state.lock().expect("record").kept = kept;
+        let size = 16 * segment;
+        place
+            .record
+            .put("v", size, &[], Some("v-0"), Some("worker-0"));
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        let piece = pattern(51, MIB as usize);
+        let writes = 2048u64;
+        let began = Instant::now();
+        let mut longest = Duration::ZERO;
+        for at in 0..writes {
+            let one = Instant::now();
+            disk.write((at * MIB) % size, &piece).expect("a write");
+            longest = longest.max(one.elapsed());
+        }
+        let took = began.elapsed();
+        eprintln!(
+            "FIGURE kept {kept}: {writes} MiB in {:.2} s = {:.0} MiB/s, longest write {:.1} ms",
+            took.as_secs_f64(),
+            writes as f64 / took.as_secs_f64(),
+            longest.as_secs_f64() * 1e3
+        );
+        drop(disk);
+        let _ = engine.stop();
+    }
 }

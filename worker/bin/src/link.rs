@@ -1678,6 +1678,7 @@ pub async fn heard_for_test<C: Cluster>(cluster: &C, heard: &Hearing, told: wire
 async fn told_waiting<C: Cluster>(cluster: &C, waiting: wire::TellWaiting) {
     use crate::waiting::{Source, over, says};
     let pool: BTreeSet<String> = waiting.volumes.into_iter().collect();
+    let placeless: BTreeSet<String> = waiting.placeless.into_iter().collect();
     let here: BTreeSet<String> = waiting.disk.into_iter().collect();
     let state = cluster.state();
     let pool_why = match cluster.no_piece() {
@@ -1703,9 +1704,15 @@ async fn told_waiting<C: Cluster>(cluster: &C, waiting: wire::TellWaiting) {
                 .iter()
                 .any(|disk| volumes.contains(&disk.volume.0))
         };
+        // A disk at a pool that lends nothing waits for a place, not for the
+        // pool's room: said so, whatever the pool has free.
+        let pool_why = match waits(&placeless) {
+            true => PLACELESS_SAYS,
+            false => pool_why.as_str(),
+        };
         for (source, volumes, why) in [
-            (Source::PoolRoom, &pool, &pool_why),
-            (Source::DiskRoom, &here, &here_why),
+            (Source::PoolRoom, &pool, pool_why),
+            (Source::DiskRoom, &here, here_why.as_str()),
         ] {
             match waits(volumes) {
                 true => says(id, source, why),
@@ -1714,6 +1721,11 @@ async fn told_waiting<C: Cluster>(cluster: &C, waiting: wire::TellWaiting) {
         }
     }
 }
+
+/// What a disk says whose write waits for the place of the segment it
+/// begins, at a pool that lends nothing.
+pub const PLACELESS_SAYS: &str =
+    "its disk waits for the place of the segment it begins: the pool lends nothing";
 
 /// What a disk waiting for room in the pool says: what the pool has free for
 /// this worker, and what it keeps for new disks, points and memory, as the

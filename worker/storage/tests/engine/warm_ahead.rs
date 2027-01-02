@@ -136,7 +136,9 @@ fn a_long_chain_is_read_ahead_a_chunk_at_a_time() {
 #[test]
 fn warms_at_once_never_read_ahead_more_than_the_engine_gives_leave_to() {
     const WARMS: usize = 6;
-    let place = Place::small();
+    // Six chains of 21 layers, each holding its segment: a pool that holds
+    // them above the reserve it keeps for what is new.
+    let place = Place::new(1024 * MIB, 4 * MIB, 2 * MIB);
     let engine = place.worker("worker-0");
     engine.read_ahead_at_most(8);
     let names: Vec<String> = (0..WARMS).map(|at| format!("d{at}")).collect();
