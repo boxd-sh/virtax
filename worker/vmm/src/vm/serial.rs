@@ -45,6 +45,11 @@ struct Shared {
     waiting: AtomicUsize,
     dropped: AtomicU64,
     machine: Mutex<Option<String>>,
+    /// The rule for lines a machine can cause at will, for what its readers
+    /// missed and for what was dropped: a guest writing fast to a slow
+    /// reader has each said ten times, then at most once a minute.
+    missed_said: Mutex<virtax_program::restarts::Restarts>,
+    dropped_said: Mutex<virtax_program::restarts::Restarts>,
 }
 
 /// What reads the machine's serial output.
@@ -63,6 +68,8 @@ pub fn output() -> (Output, Written) {
         waiting: AtomicUsize::new(0),
         dropped: AtomicU64::new(0),
         machine: Mutex::new(None),
+        missed_said: Mutex::default(),
+        dropped_said: Mutex::default(),
     });
     (
         Output {
@@ -122,13 +129,20 @@ impl Missed {
         if self.missed == 0 {
             return;
         }
+        // By the rule for lines a machine can cause at will (a guest writing
+        // fast to a slow reader): what is not said now is kept, and said
+        // with the next line that is.
+        self.said = Some(Instant::now());
+        let said = lock(&self.output.shared.missed_said).seen(Instant::now(), 1);
+        if said == virtax_program::restarts::Said::Nothing {
+            return;
+        }
         let (missed, machine) = (self.missed, self.output.machine());
         tracing::warn!(
             %machine,
             "a console reader fell behind and missed {missed} pieces of the machine's serial output, each of at most {CHUNK} bytes"
         );
         self.missed = 0;
-        self.said = Some(Instant::now());
     }
 }
 
@@ -190,15 +204,23 @@ impl Written {
     }
 
     fn say_dropped(&mut self) {
-        let dropped = self.shared.dropped.swap(0, Ordering::Relaxed);
-        if dropped > 0 {
-            let machine = lock(&self.shared.machine).clone().unwrap_or_default();
-            tracing::warn!(
-                %machine,
-                "{dropped} bytes of the machine's serial output were dropped: its reader fell behind"
-            );
-        }
         self.said = Instant::now();
+        if self.shared.dropped.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        // By the rule for lines a machine can cause at will: what is not
+        // said now stays counted, and is said with the next line that is.
+        if lock(&self.shared.dropped_said).seen(Instant::now(), 1)
+            == virtax_program::restarts::Said::Nothing
+        {
+            return;
+        }
+        let dropped = self.shared.dropped.swap(0, Ordering::Relaxed);
+        let machine = lock(&self.shared.machine).clone().unwrap_or_default();
+        tracing::warn!(
+            %machine,
+            "{dropped} bytes of the machine's serial output were dropped: its reader fell behind"
+        );
     }
 }
 
@@ -357,6 +379,42 @@ mod tests {
         byte_by_byte(&mut out, 10);
         assert_eq!(written.recv().await.map(|bytes| bytes.len()), Some(10));
         assert_eq!(written.shared.dropped.load(Ordering::Relaxed), 0);
+    }
+
+    /// What a reader missed, said again and again (a guest writing fast to
+    /// a slow reader for a day), is said ten times and then no more within
+    /// the minute; what was not said is kept, and said whole with the next.
+    #[test]
+    fn what_a_console_reader_missed_a_thousand_times_is_said_by_the_rule() {
+        let (output, _written) = output();
+        let mut missed = Missed::of(&output);
+        let mut said = 0;
+        for _ in 0..1000 {
+            missed.missed += 1;
+            missed.say();
+            if missed.missed == 0 {
+                said += 1;
+            }
+        }
+        assert_eq!(said, 10, "ten said, the rest kept within the minute");
+        assert_eq!(missed.missed, 990, "what was not said is kept");
+    }
+
+    /// What was dropped, said again and again, is said by the same rule and
+    /// stays counted until it is said.
+    #[test]
+    fn what_was_dropped_a_thousand_times_is_said_by_the_rule() {
+        let (_output, mut written) = output();
+        let mut said = 0;
+        for _ in 0..1000 {
+            written.shared.dropped.fetch_add(1, Ordering::Relaxed);
+            written.say_dropped();
+            if written.shared.dropped.load(Ordering::Relaxed) == 0 {
+                said += 1;
+            }
+        }
+        assert_eq!(said, 10);
+        assert_eq!(written.shared.dropped.load(Ordering::Relaxed), 990);
     }
 
     #[test]
