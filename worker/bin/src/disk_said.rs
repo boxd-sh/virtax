@@ -1,8 +1,7 @@
 //! What the worker that makes disks last said of why each waits, so that its
-//! words stand: words another worker put on one of its disks while the
-//! cluster held it dead are taken away once the cluster holds it alive, and
-//! its own put back, while what it said on its way to the cluster is let
-//! arrive.
+//! words stand: once the cluster holds it alive, what this program said is
+//! put back over other words, while what it said on its way to the cluster
+//! is let arrive.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -50,13 +49,11 @@ impl DiskSaid {
 
     /// What this worker puts back on `disk`, which the cluster holds as
     /// `held`: its own last words, when the cluster holds other words than
-    /// those or any of its own still on their way; none when it holds them.
-    /// Words it never said are taken away.
+    /// those or any of its own still on their way; none when it holds them,
+    /// or when this program said nothing of the disk.
     pub fn put_back(&self, disk: &VolumeName, held: Option<&String>) -> Option<Option<String>> {
         let mut said = self.lock();
-        let Some(known) = said.get_mut(disk) else {
-            return held.is_some().then_some(None);
-        };
+        let known = said.get_mut(disk)?;
         if known.why.as_ref() == held {
             known.passing.clear();
             return None;

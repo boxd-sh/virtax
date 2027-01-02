@@ -82,6 +82,24 @@ async fn a_disk_whose_maker_is_held_dead_names_it_until_it_is_back_and_is_then_m
     let mut bench = Bench::up(8, None).await;
     asked_for_while_the_maker_is_dead(&mut bench, "dsk-dead").await;
     health(&bench, "worker-0", cluster::Found::Alive).await;
+    // Taken back by the worker that said them, though the maker's program is
+    // not running yet to say anything of its own.
+    let taken_back = bench
+        .patient(async {
+            while waiting(&bench, "dsk-dead").is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    assert!(
+        taken_back.is_ok(),
+        "the dead words go once worker-0 is held alive: the disk says {:?}",
+        waiting(&bench, "dsk-dead")
+    );
+    assert!(
+        being_made(&bench, "dsk-dead"),
+        "the disk is not made meanwhile"
+    );
     bench.start_worker(0);
     made_with_no_words(&bench, "dsk-dead").await;
     bench.down().await;

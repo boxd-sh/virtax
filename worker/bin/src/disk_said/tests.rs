@@ -10,12 +10,12 @@ fn words(said: &str) -> Option<String> {
 }
 
 #[test]
-fn words_the_maker_never_said_are_taken_away_and_none_is_left_as_it_is() {
+fn words_this_program_never_said_are_left_as_they_are() {
     let said = DiskSaid::default();
     assert_eq!(said.put_back(&disk(), None), None);
     assert_eq!(
-        said.put_back(&disk(), words("another's").as_ref()),
-        Some(None)
+        said.put_back(&disk(), words("its own, from before").as_ref()),
+        None
     );
 }
 
@@ -46,9 +46,10 @@ fn another_s_words_over_the_maker_s_are_replaced_by_its_own() {
 fn a_disk_no_longer_made_here_is_forgotten() {
     let said = DiskSaid::default();
     said.said(&disk(), words("fetching"), None);
-    said.keep_only(std::iter::empty());
     assert_eq!(
-        said.put_back(&disk(), words("fetching").as_ref()),
-        Some(None)
+        said.put_back(&disk(), words("dead").as_ref()),
+        Some(words("fetching"))
     );
+    said.keep_only(std::iter::empty());
+    assert_eq!(said.put_back(&disk(), words("dead").as_ref()), None);
 }

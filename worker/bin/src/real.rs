@@ -1081,21 +1081,28 @@ impl Real {
             .filter(|member| virtax_cluster::state::is_worker(member))
             .take(1);
         let made_by = maker(first_worker);
-        let dead = dead_maker(agreed);
+        let teller = teller(agreed);
         state.alive_here = alive(agreed, &self.node.0);
-        state.disks_waiting = making
-            .keys()
-            .filter_map(|disk| {
-                let waiting = agreed
-                    .table::<virtax_cluster::state::Disks>()
-                    .get(&disk.0)?
-                    .waiting
-                    .clone()?;
-                Some((disk.clone(), waiting))
-            })
-            .collect();
-        state.maker_dead = match dead {
-            Some((maker, teller)) if teller == self.node.0 => making
+        // Read only where it is used: on the maker, which puts its own words
+        // back, and on the teller, which says and takes back the words said
+        // for a dead maker.
+        let here = Some(self.node.0.as_str());
+        state.disks_waiting = match made_by == here || teller.map(|(_, teller)| teller) == here {
+            true => making
+                .keys()
+                .filter_map(|disk| {
+                    let waiting = agreed
+                        .table::<virtax_cluster::state::Disks>()
+                        .get(&disk.0)?
+                        .waiting
+                        .clone()?;
+                    Some((disk.clone(), waiting))
+                })
+                .collect(),
+            false => BTreeMap::new(),
+        };
+        state.maker_dead = match teller {
+            Some((Some(maker), teller)) if Some(teller) == here => making
                 .keys()
                 .map(|disk| (disk.clone(), waits_for_dead(maker)))
                 .collect(),
@@ -1959,24 +1966,24 @@ fn maker<'a>(members: impl IntoIterator<Item = &'a cluster::Member>) -> Option<&
         .min()
 }
 
-/// The worker that makes the disks still to be made, when the record holds
-/// it dead, and the worker that says so on their disks: the one with the
-/// lowest name that the record holds alive. None while the maker is alive,
-/// or no worker is.
-fn dead_maker(agreed: &Agreed) -> Option<(&str, &str)> {
+/// The worker that says, on the disks being made, that their maker is one
+/// the record holds dead, and takes those words back once it is not: the
+/// worker with the lowest name the record holds alive, the maker aside. With
+/// it, the maker when the record holds it dead. None when no other worker is
+/// alive.
+fn teller(agreed: &Agreed) -> Option<(Option<&str>, &str)> {
     let mut workers = agreed
         .table::<virtax_cluster::state::Members>()
         .scan(..)
         .filter(|member| virtax_cluster::state::is_worker(member));
     let first = workers.next()?;
-    let maker = virtax_cluster::state::member_name(first)?;
-    if first.health() == cluster::Health::Alive {
-        return None;
-    }
+    let dead = (first.health() != cluster::Health::Alive)
+        .then(|| virtax_cluster::state::member_name(first))
+        .flatten();
     let teller = workers
         .find(|member| member.health() == cluster::Health::Alive)
         .and_then(virtax_cluster::state::member_name)?;
-    Some((maker, teller))
+    Some((dead, teller))
 }
 
 /// Whether the record holds the worker `node` alive.

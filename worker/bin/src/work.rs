@@ -7033,14 +7033,28 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     /// Says, on each disk being made whose maker the cluster holds dead,
     /// that it waits for that worker, once while it stays dead: on the
-    /// worker with the lowest name the cluster holds alive alone (the
-    /// state's `maker_dead`). Nothing is taken away here: the maker takes
-    /// these words away, with its own put back, once the cluster holds it
-    /// alive (`put_back_own_words`), or the worker the making passes to,
-    /// whose disks they then are.
+    /// worker with the lowest name the cluster holds alive, the maker aside
+    /// (the state's `maker_dead`). What it said is kept beside the disk, and
+    /// taken back once the maker is held alive again or the making has
+    /// passed to another: only where the cluster still holds those words,
+    /// never over words the maker said since. A worker that is neither the
+    /// teller nor the maker any more forgets them, the teller after it
+    /// taking them up.
     fn say_for_dead_maker(&mut self, state: &State) {
-        self.said_for_dead
-            .retain(|disk, said| state.maker_dead.get(disk) == Some(said));
+        let cluster = &self.shared.parts.cluster;
+        self.said_for_dead.retain(|disk, said| {
+            if state.maker_dead.get(disk) == Some(said) {
+                return true;
+            }
+            if state.disks_waiting.get(disk) == Some(said) {
+                tracing::info!(%disk, "a disk no longer waits for a dead maker: what was said for it is taken back");
+                cluster.register(Change::DiskWaiting {
+                    disk: disk.clone(),
+                    why: None,
+                });
+            }
+            false
+        });
         for (disk, why) in &state.maker_dead {
             if self.said_for_dead.contains_key(disk) {
                 continue;
@@ -7050,7 +7064,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 continue;
             }
             tracing::info!(%disk, why, "a disk waits for a worker the cluster holds dead");
-            self.shared.parts.cluster.register(Change::DiskWaiting {
+            cluster.register(Change::DiskWaiting {
                 disk: disk.clone(),
                 why: Some(why.clone()),
             });
@@ -7058,9 +7072,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 
     /// The maker's own words on its disks, once the cluster holds it alive:
-    /// put back where the cluster holds others (another worker's, said while
-    /// the cluster held this one dead, or left from before this program
-    /// started), and never over its own still on their way. While the
+    /// what this program said of a disk is put back where the cluster holds
+    /// other words (the teller's, landed after them, or taken back over
+    /// them), never over its own still on their way. Words of a disk this
+    /// program has said nothing of are left as they are: its own from before
+    /// it started, or the teller's, which the teller takes back. While the
     /// cluster holds it dead it puts nothing back, so that it and the
     /// worker that speaks for it never alternate.
     fn put_back_own_words(&self, state: &State) {

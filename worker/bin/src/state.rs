@@ -374,7 +374,9 @@ pub struct State {
     pub alive_here: bool,
     /// The disks being made whose maker the cluster holds dead, with what
     /// this worker says of each: only on the worker with the lowest name the
-    /// cluster holds alive, which says it in the maker's place.
+    /// cluster holds alive, the maker aside, which says it in the maker's
+    /// place. Of the cluster's workers, only the maker and that one have the
+    /// disks' words in `disks_waiting`.
     #[serde(default)]
     pub maker_dead: BTreeMap<VolumeName, String>,
 }
