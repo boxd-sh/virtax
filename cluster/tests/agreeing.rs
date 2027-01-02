@@ -1172,8 +1172,6 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             },
         )
         .await;
-        propose(&control.cluster, granted(64 << 20)).await;
-        propose(&control.cluster, granted(0)).await;
         for change in access_and_names() {
             propose(&control.cluster, change).await;
         }
@@ -1204,6 +1202,9 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             propose(&control.cluster, change).await;
         }
         propose(&control.cluster, joined_at(at)).await;
+        // From the seventeenth rules a grant is taken only from a member.
+        propose(&control.cluster, granted(64 << 20)).await;
+        propose(&control.cluster, granted(0)).await;
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {

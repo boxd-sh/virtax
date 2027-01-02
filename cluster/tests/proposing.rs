@@ -308,6 +308,7 @@ async fn a_report_sent_again_is_answered_with_what_it_came_to_and_never_written_
     let control = up(&common, 0, at(30).into(), keep.path(), &stop).await;
     leading(&[&control]).await;
     let worker = learner(&common, at(31), keep.path(), &stop).await;
+    agreed_on(&control, worker_joined_at(at(31))).await;
     let mut heard = control
         .repository()
         .subscribe()
@@ -363,6 +364,7 @@ async fn a_control_node_started_again_answers_a_repeat_as_repeated_which_an_olde
     let control = up(&common, 0, at(34).into(), keep.path(), &stop).await;
     leading(&[&control]).await;
     let worker = learner(&common, at(35), keep.path(), &stop).await;
+    agreed_on(&control, worker_joined_at(at(35))).await;
     let report = unknown_machine_waits(1);
     let (at_first, first) = worker
         .proposer()

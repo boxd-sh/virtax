@@ -216,6 +216,7 @@ failures! {
     proto::NotItsWorker => "virtax.cluster.NotItsWorker", Forbidden, "only the worker the machine is on, or is moving to, reports of it";
     proto::KeyTooLong => "virtax.cluster.KeyTooLong", Invalid, "the change makes something whose key is longer than a node can keep";
     proto::NotItsVolume => "virtax.cluster.NotItsVolume", Forbidden, "only the worker that has a volume reports what is written to it";
+    proto::NotAMember => "virtax.cluster.NotAMember", Forbidden, "a report is taken only from a member of the cluster";
     proto::NotSwitched => "virtax.cluster.NotSwitched", Conflict, "the cluster is not as the switch expects it: the machine stays where it is";
     proto::RunsThere => "virtax.cluster.RunsThere", Conflict, "the worker the machine moved to runs it";
     proto::NotArriving => "virtax.cluster.NotArriving", Conflict, "the machine is not between two workers";
@@ -6787,6 +6788,8 @@ mod reached_tests;
 
 pub(crate) mod images;
 pub mod made_empty;
+#[cfg(test)]
+mod member_reports_tests;
 mod order;
 #[cfg(test)]
 mod order_tests;
