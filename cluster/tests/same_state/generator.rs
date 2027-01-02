@@ -2298,18 +2298,20 @@ impl Log {
     /// go. Disks dka, dkb and dkc run on w1, each with two frozen layers
     /// whole in places of their own and a copy read on a worker of its own
     /// (w10, w11), so that each merge waits for two readers:
-    /// - dka (sequence A of the read): its machine captured while the run's
-    ///   top is the disk's top frozen layer, then copied; the run merged
-    ///   under the waiting capture, which is taken naming the run's old top
-    ///   (read as the merged layer); w1 lets go; the copy's machine is
-    ///   stopped and taken out, w10 drops the copy and it is removed before
-    ///   w10 lets go, which it then does, no chain naming the merged layer:
-    ///   the row goes.
+    /// - dka (sequence A of the read), its claim and its word said again once
+    ///   it is taken (answered done, with its row): its machine captured
+    ///   while the run's top is the disk's top frozen layer, then copied;
+    ///   the run merged under the waiting capture, which is taken naming the
+    ///   run's old top (read as the merged layer); w1 lets go; the copy's
+    ///   machine is stopped and taken out, w10 drops the copy and it is
+    ///   removed before w10 lets go, which it then does, no chain naming
+    ///   the merged layer: the row goes.
     /// - dkb (sequence B): once w1 has let go, a run of the merged layer and
     ///   the layer above it is refused while w10 reads the row; taken once
     ///   w10 has let go and the row is gone, and that merge let go by both.
-    /// - dkc: w1 lets go, and w11, the other reader, is found dead and
-    ///   leaves: the row waits for it no more and goes.
+    /// - dkc: w11, the other reader, claims the run through its copy and is
+    ///   found dead, which gives its claim up; w1 merges it, lets go, and
+    ///   w11 leaves: the row waits for it no more and goes.
     /// - dkd, the claims: every merge above is claimed first. w1 claims
     ///   dkd's run, copied to w12, a worker of its own; w12's claim of it
     ///   through the copy is refused; w1 gives its claim up and w12's is
@@ -2343,6 +2345,22 @@ impl Log {
         let point = format!("{}-p", a.machine);
         let into = String::from("dka-merged");
         self.merged(on, a.i, a.run.clone(), &into, 5);
+        // Said again, as by a worker whose view lags the record: the claim
+        // and the word of a merge taken already are answered done, with the
+        // row the record keeps for it.
+        self.claimed(on, &a.run, &into);
+        let places = self.own_places(a.i, 5, 1);
+        self.stamped(
+            on,
+            Reported::Merged(proto::Merged {
+                run: a.run.clone(),
+                into: into.clone(),
+                places: Some(proto::Places {
+                    places: places.iter().map(Log::at).collect(),
+                }),
+            }),
+            None,
+        );
         self.report(Reported::Taken(proto::TakenHere {
             point,
             of: Some(proto::Taken {
@@ -2398,6 +2416,13 @@ impl Log {
         }
 
         let c = self.read_by_a_copy("dkc", on, "w11", false);
+        // w11 claims the run through the copy, and is found dead: the
+        // record gives its claim up, and w1's is taken after.
+        self.claimed("w11", &c.run, "dkc-copy-merged");
+        self.push(C::Health(proto::FoundHealth {
+            node: String::from("w11"),
+            found: proto::Found::Dead as i32,
+        }));
         let into = String::from("dkc-merged");
         self.merged(on, c.i, c.run, &into, 5);
         self.stamped(on, Reported::LetGo(into), None);

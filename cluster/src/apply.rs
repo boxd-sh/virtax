@@ -145,6 +145,7 @@ named! {
     proto::WaitingPairing => "virtax.cluster.WaitingPairing",
     proto::Noted => "virtax.cluster.Noted",
     proto::Repeated => "virtax.cluster.Repeated",
+    proto::Replaced => "virtax.cluster.Replaced",
     proto::ReportOutcomes => "virtax.cluster.ReportOutcomes",
     proto::RoomHanded => "virtax.cluster.RoomHanded",
     proto::PublicPort => "virtax.cluster.PublicPort",
@@ -1438,6 +1439,9 @@ fn health(state: &mut State, change: proto::FoundHealth) -> Applied {
         proto::Found::Dead => proto::Health::Dead,
     };
     in_place(state, &change.node, |member| member.set_health(health));
+    if health == proto::Health::Dead {
+        merged::worker_found_dead(state, &change.node);
+    }
     // From the fourteenth rules a draining worker found dead is drained once
     // no machine is on it, whatever disks it holds: the death may be what it
     // waited for.
