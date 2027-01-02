@@ -4310,7 +4310,7 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     match quiet_at {
                         Some((end, since)) if end == log.end => {
                             if since.elapsed() >= AHEAD_KEPT_QUIET {
-                                let segments = taken_back_past(layer, end);
+                                let segments = taken_back_past(layer, end, Marked::Unmarked);
                                 layer
                                     .ahead_given_at
                                     .store(end, std::sync::atomic::Ordering::Release);
@@ -5130,14 +5130,27 @@ fn repaid(layer: &Layer, given: usize) {
 /// here, as every layer made whole does.
 fn give_back_past_end(shared: &Shared, layer: &Layer) {
     let end = layer.log().end;
-    let segments = taken_back_past(layer, end);
+    let segments = taken_back_past(layer, end, Marked::GivenBack);
     tell_given_back_past(shared, layer, segments);
+}
+
+/// Whether a place taken back past the log's end is marked given back, as
+/// the checkpoints' give-backs mark theirs so that none is given back twice.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Marked {
+    /// A layer made whole, which writes no more.
+    GivenBack,
+    /// A live layer gone quiet, which may write on into the same segment:
+    /// placed again then, it is given back as any segment of its log is, once
+    /// a checkpoint passes it. Its store forgets the place and deletes the
+    /// file, so no give-back finds it meanwhile.
+    Unmarked,
 }
 
 /// Takes back, from the layer's store, the places of segments of its log
 /// that begin at or past `end`: the caller holds the log, or the log writes
 /// no more, so that no write begins into one meanwhile.
-fn taken_back_past(layer: &Layer, end: u64) -> Vec<((PoolName, u64), u32)> {
+fn taken_back_past(layer: &Layer, end: u64, marked: Marked) -> Vec<((PoolName, u64), u32)> {
     let reached = end.div_ceil(layer.store.segment_size());
     let mut segments = Vec::new();
     for ordinal in layer.store.placed() {
@@ -5146,7 +5159,9 @@ fn taken_back_past(layer: &Layer, end: u64) -> Vec<((PoolName, u64), u32)> {
         }
         match layer.store.give_back(ordinal) {
             Ok(place) => {
-                layer.given_back().insert(ordinal);
+                if marked == Marked::GivenBack {
+                    layer.given_back().insert(ordinal);
+                }
                 segments.extend(place.map(|place| ((place.name, place.at), ordinal)));
             }
             Err(error) => {
@@ -5905,8 +5920,11 @@ fn place_ahead(shared: &Shared, layer: &Arc<Layer>) {
 }
 
 /// How long the log of a layer at a pool that lends nothing stands still,
-/// its push quiet, before the place it took ahead goes back.
-const AHEAD_KEPT_QUIET: Duration = Duration::from_secs(1);
+/// its push quiet, before the place it took ahead goes back: ten seconds, so
+/// that a disk that writes a little every few seconds takes and gives back
+/// no place between its writes; a quiet layer holds one segment more than
+/// it writes for that long at most.
+const AHEAD_KEPT_QUIET: Duration = Duration::from_secs(10);
 
 /// Counts a push thread of the layer ended, whatever way it returns.
 struct PushEnded<'a>(&'a Layer);

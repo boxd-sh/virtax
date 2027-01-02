@@ -6639,13 +6639,16 @@ fn a_place_taken_ahead_past_a_frozen_layer_s_end_is_given_back() {
 
 /// A place taken ahead at a pool that lends nothing, past what the log
 /// reaches, when the layer goes quiet: given back, and not taken again until
-/// the log grows; the disk then writes on and reads as written.
+/// the log grows. Written on through that segment again, the segment is
+/// given back as any of its log is once a checkpoint passes it: the places
+/// the layer holds stay bounded.
 #[test]
 fn a_place_taken_ahead_by_a_layer_that_goes_quiet_is_given_back() {
     let segment = virtax_storage::engine::SEGMENT;
     let place = Place::new(64 * segment, segment, virtax_storage::engine::CHUNK);
     keeps_nothing(&place);
-    let (engine, disk, done, stop, writer) = written_over(&place, 16 * segment, 47);
+    let size = 16 * segment;
+    let (engine, disk, done, stop, writer) = written_over(&place, size, 47);
     let name = LayerName::from("v-0");
     let past = |engine: &Engine| -> Vec<u32> {
         let end = stats(engine, "v-0").end;
@@ -6667,25 +6670,54 @@ fn a_place_taken_ahead_by_a_layer_that_goes_quiet_is_given_back() {
     stop.store(true, Ordering::Release);
     let model = writer.join().expect("the writer");
     assert!(done.load(Ordering::Acquire) > 0);
+    let ahead = past(&engine);
     // Quiet: what it took ahead goes back.
     let since = Instant::now();
     while !past(&engine).is_empty() {
         assert!(
-            since.elapsed() < Duration::from_secs(30),
+            since.elapsed() < Duration::from_secs(60),
             "the place taken ahead is given back once the layer is quiet: {:?}",
             past(&engine)
         );
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(50));
     }
     thread::sleep(Duration::from_secs(1));
     assert!(past(&engine).is_empty(), "and not taken again while quiet");
     model.check(&disk);
-    disk.write(0, &pattern(48, MIB as usize))
-        .expect("a write after");
+    // Written on through the segment given back, and on until checkpoints
+    // pass it: given back as any segment of the log is.
+    let given = *ahead.iter().max().expect("a place taken ahead");
+    let piece = pattern(48, MIB as usize);
+    let (mut at, since) = (0u64, Instant::now());
+    let mut most = 0usize;
+    loop {
+        disk.write((at * MIB) % size, &piece).expect("a write on");
+        at += 1;
+        let places = engine.log_places(&name);
+        most = most.max(places.len());
+        let end = stats(&engine, "v-0").end;
+        let passed = end >= (u64::from(given) + 4) * segment;
+        if passed && !places.iter().any(|(ordinal, _, _)| *ordinal == given) {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(120),
+            "segment {given}, given back quiet and written again, is given back once checkpoints pass it: {:?}",
+            places
+                .iter()
+                .map(|(ordinal, _, _)| *ordinal)
+                .collect::<Vec<_>>()
+        );
+    }
+    assert!(
+        most as u64 <= size / segment + 8,
+        "the places the layer holds stay bounded: at most {most}"
+    );
     disk.flush().expect("a flush");
     let mut back = vec![0u8; MIB as usize];
-    disk.read(0, &mut back).expect("a read");
-    assert!(back == pattern(48, MIB as usize), "it writes on after");
+    disk.read(((at - 1) * MIB) % size, &mut back)
+        .expect("a read");
+    assert!(back == piece, "it reads as written");
     drop(disk);
     let _ = engine.stop();
 }
