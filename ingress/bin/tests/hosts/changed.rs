@@ -529,7 +529,9 @@ async fn a_host_removed_while_its_machine_wakes_never_reaches_the_machine() {
 /// An http host's request held while its machine wakes is never passed on
 /// once the host is removed: over HTTP/2 too, where a request is carried
 /// apart from its connection. The host goes first, its connection ends, and
-/// only then does the machine run.
+/// only then does the machine run. This holds the behaviour, not the race of
+/// the view's waiters: the proof of that is the unit test in
+/// proxy/forward/while_waking_tests.rs, which drives that order itself.
 #[tokio::test]
 async fn an_http_hosts_request_held_while_its_machine_wakes_never_reaches_it_once_the_host_is_gone()
 {
