@@ -11,6 +11,12 @@ service Vmm {
   rpc Take(TakeRequest) returns (Busy);
   rpc Start(StartRequest) returns (Busy);
   rpc Prepare(PrepareRequest) returns (Busy);
+  // Whether this host can show a machine what its processors were shown
+  // where it runs (AsBuilt.shown), as a prepare compares it first: refused as
+  // CannotShow, each thing it lacks named. A spare vmm answers it, holding
+  // nothing and building nothing, so that a worker a machine would move to
+  // refuses it at the move's expect, before any of its memory is sent.
+  rpc Shows(ShowsRequest) returns (ShowsAnswer);
   rpc Restore(RestoreRequest) returns (Busy);
   rpc Throttle(ThrottleRequest) returns (Busy);
   rpc Stop(StopRequest) returns (Busy);
@@ -128,6 +134,12 @@ message BlockQueues {
   string name = 1;
   uint32 queues = 2;
 }
+
+message ShowsRequest {
+  string shown = 1;
+}
+
+message ShowsAnswer {}
 
 message PrepareRequest {
   virtax.machine.Machine machine = 1;

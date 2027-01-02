@@ -1364,6 +1364,12 @@ struct StartsOf {
     /// were shown this, which this host's cannot show (CannotShow), as the
     /// vmm's own compare at the prepare does.
     cannot_show_ahead: Mutex<Option<Vec<String>>>,
+    /// The vmms are of a build with no Shows, and answer it as
+    /// unimplemented.
+    old_shows: std::sync::atomic::AtomicBool,
+    /// How many Shows, and builds ahead, the vmms were asked.
+    shows_asked: std::sync::atomic::AtomicUsize,
+    ahead_asked: std::sync::atomic::AtomicUsize,
     unfit: std::sync::atomic::AtomicBool,
     gate: overtaken::Gate,
     /// How many of the next calls asking a vmm that holds a machine what it
@@ -1632,6 +1638,9 @@ impl Vmm for FakeVmm {
         if self.6.old.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(Status::unimplemented("this vmm builds no machine ahead"));
         }
+        self.6
+            .ahead_asked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let lacks = self.6.cannot_show_ahead.lock().unwrap().clone();
         if let Some(lacks) = lacks {
             return Err(virtax_program::failure(
@@ -1867,6 +1876,33 @@ impl Vmm for FakeVmm {
             return Err(Status::unavailable("the answer was lost on the way"));
         }
         resumed
+    }
+
+    async fn shows(
+        &self,
+        _: Request<vmm::ShowsRequest>,
+    ) -> Result<Response<vmm::ShowsAnswer>, Status> {
+        if self.6.old_shows.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Status::unimplemented(
+                "this vmm is asked nothing of what it shows",
+            ));
+        }
+        self.6
+            .shows_asked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let lacks = self.6.cannot_show_ahead.lock().unwrap().clone();
+        match lacks {
+            Some(lacks) => Err(virtax_program::failure(
+                tonic::Code::Unavailable,
+                format!(
+                    "this host's processors lack what the machine's processors show it: {}",
+                    lacks.join(", ")
+                ),
+                "virtax.vmm.CannotShow",
+                &vmm::CannotShow { lacks },
+            )),
+            None => Ok(Response::new(vmm::ShowsAnswer {})),
+        }
     }
 
     async fn seen(&self, _: Request<vmm::SeenRequest>) -> Result<Response<vmm::Seen>, Status> {

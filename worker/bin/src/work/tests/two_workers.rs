@@ -93,6 +93,8 @@ struct Side {
     hold: Arc<slowed::Hold>,
     /// Every worker's hold, by name: what a switch from this worker arms.
     holds: Arc<slowed::Holds>,
+    /// Its moves go through the pool, with no rounds, from its next start.
+    pool_way: bool,
 }
 
 /// The control node and two workers.
@@ -784,6 +786,7 @@ impl Side {
             shared: Arc::default(),
             hold: holds.of(name),
             holds: Arc::clone(holds),
+            pool_way: false,
         };
         side.start_worker(common, stop);
         side
@@ -824,11 +827,12 @@ impl Side {
         let directory = self.directory.clone();
         let (hold, holds) = (Arc::clone(&self.hold), Arc::clone(&self.holds));
         let shared_slot = Arc::clone(&self.shared);
-        let (real, memories, processes, name) = (
+        let (real, memories, processes, name, pool_way) = (
             Arc::clone(&self.real),
             self.memories.clone(),
             Arc::clone(&self.processes),
             self.name.clone(),
+            self.pool_way,
         );
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -870,6 +874,10 @@ impl Side {
                 .answering(asked)
                 .with_landing(landing)
                 .with_runs(runs)?;
+                let worker = match pool_way {
+                    true => worker.with_move_way(virtax_cluster::configuration::MoveWay::Pool),
+                    false => worker,
+                };
                 *shared_slot.lock().unwrap() = Some(Arc::clone(&worker.shared));
                 worker.work(stop).await
             }
@@ -896,6 +904,9 @@ fn built() -> vmm::AsBuilt {
             name: "boot".into(),
             queues: 1,
         }],
+        // What its processors are shown, as a vmm says it: the stand-in vmms
+        // compare nothing of it but where a test has them refuse it.
+        shown: String::from("the bench's processors"),
         ..Default::default()
     }
 }
@@ -1814,35 +1825,21 @@ async fn called_off_after(
         .await
 }
 
-/// A running machine moved toward a worker whose vmm, built ahead, refuses
-/// it as one that worker can never run (its processors cannot show what the
-/// machine's were shown), a finer compare than the worker's own at the
-/// expect: the move is called off before the machine is held still, in the
-/// words of the worker it was to go to, and the machine runs on where it is.
-/// A move to that worker again is called off at once, in that run of it.
-/// Before, the move switched through a point and the machine ended stopped
-/// there.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_move_toward_a_worker_whose_vmm_refuses_the_machine_ahead_is_called_off_before_it_is_held()
- {
-    const LACKS: &str = "leaf 0x7.0 Ecx 0x40 (bit 6)";
-    let bench = Bench::up(8, None).await;
-    let moved = String::from("mch-never");
-    bench.machine(&moved, "worker-0").await;
-    *bench.sides[1]
-        .processes
-        .starts
-        .cannot_show_ahead
-        .lock()
-        .unwrap() = Some(vec![String::from(LACKS)]);
-    let paused = pauses_of(&bench.sides[0].processes, &moved);
-    if let Err(why) = bench.move_to(&moved, "worker-1", Hold::Generous).await {
-        bench.fail(&format!("the move is refused: {why}"));
+/// One move of `moved`, running on worker-0, toward worker-1, which can never
+/// run it: called off before it is held still, in worker-1's words that its
+/// processors lack `LACKS`, the machine running on where it is; and a move
+/// to worker-1 again called off at once, as worker-1 said before in this
+/// run of it.
+async fn never_there(bench: &Bench, moved: &str) {
+    bench.machine(moved, "worker-0").await;
+    let paused = pauses_of(&bench.sides[0].processes, moved);
+    if let Err(why) = bench.move_to(moved, "worker-1", Hold::Generous).await {
+        bench.fail(&format!("the move of {moved} is refused: {why}"));
     }
-    let Ok((placed, off)) = called_off_after(&bench, &moved, None).await else {
+    let Ok((placed, off)) = called_off_after(bench, moved, None).await else {
         bench.fail(&format!(
-            "the move is not called off: {:?}",
-            bench.placed(&moved)
+            "the move of {moved} is not called off: {:?}",
+            bench.placed(moved)
         ));
     };
     assert_eq!(
@@ -1858,22 +1855,21 @@ async fn a_move_toward_a_worker_whose_vmm_refuses_the_machine_ahead_is_called_of
             model::Phase::Running,
             model::Phase::Running
         ),
-        "it runs on where it is"
+        "{moved} runs on where it is"
     );
     assert_eq!(
-        pauses_of(&bench.sides[0].processes, &moved),
+        pauses_of(&bench.sides[0].processes, moved),
         paused,
-        "never held still for the move"
+        "{moved} is never held still for the move"
     );
-    assert!(runs_it(&bench.sides[0].processes, &moved));
-    let first = off.at;
-    if let Err(why) = bench.move_to(&moved, "worker-1", Hold::Generous).await {
-        bench.fail(&format!("the second move is refused: {why}"));
+    assert!(runs_it(&bench.sides[0].processes, moved));
+    if let Err(why) = bench.move_to(moved, "worker-1", Hold::Generous).await {
+        bench.fail(&format!("the second move of {moved} is refused: {why}"));
     }
-    let Ok((_, again)) = called_off_after(&bench, &moved, first).await else {
+    let Ok((_, again)) = called_off_after(bench, moved, off.at).await else {
         bench.fail(&format!(
-            "the second move is not called off: {:?}",
-            bench.placed(&moved)
+            "the second move of {moved} is not called off: {:?}",
+            bench.placed(moved)
         ));
     };
     assert!(
@@ -1883,7 +1879,61 @@ async fn a_move_toward_a_worker_whose_vmm_refuses_the_machine_ahead_is_called_of
         "{}",
         again.why
     );
-    assert_eq!(pauses_of(&bench.sides[0].processes, &moved), paused);
+    assert_eq!(pauses_of(&bench.sides[0].processes, moved), paused);
+}
+
+const LACKS: &str = "leaf 0x7.0 Ecx 0x40 (bit 6)";
+
+/// A running machine moved toward a worker that can never run it (its
+/// processors cannot show what the machine's were shown, a compare its
+/// vmm makes, finer than the worker's own at the expect) is called off before
+/// it is held still, and runs on where it is:
+/// - worker-1's spare vmm says so at the expect: refused there, before any
+///   round is sent (no vmm is built ahead for it), on the straight way;
+/// - worker-1's vmms are of a build with no such call: the one built ahead
+///   refuses the machine, and worker-1 refuses the rounds from then on;
+/// - the moves go through the pool, with no rounds: refused at the expect.
+///
+/// Before, the move switched through a point and the machine ended stopped
+/// there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_toward_a_worker_that_can_never_run_the_machine_is_called_off_before_it_is_held() {
+    let mut bench = Bench::up(8, None).await;
+    let starts = &bench.sides[1].processes.starts;
+    *starts.cannot_show_ahead.lock().unwrap() = Some(vec![String::from(LACKS)]);
+    let count = |of: &std::sync::atomic::AtomicUsize| of.load(std::sync::atomic::Ordering::SeqCst);
+
+    never_there(&bench, "mch-never-expect").await;
+    let starts = &bench.sides[1].processes.starts;
+    assert!(count(&starts.shows_asked) >= 1, "its spare vmm is asked");
+    assert_eq!(
+        count(&starts.ahead_asked),
+        0,
+        "refused at the expect: no round reached it, no vmm was built ahead"
+    );
+
+    starts
+        .old_shows
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    never_there(&bench, "mch-never-rounds").await;
+    let starts = &bench.sides[1].processes.starts;
+    assert!(
+        count(&starts.ahead_asked) >= 1,
+        "an older vmm says nothing at the expect: the one built ahead refuses it"
+    );
+    starts
+        .old_shows
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let ahead_before = count(&starts.ahead_asked);
+    bench.sides[0].pool_way = true;
+    bench.restart_worker(0).await;
+    never_there(&bench, "mch-never-pool").await;
+    assert_eq!(
+        count(&bench.sides[1].processes.starts.ahead_asked),
+        ahead_before,
+        "refused at the expect on the pool way too"
+    );
     bench.down().await;
 }
 

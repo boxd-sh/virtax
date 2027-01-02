@@ -1094,6 +1094,12 @@ struct LastWaits {
     keep_us: u128,
 }
 
+/// A round's pages refused because the vmm kept for the machine refused it
+/// as one this worker can never run, with why.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct NeverHeld(String);
+
 /// What building the vmm kept for a coming machine ahead came to.
 fn prepared_by(id: &MachineId, started: Instant, built: anyhow::Result<()>) -> Prepared {
     match built {
@@ -4958,12 +4964,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         let _ = held.send(Err(crate::peers::NotHeld::Refused(why)));
                         return;
                     }
-                    if let Some(why) = shared.never_runs_here(&id).await {
-                        let _ = held.send(Err(crate::peers::NotHeld::Never(why)));
-                        return;
-                    }
                     let written = shared.take_pages(first, rest).await;
                     let _ = held.send(written.map_err(|error| {
+                        if let Some(NeverHeld(why)) = error.downcast_ref::<NeverHeld>() {
+                            return crate::peers::NotHeld::Never(why.clone());
+                        }
                         let why = format!("{error:#}");
                         match error.chain().any(|cause| cause.is::<laying::Bound>()) {
                             true => crate::peers::NotHeld::Stalled(why),
@@ -5032,13 +5037,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             Asked::Expect { ref machine, .. }
                 if let Err(why) = runs::takes(&shared.runs, machine) =>
             {
-                let _ = answer.send(Err(why));
+                let _ = answer.send(Err(why.into()));
                 return None;
             }
             Asked::Expect { .. } if let Some(why) = shared.parts.cluster.held() => {
                 let _ = answer.send(Err(format!(
                     "this worker cannot follow the cluster, so no machine moves to it: {why}"
-                )));
+                )
+                .into()));
                 return None;
             }
             asked @ (Asked::Expect { .. } | Asked::Bring(_) | Asked::Forget { .. }) => {
@@ -5052,7 +5058,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         if stopping {
             let _ = answer.send(Err(String::from(
                 "this worker stops: it takes no moving machine's work from now on",
-            )));
+            )
+            .into()));
             return None;
         }
         let _ = answer.send(Ok(()));
@@ -8662,21 +8669,6 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Writes one sender's pages of a round into the machine's memory here,
     /// making its regions first when they are not made yet, and says how many
     /// bytes the call carried.
-    /// Why the vmm kept for coming machine `id` refused it as one this
-    /// worker can never run, when it did.
-    async fn never_runs_here(&self, id: &MachineId) -> Option<String> {
-        let ahead = self
-            .receiving
-            .lock()
-            .await
-            .get(id)
-            .map(|receiving| Arc::clone(&receiving.prepared))?;
-        match &ahead.borrow().said {
-            Some(Prepared::Never(why)) => Some(why.clone()),
-            _ => None,
-        }
-    }
-
     async fn take_pages(
         self: &Arc<Self>,
         first: crate::proto::PageChunk,
@@ -8763,8 +8755,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .await
             .get(&id)
             .map(|receiving| Arc::clone(&receiving.prepared));
-        let prepared =
-            ahead.is_some_and(|ahead| matches!(ahead.borrow().said, Some(Prepared::Ready)));
+        let said = ahead.and_then(|ahead| ahead.borrow().said.clone());
+        // The vmm kept for it refused it as one this worker can never run:
+        // the round is refused so, and the worker it moves from calls the
+        // move off before it holds the machine still.
+        if let Some(Prepared::Never(why)) = said {
+            tracing::warn!(%id, round, "a round's pages are refused: this worker can never run the machine: {why}");
+            return Err(anyhow::Error::new(NeverHeld(why)));
+        }
+        let prepared = matches!(said, Some(Prepared::Ready));
         tracing::info!(
             %id,
             round,
@@ -9776,10 +9775,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 if waited > ASK_WAITED {
                     tracing::warn!(%id, waited_ms = waited.as_millis(), "a worker's request about the machine waited before it was taken up");
                 }
+                let about = asked_about(&asking.asked);
                 let answer = self.answer(asking.asked).await;
-                let _ = asking
-                    .answer
-                    .send(answer.map_err(|error| format!("{error:#}")));
+                let _ = asking.answer.send(answer.map_err(|error| {
+                    match error.downcast_ref::<crate::peers::NeverRunsHere>() {
+                        Some(never) => crate::peers::Refused::CannotRun {
+                            machine: about.0.clone(),
+                            why: never.0.clone(),
+                        },
+                        None => crate::peers::Refused::Said(format!("{error:#}")),
+                    }
+                }));
             }
             Job::Leave => {
                 if let Err(error) = self
@@ -10165,6 +10171,51 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 
+    /// Why a spare vmm here says this host cannot show machine `id` what its
+    /// processors were shown, `shown`, when it says so: one call of a spare
+    /// that holds nothing, given back at once. A vmm of a build with no such
+    /// call, or one that fails it otherwise, says nothing, and the prepare
+    /// compares as before.
+    async fn vmm_cannot_show(
+        &self,
+        id: &MachineId,
+        shown: String,
+    ) -> anyhow::Result<Option<String>> {
+        let asked_at = Instant::now();
+        let (socket, mut orders) = self.spare().await?;
+        let asked = orders.shows(vmm::ShowsRequest { shown }).await;
+        lock(&self.spares).push(socket);
+        let took_us = asked_at.elapsed().as_micros();
+        match asked {
+            Ok(_) => {
+                tracing::info!(%id, took_us, "a spare vmm says this host can show the coming machine what it is shown");
+                Ok(None)
+            }
+            Err(status) => {
+                if let Some(cannot) = virtax_program::failure_detail::<vmm::CannotShow>(
+                    &status,
+                    "virtax.vmm.CannotShow",
+                ) {
+                    let why = format!(
+                        "its processors lack what the machine's processors were shown: {}",
+                        cannot.lacks.join(", ")
+                    );
+                    tracing::warn!(%id, took_us, "a coming machine is refused at its expect: {why}");
+                    return Ok(Some(why));
+                }
+                match status.code() {
+                    tonic::Code::Unimplemented => {
+                        tracing::info!(%id, "the spare vmm is of a build that is not asked what a machine is shown: its prepare compares it")
+                    }
+                    _ => {
+                        tracing::warn!(%id, "a spare vmm does not say whether this host can show the coming machine what it is shown: its prepare compares it: {}", status.message())
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
     async fn expect(
         &mut self,
         id: &MachineId,
@@ -10241,6 +10292,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             false,
         ) {
             bail!("{why}");
+        }
+        // A vmm here is asked whether this host can show the machine what its
+        // processors were shown, as a prepare would refuse it: refused now,
+        // before anything is made or sent for it, in the words of an expect
+        // this worker can never run (CannotRunHere).
+        if let Some(shown) = built
+            .as_ref()
+            .map(|built| built.shown.clone())
+            .filter(|shown| !shown.is_empty())
+            && let Some(why) = self.vmm_cannot_show(id, shown).await?
+        {
+            return Err(anyhow::Error::new(crate::peers::NeverRunsHere(why)));
         }
         self.expect_attempt(id, Some(attempt.clone())).await?;
         let volumes: Vec<VolumeName> = machine
