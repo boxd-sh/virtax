@@ -8298,7 +8298,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Orders the storage server to let `volumes` go and waits until it
     /// has: each one's live layer frozen, whole in the pool and given up.
     /// Answers those kept: disks the storage server does not serve, let go
-    /// only when their machine is `removed`.
+    /// only when their machine is `removed`. While the server's store is new
+    /// and not yet known, a volume never served here (plugged or made since,
+    /// never warmed, as `know_store` has it) is not named to it at all:
+    /// the server has nothing of it, and a drop would have the new store
+    /// refuse it as one it lost. It is let go once the store is known, as a
+    /// volume never served (`drop_never_served`).
     async fn drop_volumes(
         &self,
         id: &MachineId,
@@ -8317,6 +8322,27 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let mut kept = Vec::new();
         let mut unmarked = Vec::new();
         let mut let_go: Vec<LayerName> = Vec::new();
+        let unknown = !removed && self.parts.link.heard.read(|heard| heard.warms_wait());
+        let never_served: Vec<VolumeName> = match unknown {
+            true => {
+                let held = lock(&self.held);
+                volumes
+                    .iter()
+                    .filter(|volume| !served_before(&held.0, volume))
+                    .cloned()
+                    .collect()
+            }
+            false => Vec::new(),
+        };
+        if !never_served.is_empty() {
+            tracing::info!(%id, disks = ?never_served, "disks never served here are not named to the storage server while its new store is not known: they are let go once it is");
+        }
+        let volumes: Vec<VolumeName> = volumes
+            .iter()
+            .filter(|volume| !never_served.contains(volume))
+            .cloned()
+            .collect();
+        let volumes = volumes.as_slice();
         let mut order = |order: Order| {
             if let Order::LetGo { volume, layers } = &order {
                 let_go.extend(layers.iter().cloned());

@@ -529,6 +529,7 @@ mod slowed;
 mod stocking;
 mod stood_in;
 mod stopping;
+mod store_new;
 mod straight;
 mod switch;
 mod taken_up;
@@ -2585,6 +2586,9 @@ struct Here {
     restart: Arc<tokio::sync::Notify>,
     /// The store this fake says it has, and whether it is new to it.
     store: Option<(String, bool)>,
+    /// Whether it says it answers a KnownStore: it never says its store is
+    /// known after, so a new store stays not known to the worker.
+    answers_known_store: bool,
     /// The KnownStore orders that came: the store, and the volumes named.
     known: Vec<(String, Vec<String>)>,
     /// The volumes it does not serve, with their live layers: told on every
@@ -3258,6 +3262,7 @@ impl StorageLink for FakeStorage {
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
         }
         let lets_go = storage.here.lock().unwrap().lets_go;
+        let answers_known_store = storage.here.lock().unwrap().answers_known_store;
         if !storage.here.lock().unwrap().never_sized {
             saying
                 .send(told(wire::told::Told::Sizes(wire::TellSizes {
@@ -3265,7 +3270,7 @@ impl StorageLink for FakeStorage {
                     keeps_logs: !old_build,
                     store: store.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
                     fresh: store.is_some_and(|(_, fresh)| fresh),
-                    answers_known_store: false,
+                    answers_known_store,
                     keeps_pins: false,
                     lets_go,
                 })))
