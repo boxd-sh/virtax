@@ -43,9 +43,9 @@ pub use engine::warm_paused;
 pub use engine::{
     DropFor, Engine, Followed, InUse, Marks, Refused, Released, STOP_WAITS_MOST, Tail, holding,
 };
-pub use import::Imported;
 #[cfg(feature = "testing")]
 pub use import::look_for_data_fails;
+pub use import::{ImportAt, Imported};
 pub use layer::NewestCheckpoint;
 #[cfg(feature = "testing")]
 pub use layer::Twice;

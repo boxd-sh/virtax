@@ -164,6 +164,9 @@ pub struct Made {
 
 #[derive(Debug, thiserror::Error)]
 pub enum MakeError {
+    /// The worker's own disk can never hold what the make writes.
+    #[error(transparent)]
+    NeverFits(NeverFits),
     #[error(transparent)]
     Image(#[from] ImageError),
     #[error(transparent)]
@@ -215,6 +218,12 @@ pub fn make(
     if !hooks.wanted() {
         return Err(MakeError::NotWanted { settled: true });
     }
+    // What the import writes is the file's data, not its length: a disk's
+    // file is as long as the disk and holds what was written into it. One
+    // whose data the worker's own disk can never hold above what it keeps is
+    // refused at once, in words, not waited for.
+    let data = allocated(&path).map_err(MakeError::Scratch)?;
+    never_fits(with_slack(data), making)?;
     let cluster = Arc::new(Hooked {
         layer: layer.clone(),
         node: making.node.clone(),
@@ -247,9 +256,9 @@ pub fn make(
         pieces: engine::PIECES,
     })?);
     let watching = ended_when_not_wanted(&engine, &hooks);
-    let mut room = ImportRoom::new();
-    let imported = engine.import_within(layer, &path, &mut |at, size| {
-        room.wait(at, size, making, hooks.as_ref())
+    let mut room = ImportRoom::new(data);
+    let imported = engine.import_within(layer, &path, &mut |importing| {
+        room.wait(importing, making, hooks.as_ref())
     });
     let watched = watching.done();
     let settled = engine.stop() && watched;
@@ -280,6 +289,9 @@ pub fn make(
 /// longer wanted.
 struct ImportRoom {
     may_reach: u64,
+    /// What the scratch file holds on the disk (its allocated blocks): all
+    /// the import can write, whatever the file's length, which counts holes.
+    data: u64,
     /// Which import this is among [`PROMISED`], and over which scratch dir
     /// once it has promised.
     id: u64,
@@ -299,6 +311,54 @@ static PROMISED: std::sync::Mutex<BTreeMap<(std::path::PathBuf, u64), u64>> =
 /// the last one looks again before it grows, never writing into what was
 /// promised since.
 static PROMISES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What the file at `path` holds on the disk: its allocated blocks.
+fn allocated(path: &Path) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(std::fs::metadata(path)?.blocks().saturating_mul(512))
+}
+
+/// Refuses a make that needs `needs` of the worker's own disk, more than that
+/// disk can ever keep free above what it keeps for itself.
+fn never_fits(needs: u64, making: &Making<'_>) -> Result<(), MakeError> {
+    let free = making.room.free().map_err(MakeError::Scratch)?;
+    let keep = virtax_storage::vhost::reserve(free.total);
+    let can = free.total.saturating_sub(keep);
+    match needs > can {
+        true => Err(MakeError::NeverFits(NeverFits {
+            node: making.node.to_string(),
+            needs,
+            can,
+            keep,
+        })),
+        false => Ok(()),
+    }
+}
+
+/// A make the worker's own disk can never hold: it needs `needs`, and the
+/// disk can keep at most `can` free above the `keep` it keeps for itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeverFits {
+    pub node: String,
+    pub needs: u64,
+    pub can: u64,
+    pub keep: u64,
+}
+
+impl std::fmt::Display for NeverFits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "its disk needs {} of the worker {}'s own disk, more than it can ever keep free: {} above the {} it keeps for itself",
+            in_size(self.needs),
+            self.node,
+            in_size(self.can),
+            in_size(self.keep)
+        )
+    }
+}
+
+impl std::error::Error for NeverFits {}
 
 /// `bytes` of a layer to import, with room for what its log writes beside
 /// them: a MiB and a sixty-fourth more.
@@ -321,10 +381,11 @@ fn promised_but(
 }
 
 impl ImportRoom {
-    fn new() -> Self {
+    fn new(data: u64) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
             may_reach: 0,
+            data,
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             scratch: None,
         }
@@ -332,31 +393,37 @@ impl ImportRoom {
 
     fn wait(
         &mut self,
-        at: u64,
-        size: u64,
+        importing: engine::ImportAt,
         making: &Making<'_>,
         hooks: &dyn ClusterHooks,
     ) -> Result<(), EngineError> {
+        let at = importing.at;
         if at < self.may_reach {
             return Ok(());
         }
         let mut pause = FIRST_PAUSE;
         let (mut times, mut since) = (0, None);
         loop {
-            // Looked at and promised under one lock: two imports that look
-            // at once never both take the same room.
-            let (free, keep) = {
+            let free = making.room.free().map_err(|source| EngineError::Io {
+                what: String::from("looking at the room of the worker's own disk"),
+                source,
+            })?;
+            let keep = virtax_storage::vhost::reserve(free.total);
+            // What the import still writes: the file's data less what it has
+            // written, never more than what is left of the file, with room
+            // for what the log writes beside it (its segments' headers, its
+            // map).
+            let still = with_slack(
+                self.data
+                    .saturating_sub(importing.written)
+                    .min(importing.size - at),
+            );
+            // Compared and promised under one lock: two imports that look at
+            // once never both take the same room.
+            let others = {
                 let mut promised = PROMISED
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let free = making.room.free().map_err(|source| EngineError::Io {
-                    what: String::from("looking at the room of the worker's own disk"),
-                    source,
-                })?;
-                let keep = virtax_storage::vhost::reserve(free.total);
-                // What the import still writes, with room for what the log
-                // writes beside it (its segments' headers, its map).
-                let still = with_slack(size - at);
                 let others = promised_but(&promised, making.scratch, Some(self.id));
                 let spare = free.free.saturating_sub(keep).saturating_sub(others);
                 if spare >= still {
@@ -374,7 +441,7 @@ impl ImportRoom {
                     self.may_reach = at + ((spare - still) / 2).min(LOOK_EVERY);
                     return Ok(());
                 }
-                (free, keep)
+                others
             };
             times += 1;
             let since = *since.get_or_insert_with(std::time::SystemTime::now);
@@ -383,7 +450,9 @@ impl ImportRoom {
                 why_short(
                     &Short {
                         free: free.free,
-                        keep
+                        keep,
+                        needs: still,
+                        promised: others,
                     },
                     &making.node
                 ),
@@ -461,6 +530,25 @@ const FIRST_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 const FIRST_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 const LONGEST_PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// A make's failure as the make that can never fit it is, when a write of
+/// its scratch found so; else as it is.
+fn as_never_fits(error: MakeError) -> MakeError {
+    let (MakeError::Image(ImageError::Sink(io))
+    | MakeError::Url(UrlError::Sink(io))
+    | MakeError::Empty(EmptyError::Sink(io))
+    | MakeError::Scratch(io)) = &error
+    else {
+        return error;
+    };
+    match io
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<NeverFits>())
+    {
+        Some(never) => MakeError::NeverFits(never.clone()),
+        None => error,
+    }
+}
+
 /// Whether `error` may go another way when what failed is asked again.
 fn passing(error: &MakeError) -> bool {
     matches!(
@@ -492,11 +580,30 @@ fn why_waiting(error: &MakeError, node: &NodeName) -> String {
 }
 
 fn why_short(short: &Short, node: &NodeName) -> String {
-    format!(
-        "its disk waits for room on the worker {node}'s own disk, which has {} free, under the {} it keeps for itself",
-        in_gib(short.free),
-        in_gib(short.keep),
-    )
+    match short.promised {
+        0 => format!(
+            "its disk waits for room on the worker {node}'s own disk, which has {} free, under the {} it keeps for itself",
+            in_gib(short.free),
+            in_gib(short.keep),
+        ),
+        promised => format!(
+            "its disk waits for room on the worker {node}'s own disk, which has {} free and keeps {} for itself: it needs {}, beside the {} promised to the other disks being made there",
+            in_gib(short.free),
+            in_gib(short.keep),
+            in_size(short.needs),
+            in_size(promised),
+        ),
+    }
+}
+
+/// Bytes as the disk's words have them: in GiB to a tenth from a GiB, in
+/// MiB under it.
+fn in_size(bytes: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    match bytes < (1 << 30) {
+        true => format!("{} MiB", bytes.div_ceil(MIB)),
+        false => in_gib(bytes),
+    }
 }
 
 fn in_gib(bytes: u64) -> String {
@@ -514,6 +621,10 @@ fn in_gib(bytes: u64) -> String {
 pub struct Short {
     pub free: u64,
     pub keep: u64,
+    /// What the write needed, and what was promised to the other makes'
+    /// imports: 0 when none was.
+    pub needs: u64,
+    pub promised: u64,
 }
 
 /// How far a scratch file may grow after a look at its file system's room
@@ -532,6 +643,10 @@ struct Kept<'a> {
     scratch: &'a Path,
     /// [`PROMISES`] when the room was last looked at.
     promises: u64,
+    /// The bytes written into the file: what it holds, whatever its length.
+    written: u64,
+    /// The worker, for the words of a make that can never fit.
+    node: &'a NodeName,
     /// How far the file reaches.
     reached: u64,
     /// How far it may reach before the room is looked at again.
@@ -539,12 +654,14 @@ struct Kept<'a> {
 }
 
 impl<'a> Kept<'a> {
-    fn new(file: File, room: &'a dyn Room, scratch: &'a Path) -> Self {
+    fn new(file: File, room: &'a dyn Room, scratch: &'a Path, node: &'a NodeName) -> Self {
         Self {
             file,
             room,
             scratch,
             promises: 0,
+            written: 0,
+            node,
             reached: 0,
             may_reach: 0,
         }
@@ -559,6 +676,18 @@ impl Sink for Kept<'_> {
             self.promises = promises;
             let free = self.room.free()?;
             let keep = virtax_storage::vhost::reserve(free.total);
+            // What it holds once this is written, and the import's copy of
+            // it: more than the disk can ever keep free, and it never fits.
+            let holds = self.written.saturating_add(bytes.len() as u64);
+            let can = free.total.saturating_sub(keep);
+            if holds.saturating_mul(2) > can {
+                return Err(io::Error::other(NeverFits {
+                    node: self.node.to_string(),
+                    needs: holds.saturating_mul(2),
+                    can,
+                    keep,
+                }));
+            }
             // What is written here is written once more, all of it, as the
             // engine imports it to its local log on the same file system:
             // the room needed is what the file grows by now and the whole of
@@ -580,6 +709,8 @@ impl Sink for Kept<'_> {
                     Short {
                         free: free.free,
                         keep,
+                        needs: grows,
+                        promised: others,
                     },
                 ));
             }
@@ -587,6 +718,7 @@ impl Sink for Kept<'_> {
         }
         self.file.write_all_at(bytes, offset)?;
         self.reached = self.reached.max(end);
+        self.written = self.written.saturating_add(bytes.len() as u64);
         Ok(())
     }
 }
@@ -604,7 +736,7 @@ fn written_while_wanted(
     let mut waited = false;
     let (mut times, mut since) = (0, None);
     loop {
-        match write(source, making, path, LEAST_IMAGE_DISK) {
+        match write(source, making, path, LEAST_IMAGE_DISK).map_err(as_never_fits) {
             Err(error) if passing(&error) => {
                 times += 1;
                 let since = *since.get_or_insert_with(std::time::SystemTime::now);
@@ -651,7 +783,7 @@ pub(crate) fn write(
 ) -> Result<(Option<ImageSays>, u64), MakeError> {
     let public = making.public;
     let file = File::create_new(path).map_err(MakeError::Scratch)?;
-    let mut kept = Kept::new(file, making.room, making.scratch);
+    let mut kept = Kept::new(file, making.room, making.scratch, &making.node);
     match source {
         Source::Empty { size } => {
             empty(&mut kept)?;
@@ -954,10 +1086,11 @@ mod promise_tests {
         }
     }
 
-    /// Two imports over one scratch dir, on a disk with room above what it
-    /// keeps for one of them and not both: the first begins, promised its
-    /// room; the second waits before it begins, and begins once the first
-    /// has let its promise go.
+    /// Two imports over one scratch dir of sparse files far longer than the
+    /// room, on a disk with room above what it keeps for the data of one of
+    /// them and not both: the first begins, promised its room; the second
+    /// waits before it begins, and begins once the first has let its promise
+    /// go.
     #[test]
     fn an_import_begins_only_with_room_beside_what_the_others_promised() {
         const MIB: u64 = 1 << 20;
@@ -972,15 +1105,22 @@ mod promise_tests {
             public: &public,
             room: &room,
         };
-        let mut first = ImportRoom::new();
+        // Files as a disk's are: as long as the disk (1 GiB), holding its
+        // data (8 MiB).
+        let at = virtax_storage::engine::ImportAt {
+            at: 0,
+            size: 1 << 30,
+            written: 0,
+        };
+        let mut first = ImportRoom::new(8 * MIB);
         first
-            .wait(0, 8 * MIB, &making, &NoCluster)
-            .expect("the first begins");
+            .wait(at, &making, &NoCluster)
+            .expect("the first begins, its data fitting though its length does not");
         let begun = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
             let second = scope.spawn(|| {
-                let mut second = ImportRoom::new();
-                let waited = second.wait(0, 8 * MIB, &making, &NoCluster);
+                let mut second = ImportRoom::new(8 * MIB);
+                let waited = second.wait(at, &making, &NoCluster);
                 begun.store(true, std::sync::atomic::Ordering::Release);
                 waited
             });
