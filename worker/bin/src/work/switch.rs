@@ -522,6 +522,25 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             );
         }
         drop(disks);
+        // A paused machine's disks a storage server started again has not
+        // opened are opened first, the machine still this worker's: a
+        // let-go of one it has not opened is refused ("not warm here").
+        if !self
+            .warm_unsaid_if_paused_here(id, wanted, &volumes)
+            .is_empty()
+        {
+            self.until_heard(
+                remaining(),
+                "its disks to be opened on this worker's storage server again",
+                |order| matches!(order, Order::Warm(volume) if volumes.contains(volume)),
+                |heard| {
+                    volumes
+                        .iter()
+                        .all(|volume| heard.says_what_it_writes(volume))
+                },
+            )
+            .await?;
+        }
         for volume in &volumes {
             self.parts.link.order(Order::Release(volume.clone()));
         }

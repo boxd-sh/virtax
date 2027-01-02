@@ -9730,6 +9730,15 @@ fn save_under_way(first: bool, unanswered: bool, saved: bool, whole: bool, pendi
     !first && (unanswered || (saved && (whole || pending)))
 }
 
+/// Whether a hold on this worker `node` orders warm the disks of `found`,
+/// whose vmm here holds it in `phase`: only a paused machine's, and only
+/// while the record has it on this worker and not arriving here. A machine
+/// handed over to another worker is never: its disks are the vmm's that
+/// took it over (see `Hand::warm_unsaid_if_paused_here`).
+pub(crate) fn warms_paused_disks(found: &Machine, node: &NodeName, phase: Option<Phase>) -> bool {
+    phase == Some(Phase::Paused) && found.on.as_ref() == Some(node) && found.arriving.is_none()
+}
+
 impl<C: Cluster, P: Processes> Hand<C, P> {
     async fn run(mut self, id: &MachineId, job: Job, state: &State) -> Back {
         let mut captured = Vec::new();
@@ -12905,6 +12914,45 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.report(id, Phase::Paused);
     }
 
+    /// Orders warm each of `volumes` the storage server has not said what it
+    /// writes to on this link, when the machine is paused and the record has
+    /// it on this worker, not arriving here: disks of a storage server started
+    /// again since, which the machine's vmm asks for only at its resume,
+    /// though this worker heard them warm on the link before. Ordered as a
+    /// start orders them, so that a hold's wait for the server's word ends,
+    /// and a move's let-go finds them open. Only while the machine is this
+    /// worker's: before a move's switch its disks are this worker's to open,
+    /// as they were before the restart; after it, opening one would take the
+    /// volume from the vmm that took the machine over, which is what the
+    /// vmm's own rule (a held machine's block joined only at its resume)
+    /// guards. A running machine's vmm asks for its disks as its blocks join
+    /// again. Answers those ordered.
+    pub(super) fn warm_unsaid_if_paused_here(
+        &self,
+        id: &MachineId,
+        found: &Machine,
+        volumes: &[VolumeName],
+    ) -> Vec<VolumeName> {
+        let phase = self.running.as_ref().map(|running| running.phase);
+        if !warms_paused_disks(found, &self.node(), phase) {
+            return Vec::new();
+        }
+        let unsaid: Vec<VolumeName> = self.parts.link.heard.read(|heard| {
+            volumes
+                .iter()
+                .filter(|volume| !heard.says_what_it_writes(volume))
+                .cloned()
+                .collect()
+        });
+        if !unsaid.is_empty() {
+            tracing::info!(%id, disks = ?unsaid, "a paused machine's disks its storage server has not said what it writes to on this link are ordered warm");
+        }
+        for volume in &unsaid {
+            self.parts.link.order(Order::Warm(volume.clone()));
+        }
+        unsaid
+    }
+
     async fn held_still(
         &mut self,
         id: &MachineId,
@@ -13034,6 +13082,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // step over a layer it names between the two, which would then never
         // be made: so it is waited for before the machine is held, and the
         // machine runs on, untouched, when it is not heard in time.
+        let volumes: Vec<VolumeName> = lives.iter().map(|(volume, _)| volume.clone()).collect();
+        self.warm_unsaid_if_paused_here(id, &found, &volumes);
         let told = tokio::time::timeout(TOLD_WARM, async {
             let mut changes = self.parts.link.heard.changes();
             loop {
@@ -13061,8 +13111,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }),
         };
         if let Some(volume) = unsaid {
+            let left = match self.running.as_ref().map(|running| running.phase) {
+                Some(Phase::Paused) => "the machine stays paused here, untouched",
+                _ => "the machine runs on here, untouched",
+            };
             bail!(
-                "its storage server has not said what it writes {volume} to on this link within {} s: the machine runs on here, untouched",
+                "its storage server has not said what it writes {volume} to on this link within {} s: {left}",
                 TOLD_WARM.as_secs()
             );
         }

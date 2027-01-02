@@ -3025,6 +3025,69 @@ async fn a_running_machine_whose_disk_comes_back_late_is_hibernated() {
     staged.down().await;
 }
 
+/// Which holds open a paused machine's disks on a storage server started
+/// again (issue 3383): a paused machine's on this worker only. A machine
+/// handed over to another worker, or arriving here, or running, never: a
+/// machine left behind by a move takes nothing from the vmm that took it
+/// over, which the vmm's own rule guards.
+#[test]
+fn only_a_paused_machine_s_hold_on_its_own_worker_opens_its_disks() {
+    let node = crate::names::NodeName::from("worker-0");
+    let machine = |on: &str, arriving: bool| crate::state::Machine {
+        interrupt_controller: crate::state::InterruptController::GicV3,
+        most: None,
+        shape: crate::state::Shape {
+            cpus: 1,
+            memory: 1 << 20,
+            boot: "root".into(),
+            nets: Vec::new(),
+        },
+        boot: crate::state::Boot::Kernel {
+            kernel: "/kernel".into(),
+            command_line: String::new(),
+            assets: None,
+        },
+        disks: Vec::new(),
+        on: Some(crate::names::NodeName::from(on)),
+        phase: crate::state::Phase::Paused,
+        wanted: crate::state::Phase::Paused,
+        from: None,
+        regions: Vec::new(),
+        moving: None,
+        gently: None,
+        held_still_at_most: None,
+        ended: None,
+        arriving: arriving.then(|| crate::names::NodeName::from("worker-1")),
+        begin: None,
+    };
+    let paused = Some(crate::state::Phase::Paused);
+    let warms = crate::work::warms_paused_disks;
+    assert!(
+        warms(&machine("worker-0", false), &node, paused),
+        "paused, here"
+    );
+    assert!(
+        !warms(&machine("worker-1", false), &node, paused),
+        "handed over to another worker: a machine left behind here"
+    );
+    assert!(
+        !warms(&machine("worker-0", true), &node, paused),
+        "arriving here"
+    );
+    assert!(
+        !warms(
+            &machine("worker-0", false),
+            &node,
+            Some(crate::state::Phase::Running)
+        ),
+        "running: its vmm asks for its disks itself"
+    );
+    assert!(
+        !warms(&machine("worker-0", false), &node, None),
+        "no vmm here"
+    );
+}
+
 /// Issue 3383's running case, the hibernation asked while the storage
 /// server is away: it goes through once the server is back and the disk
 /// attached again.
