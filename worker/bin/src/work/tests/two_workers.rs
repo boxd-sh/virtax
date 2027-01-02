@@ -878,7 +878,11 @@ impl Side {
                         node: name.as_str().into(),
                         pools: virtax_images::open_pools(&pools)?,
                         scratch: directory.join("scratch"),
-                        reach: Arc::new(virtax_images::Public::default),
+                        // A registry the bench serves itself is on loopback.
+                        reach: Arc::new(|| {
+                            virtax_images::Public::default()
+                                .treating_as_public(std::net::Ipv4Addr::LOCALHOST.into())
+                        }),
                     })),
                     network: None,
                     nets: nets(),

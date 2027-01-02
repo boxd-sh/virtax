@@ -104,3 +104,90 @@ async fn a_disk_whose_dead_maker_leaves_is_made_by_the_next_and_names_it_no_more
     made_with_no_words(&bench, "dsk-left").await;
     bench.down().await;
 }
+
+/// A registry that answers every request as a busy one, asking to be asked
+/// again in an hour: a disk from one of its images waits on it, the maker's
+/// words on the disk saying so and staying as they are. Its image's name.
+fn busy_registry() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let at = listener.local_addr().expect("its address");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                return;
+            };
+            let mut asked = [0u8; 4096];
+            let _ = stream.read(&mut asked);
+            let _ = stream.write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    format!("{at}/held:1")
+}
+
+/// The maker held dead while its make still waits, its program running on:
+/// the words said for it take the place of its own, and once it is held
+/// alive again its own words are back and the dead words gone, though it has
+/// nothing new to say.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_maker_held_alive_again_puts_its_own_words_back_over_those_said_for_it() {
+    let bench = Bench::up(12, None).await;
+    let id = "dsk-held";
+    bench
+        .propose(cluster::change::Change::DiskFromImage(
+            cluster::DiskFromImage {
+                id: id.into(),
+                image: busy_registry(),
+                live: format!("{id}-live"),
+                ..Default::default()
+            },
+        ))
+        .await;
+    let own = bench
+        .patient(async {
+            loop {
+                if let Some(said) = waiting(&bench, id)
+                    && said.contains("429 Too Many Requests")
+                {
+                    return said;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the maker says the disk waits on its busy registry");
+    health(&bench, "worker-0", cluster::Found::Dead).await;
+    let dead = crate::real::waits_for_dead("worker-0");
+    let named = bench
+        .patient(async {
+            while waiting(&bench, id).as_ref() != Some(&dead) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    assert!(
+        named.is_ok(),
+        "the disk names its dead maker: it says {:?}",
+        waiting(&bench, id)
+    );
+    health(&bench, "worker-0", cluster::Found::Alive).await;
+    let back = bench
+        .patient(async {
+            while waiting(&bench, id).as_ref() != Some(&own) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    assert!(
+        back.is_ok(),
+        "the maker's own words are back: the disk says {:?}",
+        waiting(&bench, id)
+    );
+    assert!(
+        being_made(&bench, id),
+        "the disk still waits on its registry"
+    );
+    bench.down().await;
+}
