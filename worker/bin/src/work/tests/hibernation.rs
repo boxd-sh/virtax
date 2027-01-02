@@ -2925,3 +2925,120 @@ async fn a_machine_its_vmm_cannot_resume_after_a_hold_is_shown_paused_not_runnin
     .expect("the machine runs again once it can be resumed");
     staged.down().await;
 }
+
+/// A machine paused when its storage server starts again is hibernated and
+/// captured as one that was running then: its vmm asks for its disks only at
+/// its resume, so the hold orders them warm on the new link itself (issue
+/// 3383). The machine staged, paused when `paused`, its storage server
+/// started again; a running one's disk attached again, as its vmm's block
+/// joins again.
+async fn paused_across_a_storage_restart(number: u8, id: &str, paused: bool) -> Staged {
+    let mut staged = Staged::up(number).await;
+    staged.machine(id, SMALL).await;
+    if paused {
+        staged
+            .propose(cluster::change::Change::PauseMachine(
+                cluster::PauseMachine { machine: id.into() },
+            ))
+            .await;
+        staged.until_phase(id, model::Phase::Paused).await;
+    }
+    staged.restart_storage(false).await;
+    if !paused {
+        // As a running machine's vmm does once its block's link broke: it
+        // attaches the disk again to the storage server started again. A
+        // paused machine's vmm attaches nothing until its resume.
+        attach_again(&staged, id).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    staged
+}
+
+/// Attaches `id`'s disk to the storage server, as its vmm's block does when
+/// it is joined again.
+async fn attach_again(staged: &Staged, id: &str) {
+    let socket = staged.directory.path().join("blocks.sock");
+    let attached = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let mut client = virtax_storage::storage_client::StorageClient::new(
+                virtax_program::unix_channel(&socket),
+            );
+            let asked = client
+                .attach(virtax_storage::AttachRequest {
+                    volume: format!("dsk-{id}"),
+                    r#as: String::from("boot"),
+                    machine: id.to_owned(),
+                })
+                .await;
+            match asked {
+                Ok(_) => return,
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+    })
+    .await;
+    assert!(attached.is_ok(), "the disk is attached again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_paused_across_a_storage_restart_is_hibernated() {
+    let staged = paused_across_a_storage_restart(42, "mch-3383-h", true).await;
+    staged.hibernate("mch-3383-h").await;
+    staged
+        .until_phase("mch-3383-h", model::Phase::Hibernated)
+        .await;
+    staged.wake_and_compare("mch-3383-h").await;
+    staged.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_paused_across_a_storage_restart_is_captured() {
+    let staged = paused_across_a_storage_restart(43, "mch-3383-c", true).await;
+    staged.capture("mch-3383-c", "pnt-3383-c").await;
+    staged.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_running_across_a_storage_restart_is_hibernated() {
+    let staged = paused_across_a_storage_restart(44, "mch-3383-r", false).await;
+    staged.hibernate("mch-3383-r").await;
+    staged
+        .until_phase("mch-3383-r", model::Phase::Hibernated)
+        .await;
+    staged.down().await;
+}
+
+/// Issue 3383's running case: the machine's disk attached again only after
+/// the hold's wait for the storage server's word ran out, as a vmm's rejoin
+/// that took long does: the hibernation goes through once it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_machine_whose_disk_comes_back_late_is_hibernated() {
+    let mut staged = Staged::up(45).await;
+    staged.machine("mch-3383-l", SMALL).await;
+    staged.restart_storage(false).await;
+    staged.hibernate("mch-3383-l").await;
+    tokio::time::sleep(crate::work::TOLD_WARM + Duration::from_secs(2)).await;
+    attach_again(&staged, "mch-3383-l").await;
+    staged
+        .until_phase("mch-3383-l", model::Phase::Hibernated)
+        .await;
+    staged.down().await;
+}
+
+/// Issue 3383's running case, the hibernation asked while the storage
+/// server is away: it goes through once the server is back and the disk
+/// attached again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_machine_s_hibernation_asked_while_its_storage_server_is_away_goes_through() {
+    let mut staged = Staged::up(46).await;
+    staged.machine("mch-3383-a", SMALL).await;
+    staged.stop_storage().await;
+    staged.hibernate("mch-3383-a").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    staged.start_storage(false);
+    attach_again(&staged, "mch-3383-a").await;
+    staged
+        .until_phase("mch-3383-a", model::Phase::Hibernated)
+        .await;
+    staged.down().await;
+}

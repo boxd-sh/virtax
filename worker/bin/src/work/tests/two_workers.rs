@@ -4385,3 +4385,60 @@ async fn a_panic_in_a_runtime_of_the_bench_fails_its_waits_at_once_with_its_word
     };
     bench.down().await;
 }
+
+/// A machine paused when its worker's storage server starts again is moved
+/// off that worker as one that was running then (issue 3383): the move's
+/// hold waits for nothing the paused machine's vmm never asks for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_paused_across_a_storage_restart_is_moved() {
+    let mut bench = Bench::up(0, None).await;
+    let machine = "mch-3383-m";
+    bench.machine(machine, "worker-0").await;
+    bench
+        .propose(cluster::change::Change::PauseMachine(
+            cluster::PauseMachine {
+                machine: machine.into(),
+            },
+        ))
+        .await;
+    let paused = bench
+        .patient(async {
+            while !bench
+                .placed(machine)
+                .is_some_and(|placed| placed.phase() == model::Phase::Paused)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    assert!(paused.is_ok(), "paused: {:?}", bench.placed(machine));
+    bench.stop_storage(0).await;
+    bench.start_storage(0);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    bench
+        .move_to(machine, "worker-1", Hold::Generous)
+        .await
+        .expect("the cluster takes the move");
+    let moved = bench
+        .patient(async {
+            loop {
+                if bench.placed(machine).is_some_and(|placed| {
+                    placed.on.as_deref() == Some("worker-1")
+                        && placed.moving.is_none()
+                        && placed.arriving.is_none()
+                }) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+    if moved.is_err() {
+        bench.fail(&format!(
+            "the paused machine is not moved off the worker whose storage server started again: {:?}, its worker says: {:?}",
+            bench.placed(machine),
+            crate::waiting::reason(&MachineId::from(machine), crate::waiting::Source::Worker)
+        ));
+    }
+    bench.down().await;
+}
