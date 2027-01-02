@@ -1308,6 +1308,8 @@ struct Shared<C, P> {
     in_background: Mutex<BTreeSet<Background>>,
     /// When the host's outside table was last looked at.
     outside_looked: Mutex<Option<Instant>>,
+    /// The one writer of the outside table's set of nets.
+    outside_set: virtax_network::OutsideSetWriter,
     /// When the connections machines opened from published ports were last
     /// looked at for those gone by the host's own measure.
     own_swept: Mutex<Option<Instant>>,
@@ -2397,34 +2399,25 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Writes the outside table's set to hold the cluster's own nets of the
     /// last apply, for an earlier build given again: that build's rules name
     /// the set, and it fills it only at its first apply. No rule of this
-    /// build names it. The network's lock is taken only to read what is due
-    /// and to record it: nft runs with no lock held, on the caller's thread,
-    /// which is never the loop's. `always` writes it whatever was written
-    /// last, as the worker's stop does.
-    fn keep_the_outside_set(&self, always: bool) {
+    /// build names it. One writer writes it ([`virtax_network::OutsideSetWriter`]),
+    /// one write at a time, each bounded, the network's lock taken only to
+    /// read what is due and to record it; on the caller's thread, never the
+    /// loop's. `at_the_stop` is the stop's write: it waits a little for a
+    /// write running, kills it, writes the set whatever was written last, and
+    /// no write comes after it.
+    fn keep_the_outside_set(&self, at_the_stop: bool) {
         let Some(network) = &self.parts.network else {
             return;
         };
-        let due = {
-            let network = network.lock().expect("the network is not poisoned");
-            match always {
-                true => network.outside_set_meant(),
-                false => network.outside_set_due(),
-            }
+        let written = match at_the_stop {
+            true => self.outside_set.keep_at_the_stop(network),
+            false => self.outside_set.keep(network, false),
         };
-        let Some(nets) = due else {
-            return;
-        };
-        match virtax_network::keep_outside_set(&nets) {
-            Ok(()) => network
-                .lock()
-                .expect("the network is not poisoned")
-                .outside_set_kept(nets),
-            Err(error) => {
-                tracing::warn!(
-                    "the outside card's set of nets, kept for an earlier build given again, cannot be written: while it cannot, that build, given again, would send what the nets since its last write send out untranslated until its first apply; it is tried again at the next look: {error:#}"
-                );
-            }
+        if let Err(error) = written {
+            tracing::warn!(
+                at_the_stop,
+                "the outside card's set of nets, kept for an earlier build given again, cannot be written: while it cannot, that build, given again, would send what the nets since its last write send out untranslated until its first apply; it is tried again at the next look: {error:#}"
+            );
         }
     }
 
@@ -4570,6 +4563,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 using: Mutex::default(),
                 in_background: Mutex::default(),
                 outside_looked: Mutex::default(),
+                outside_set: virtax_network::OutsideSetWriter::default(),
                 own_swept: Mutex::default(),
                 outside_unread: AtomicBool::new(false),
                 routed: Mutex::default(),

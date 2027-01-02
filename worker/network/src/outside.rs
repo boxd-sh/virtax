@@ -330,17 +330,94 @@ fn listing(addresses: impl IntoIterator<Item = Ipv4Addr>) -> String {
         .join(", ")
 }
 
-/// Writes the set `nets` of the outside card's table to hold `nets` alone:
-/// nothing of this build's rules refers to it. It is kept for an earlier
-/// build given again, whose rules do, by the worker's look, outside the
-/// network's lock and off every apply.
-pub(crate) fn keep_set(nets: &BTreeSet<Ipv4Addr>) -> Result<(), Error> {
+/// How long one write of the set may take before its nft is killed: sixty
+/// times the longest seen (52 ms), and far inside a worker's stop timeout.
+pub(crate) const SET_WRITTEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Writes the set `nets` of the outside card's table to hold `nets` alone,
+/// within `bound`: nothing of this build's rules refers to it. It is kept for
+/// an earlier build given again, whose rules do. The nft run is named in
+/// `running` for as long as it runs, so that a stop can kill it; one that
+/// has not ended within `bound` is killed here.
+pub(crate) fn keep_set(
+    nets: &BTreeSet<Ipv4Addr>,
+    bound: std::time::Duration,
+    running: &std::sync::Mutex<Option<u32>>,
+) -> Result<(), Error> {
     let mut ruleset = format!("flush set {TABLE} nets\n");
     let listed = listing(nets.iter().copied());
     if !listed.is_empty() {
         ruleset.push_str(&format!("add element {TABLE} nets {{ {listed} }}\n"));
     }
-    nft(&ruleset)
+    nft_within(&ruleset, bound, running)
+}
+
+/// `nft -f -` of `ruleset`, killed and waited for when it has not ended
+/// within `bound`. Its pid is in `running` from its start until it is waited
+/// for, and taken out under the same lock as the wait: whoever kills the pid
+/// found there kills this nft, never a process given the pid after it.
+fn nft_within(
+    ruleset: &str,
+    bound: std::time::Duration,
+    running: &std::sync::Mutex<Option<u32>>,
+) -> Result<(), Error> {
+    let failed = |error: std::io::Error| Error::Nft(error.to_string());
+    let began = std::time::Instant::now();
+    let mut child = program()
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(failed)?;
+    *running
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child.id());
+    let written = child
+        .stdin
+        .take()
+        .ok_or_else(|| Error::Nft("nft took no input".to_owned()))
+        .and_then(|mut input| input.write_all(ruleset.as_bytes()).map_err(failed));
+    let ended = loop {
+        {
+            let mut named = running
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    *named = None;
+                    break Ok(status);
+                }
+                Ok(None) if began.elapsed() >= bound => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    *named = None;
+                    break Err(Error::Nft(format!(
+                        "nft did not end within {} ms, and was killed",
+                        bound.as_millis()
+                    )));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    *named = None;
+                    break Err(failed(error));
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    let status = ended?;
+    written?;
+    if !status.success() {
+        let mut said = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = std::io::Read::read_to_string(&mut stderr, &mut said);
+        }
+        return Err(Error::Nft(said.trim().to_owned()));
+    }
+    Ok(())
 }
 
 /// Whether the host has the worker's table as it was last written: the rule

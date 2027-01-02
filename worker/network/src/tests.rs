@@ -7956,10 +7956,15 @@ fn the_build_before_given_again_translates_a_machine_carried_since_once_a_look_k
             .outside_set_due()
             .expect("due once the apply named nets");
         assert!(due.contains(&machine), "{due:?}");
-        crate::keep_outside_set(&due).expect("the look writes the set");
-        carded.network.outside_set_kept(due);
+        let network = std::sync::Mutex::new(carded.network);
+        let writer = crate::OutsideSetWriter::default();
+        assert!(
+            writer
+                .keep(&network, false)
+                .expect("the look writes the set")
+        );
         assert_eq!(
-            carded.network.outside_set_due(),
+            network.lock().expect("the network").outside_set_due(),
             None,
             "and it is due no more"
         );
@@ -8049,6 +8054,218 @@ fn a_block_given_with_host_bits_is_written_and_found_masked() {
         assert!(
             crate::outside_holds(&card, block, unanswered).expect("nft runs"),
             "found whole, not gone"
+        );
+    });
+}
+
+/// An nft that, asked to write, says its pid in `pid` and never ends.
+fn hanging_nft(pid: &std::path::Path) -> std::path::PathBuf {
+    let hanging = std::env::temp_dir().join(format!(
+        "vx-nft-hangs-{}-{}",
+        std::process::id(),
+        pid.file_name().and_then(|name| name.to_str()).unwrap_or("")
+    ));
+    std::fs::write(
+        &hanging,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = -f ] || exec nft \"$@\"\necho $$ > {}\nexec sleep 60\n",
+            pid.display()
+        ),
+    )
+    .expect("the hanging nft");
+    std::fs::set_permissions(
+        &hanging,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+    )
+    .expect("runnable");
+    hanging
+}
+
+/// Whether the process `pid` is still there, a zombie not waited for
+/// included.
+fn alive(pid: &str) -> bool {
+    std::path::Path::new(&format!("/proc/{}", pid.trim())).exists()
+}
+
+/// The addresses the outside table's set holds on the host now.
+fn set_on_the_host() -> String {
+    nft(&["list", "set", "ip", "virtax-net", "nets"]).unwrap_or_default()
+}
+
+/// The stop's write of the set is bounded: an nft that never ends is killed
+/// within the bound, the stop goes on, and what it did not write is not
+/// recorded as written.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_stops_write_of_the_set_ends_within_its_bound_though_nft_hangs() {
+    isolated("set-stop-hangs", |settings| {
+        let name = tap("vx-set-h");
+        let mut carded = carded(settings, &name);
+        carded.network.apply(&routes(&name)).expect("apply");
+        let network = std::sync::Mutex::new(carded.network);
+        let writer = crate::OutsideSetWriter::default();
+        let pid = std::env::temp_dir().join(format!("vx-set-hangs-{}.pid", std::process::id()));
+        let hanging = hanging_nft(&pid);
+        crate::outside::NFT.with(|nft| *nft.borrow_mut() = Some(hanging.clone()));
+        let began = std::time::Instant::now();
+        let written = writer.keep_at_the_stop(&network);
+        let took = began.elapsed();
+        crate::outside::NFT.with(|nft| *nft.borrow_mut() = None);
+        assert!(
+            written.is_err(),
+            "the write is said to have failed: {written:?}"
+        );
+        assert!(
+            took < crate::STOP_WAITS + Duration::from_secs(4),
+            "the stop went on within its bound: {took:?}"
+        );
+        let pid = std::fs::read_to_string(&pid).expect("the hanging nft said its pid");
+        assert!(!alive(&pid), "its nft is killed and waited for");
+        assert!(
+            network
+                .lock()
+                .expect("the network")
+                .outside_set_due()
+                .is_some(),
+            "what was not written is not recorded as written"
+        );
+        drop(std::fs::remove_file(&hanging));
+    });
+}
+
+/// The stop does not wait for a write already running longer than
+/// STOP_WAITS: it kills that write's nft, writes the set itself, and no
+/// write comes after it.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_stop_kills_a_write_that_hangs_and_writes_the_set_itself() {
+    isolated("set-stop-kills", |settings| {
+        let name = tap("vx-set-k");
+        let mut carded = carded(settings, &name);
+        carded.network.apply(&routes(&name)).expect("apply");
+        let network = std::sync::Mutex::new(carded.network);
+        let writer = crate::OutsideSetWriter::default();
+        let pid = std::env::temp_dir().join(format!("vx-set-kills-{}.pid", std::process::id()));
+        let hanging = hanging_nft(&pid);
+        std::thread::scope(|scope| {
+            let look = scope.spawn(|| {
+                crate::outside::NFT.with(|nft| *nft.borrow_mut() = Some(hanging.clone()));
+                writer.keep(&network, false)
+            });
+            let waiting = std::time::Instant::now();
+            while !pid.exists() && waiting.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(pid.exists(), "the look's nft runs, and hangs");
+            let began = std::time::Instant::now();
+            let stopped = writer.keep_at_the_stop(&network);
+            let took = began.elapsed();
+            assert_eq!(stopped.ok(), Some(true), "the stop wrote the set itself");
+            assert!(
+                took >= crate::STOP_WAITS && took < crate::STOP_WAITS + Duration::from_millis(800),
+                "it waited STOP_WAITS for the look, no longer: {took:?}"
+            );
+            let looked = look.join().expect("the look's thread");
+            assert!(looked.is_err(), "the look's write is killed: {looked:?}");
+        });
+        let pid = std::fs::read_to_string(&pid).expect("its pid");
+        assert!(!alive(&pid), "the look's nft is gone");
+        assert!(
+            set_on_the_host().contains("10.1.2.3"),
+            "{}",
+            set_on_the_host()
+        );
+        assert_eq!(
+            writer.keep(&network, false).ok(),
+            Some(false),
+            "no write after the stop's"
+        );
+        drop(std::fs::remove_file(&hanging));
+    });
+}
+
+/// Two writes of the set made to cross (the look's read before an apply
+/// adds a net, the after-apply write's read after it): they go one at a
+/// time, so the set on the host holds the new net when both are done, or
+/// the set is due again. Never the old set on the host and the new one
+/// recorded.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn two_writes_of_the_set_never_leave_an_older_set_last() {
+    isolated("set-crossed", |settings| {
+        let name = tap("vx-set-x");
+        let mut carded = carded(settings, &name);
+        let new = Ipv4Addr::new(10, 1, 2, 9);
+        let before = routes(&name);
+        let mut after = before.clone();
+        let mut another = after.nets[1].clone();
+        another.address = new;
+        after.nets.push(another);
+        carded.network.apply(&before).expect("apply");
+        let network = std::sync::Mutex::new(carded.network);
+        let writer = crate::OutsideSetWriter::default();
+        let barrier = || std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (older_at_nft, older_go, newer_at_record, newer_go) =
+            (barrier(), barrier(), barrier(), barrier());
+        let newer_reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook: std::sync::Arc<
+            dyn Fn(crate::set_writer::Stage, &BTreeSet<Ipv4Addr>) + Send + Sync,
+        > = {
+            let (older_at_nft, older_go) = (older_at_nft.clone(), older_go.clone());
+            let (newer_at_record, newer_go) = (newer_at_record.clone(), newer_go.clone());
+            let reached = newer_reached.clone();
+            std::sync::Arc::new(move |stage, nets| match (stage, nets.contains(&new)) {
+                (crate::set_writer::Stage::BeforeNft, false) => {
+                    older_at_nft.wait();
+                    older_go.wait();
+                }
+                (crate::set_writer::Stage::BeforeRecord, true) => {
+                    reached.store(true, std::sync::atomic::Ordering::SeqCst);
+                    newer_at_record.wait();
+                    newer_go.wait();
+                }
+                _ => {}
+            })
+        };
+        writer.hold_at(hook);
+        std::thread::scope(|scope| {
+            let older = scope.spawn(|| writer.keep(&network, true));
+            older_at_nft.wait();
+            network
+                .lock()
+                .expect("the network")
+                .apply(&after)
+                .expect("an apply adds a net");
+            let newer = scope.spawn(|| writer.keep(&network, false));
+            // Without one write at a time, the newer write runs its nft now and
+            // waits before its record; with it, it waits for the older one.
+            let waiting = std::time::Instant::now();
+            while !newer_reached.load(std::sync::atomic::Ordering::SeqCst)
+                && waiting.elapsed() < Duration::from_millis(500)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let crossed = newer_reached.load(std::sync::atomic::Ordering::SeqCst);
+            if crossed {
+                newer_at_record.wait();
+            }
+            older_go.wait();
+            older.join().expect("the older write").expect("written");
+            if !crossed {
+                newer_at_record.wait();
+            }
+            newer_go.wait();
+            newer.join().expect("the newer write").expect("written");
+        });
+        let on_the_host = set_on_the_host();
+        let due = network.lock().expect("the network").outside_set_due();
+        assert!(
+            on_the_host.contains(&new.to_string()) || due.is_some(),
+            "the new net is on the host, or the set is due again: host {on_the_host}, due {due:?}"
+        );
+        assert!(
+            on_the_host.contains(&new.to_string()),
+            "one at a time, the newer write lands last: {on_the_host}"
         );
     });
 }

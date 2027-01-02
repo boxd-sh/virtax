@@ -10,6 +10,8 @@ mod naming;
 mod netlink;
 mod network;
 mod outside;
+mod set_writer;
+pub use set_writer::{OutsideSetWriter, STOP_WAITS};
 mod programs;
 mod shut;
 mod single_node;
@@ -53,16 +55,4 @@ pub use outside::keep_unanswered_at_the_edge;
 /// When nft cannot be run.
 pub fn outside_holds(card: &CardName, block: Block, unanswered: bool) -> Result<bool, Error> {
     outside::holds(card, block, unanswered)
-}
-
-/// Writes the outside table's set to hold `nets` alone, for an earlier build
-/// given again: by a caller that holds no lock of the network's.
-///
-/// # Errors
-///
-/// When nft cannot be run or refuses the write.
-pub fn keep_outside_set(
-    nets: &std::collections::BTreeSet<std::net::Ipv4Addr>,
-) -> Result<(), Error> {
-    outside::keep_set(nets)
 }
