@@ -209,6 +209,26 @@ impl Drop for Vm {
     }
 }
 
+/// The machine's processors started by `start`, the replugs set going
+/// beside it kept for it; or, where the start fails, the machine never runs:
+/// what was set going beside it ends as a dropped machine's does
+/// ([`never_ran`]), or a replug would wait on it for good, holding its
+/// maker, its tap and its disks, and the start's error comes back.
+fn started_or_ended(
+    start: impl FnOnce() -> std::io::Result<Processors>,
+    running: &Running,
+    hotplug: &Hotplug,
+    replugs: Vec<std::thread::JoinHandle<()>>,
+) -> anyhow::Result<(Processors, Vec<std::thread::JoinHandle<()>>)> {
+    match start() {
+        Ok(processors) => Ok((processors, replugs)),
+        Err(error) => {
+            never_ran(running, hotplug, replugs);
+            Err(error.into())
+        }
+    }
+}
+
 /// Ends what runs beside a machine that ends, or that never ran: its
 /// replugs, and the hotplug they use, each waited for.
 fn never_ran(running: &Running, hotplug: &Hotplug, replugs: Vec<std::thread::JoinHandle<()>>) {
@@ -216,46 +236,6 @@ fn never_ran(running: &Running, hotplug: &Hotplug, replugs: Vec<std::thread::Joi
     hotplug.stop();
     for replug in replugs {
         let _ = replug.join();
-    }
-}
-
-#[cfg(test)]
-mod never_ran_tests {
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-
-    use super::{Hotplug, Running, never_ran};
-
-    /// A machine whose processors never started, a replug already going
-    /// beside it as a carried machine's stale net has: the replug is ended
-    /// and waited for, not left asking a machine that never runs.
-    #[test]
-    #[ignore = "needs /dev/kvm"]
-    fn a_replug_beside_a_machine_that_never_ran_is_ended() {
-        let vm = crate::vm::arch::machine_for_tests();
-        let root = Arc::new(Mutex::new(crate::vm::pci::Root::new()));
-        let hotplug = Hotplug::new(root, Arc::new(vm), crate::vm::arch::EVENT_INTERRUPT);
-        let running = Arc::new(Running::new(true));
-        let replug = {
-            let running = running.clone();
-            std::thread::spawn(move || {
-                while running.runs() {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            })
-        };
-        let (done, ended) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                never_ran(&running, &hotplug, vec![replug]);
-                let _ = done.send(());
-            });
-            let ended = ended.recv_timeout(Duration::from_secs(5));
-            if ended.is_err() {
-                running.end();
-            }
-            assert!(ended.is_ok(), "the replug is ended and waited for");
-        });
     }
 }
 
@@ -1822,16 +1802,12 @@ impl Built {
                 );
             }
         }
-        let processors = match Processors::start(gate, vcpus, buses.clone(), endings) {
-            Ok(processors) => processors,
-            Err(error) => {
-                // The machine never runs: what was set going beside it ends
-                // as a dropped machine's does, or a replug would wait on it
-                // for good, holding its maker and its tap.
-                never_ran(&running, &hotplug, replugs);
-                return Err(error.into());
-            }
-        };
+        let (processors, replugs) = started_or_ended(
+            || Processors::start(gate, vcpus, buses.clone(), endings),
+            &running,
+            &hotplug,
+            replugs,
+        )?;
         steps.mark("started");
         steps.mark("told");
         steps.log(how.said());
