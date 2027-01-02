@@ -4222,6 +4222,19 @@ struct RegisterNotTaken(String);
 #[error("its processors lack what the machine's processors were shown: {}", .0.join(", "))]
 struct CannotShowHere(Vec<String>);
 
+/// A start the vmm refused because the state it restores is not of the
+/// machine as it is made, in the vmm's words: refused on every host.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct StateUnlikeHere(String);
+
+/// Why a status of the vmm says the state is not of the machine, if it says
+/// so.
+fn state_unlike(status: &tonic::Status) -> Option<String> {
+    virtax_program::failure_detail::<vmm::StateUnlike>(status, "virtax.vmm.StateUnlike")
+        .map(|unlike| unlike.why)
+}
+
 /// What a status of the vmm says this host's processors lack, if it says so.
 fn cannot_show_here(status: &tonic::Status) -> Option<Vec<String>> {
     virtax_program::failure_detail::<vmm::CannotShow>(status, "virtax.vmm.CannotShow")
@@ -4230,8 +4243,16 @@ fn cannot_show_here(status: &tonic::Status) -> Option<Vec<String>> {
 
 /// Why this worker can never start the machine, where a start's or an
 /// arrival's refusal says so: a register of its state this host's KVM does not
-/// take, or what its processors were shown that this host's cannot show.
+/// take, what its processors were shown that this host's cannot show, or a
+/// state not of the machine as it is made, which no worker starts.
 fn never_here(error: &anyhow::Error) -> Option<String> {
+    never_starts(error).map(|(why, _)| why)
+}
+
+/// Why a start's refusal says the machine never starts as it is, and whether
+/// that is for this worker alone (false: on any worker, its state not of the
+/// machine).
+fn never_starts(error: &anyhow::Error) -> Option<(String, bool)> {
     error
         .downcast_ref::<CannotShowHere>()
         .map(ToString::to_string)
@@ -4239,6 +4260,12 @@ fn never_here(error: &anyhow::Error) -> Option<String> {
             error
                 .downcast_ref::<RegisterNotTaken>()
                 .map(ToString::to_string)
+        })
+        .map(|why| (why, true))
+        .or_else(|| {
+            error
+                .downcast_ref::<StateUnlikeHere>()
+                .map(|unlike| (unlike.to_string(), false))
         })
 }
 
@@ -4253,10 +4280,27 @@ fn ended_at_its_start(error: &anyhow::Error) -> Option<String> {
         .or_else(|| never_here(error))
 }
 
-/// The words a start this worker `node` can never make is given up with: that
-/// it can never start the machine here, and why.
-fn never_started_here(node: &NodeName, why: &str) -> String {
-    format!("{node} can never start the machine: {why}")
+/// The words a start that can never be made is given up with, and why: that
+/// this worker can never start the machine, or, `here` false, that no worker
+/// can from its state.
+fn never_started_here(why: &str, here: bool) -> String {
+    match here {
+        true => format!("this worker can never start the machine: {why}"),
+        false => format!("the machine can never start from its state: {why}"),
+    }
+}
+
+/// Whether a start of `wanted` this worker can never make is given up at its
+/// first end under `rules`: where the record takes the start called off. A
+/// start (the record has it stopped) from the eleventh rules; a wake from a
+/// state from the fourteenth, as before them the record keeps a wake called
+/// off wanted running, and it is backed off as any end at a start.
+fn gives_up_at_once(wanted: &Machine, rules: u32) -> bool {
+    let woken = wanted.phase == Phase::Hibernated
+        && wanted.from.is_some()
+        && matches!(wanted.wanted, Phase::Running | Phase::Paused);
+    (is_a_start(wanted) && virtax_cluster::rules::eleventh_number(rules))
+        || (woken && virtax_cluster::rules::fourteenth_number(rules))
 }
 
 /// The register a status of the vmm says this host does not take, if any.
@@ -10748,28 +10792,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 // A register of the state this host's KVM does not take ends
                 // such a start too: no state of the machine runs here as it is.
                 match res {
-                    // From the eleventh rules, a start this worker can never
-                    // make (what the machine's processors were shown that this
-                    // host's cannot show, a register its KVM does not take) is
-                    // given up at its first end, in words, and not tried again
-                    // here; the machine is wanted stopped with them.
+                    // A start this worker can never make (what the machine's
+                    // processors were shown that this host's cannot show, a
+                    // register its KVM does not take) is given up at its
+                    // first end, in words, where the record takes that: a
+                    // start from the eleventh rules, a wake from the
+                    // fourteenth. It is also counted as an end, so that a
+                    // pass before the record agrees waits, as after any end.
                     Err(error)
-                        if !matches!(wanted.phase, Phase::Running | Phase::Paused)
-                            && virtax_cluster::rules::eleventh_number(
-                                self.parts.cluster.rules(),
-                            )
-                            && let Some(never) = never_here(&error) =>
+                        if gives_up_at_once(wanted, self.parts.cluster.rules())
+                            && let Some((never, here)) = never_starts(&error) =>
                     {
-                        let why = never_started_here(&self.node(), &never);
+                        let why = never_started_here(&never, here);
                         tracing::warn!(%id, why, "the machine's start is given up at once: this worker can never start it");
                         waiting::over(id, waiting::Source::Worker);
-                        waiting::over(id, waiting::Source::Ended);
                         self.parts.cluster.register(Change::Stayed {
                             machine: id.clone(),
                             why,
                             doing: crate::state::Doing::Start,
                             point: None,
                         });
+                        self.ended = Some(Some(never));
                     }
                     Err(error)
                         if ended_at_its_start(&error).is_some()
@@ -12875,6 +12918,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     }
                     if let Some(lacks) = cannot_show_here(&status) {
                         return anyhow::Error::new(CannotShowHere(lacks));
+                    }
+                    if let Some(why) = state_unlike(&status) {
+                        return anyhow::Error::new(StateUnlikeHere(why));
                     }
                     match virtax_program::failure_detail::<machine::CannotStart>(
                         &status,

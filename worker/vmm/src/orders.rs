@@ -398,6 +398,16 @@ fn not_started(error: &anyhow::Error) -> Status {
     if let Some(cannot) = error.downcast_ref::<crate::vm::CannotShow>() {
         return cannot_show(cannot.0.clone());
     }
+    if let Some(unlike) = error.downcast_ref::<crate::vm::StateUnlike>() {
+        return failure(
+            Code::FailedPrecondition,
+            unlike.0.clone(),
+            "virtax.vmm.StateUnlike",
+            &proto::StateUnlike {
+                why: unlike.0.clone(),
+            },
+        );
+    }
     match error.downcast_ref::<crate::vm::NotTaken>() {
         Some(not) => failure(
             Code::FailedPrecondition,

@@ -347,15 +347,15 @@ fn named(controller: saved::InterruptController) -> &'static str {
 
 pub fn restore_chips(_vm: &VmFd, irqchip: &Irqchip, saved: &saved::Chips) -> anyhow::Result<()> {
     let was = saved.interrupt_controller();
-    // A machine keeps its interrupt controller for life, and a worker builds
-    // one its host gives: one it was made with that this host does not give
-    // never runs here.
+    // The worker builds the interrupt controller the machine's needs name,
+    // on any host: a state made with another is not of the machine as it is
+    // made, and is refused wherever it is restored.
     if was != irqchip.controller() {
-        return Err(crate::vm::CannotShow(vec![format!(
-            "the {} interrupt controller the machine was made with (this host builds a {})",
+        return Err(crate::vm::StateUnlike(format!(
+            "the state was made with a {} and the machine needs a {}",
             named(was),
             named(irqchip.controller())
-        )])
+        ))
         .into());
     }
     match irqchip {

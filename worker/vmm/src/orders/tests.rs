@@ -1322,6 +1322,26 @@ fn what_this_host_cannot_show_is_said_as_such_at_a_start() {
     );
 }
 
+/// A start or a restore refused for a state not of the machine as it is made
+/// says so in its own kind (StateUnlike), never as what this host lacks.
+#[test]
+fn a_state_not_of_the_machine_is_said_as_such_at_a_start() {
+    const WHY: &str = "the state was made with a gic-v2 and the machine needs a gic-v3";
+    let refused =
+        anyhow::Error::new(crate::vm::StateUnlike(String::from(WHY))).context("the chips");
+    let status = super::not_started(&refused);
+    let unlike =
+        virtax_program::failure_detail::<proto::StateUnlike>(&status, "virtax.vmm.StateUnlike")
+            .expect("named as a state not of the machine");
+    assert_eq!(unlike.why, WHY);
+    assert_eq!(status.message(), WHY);
+    assert!(
+        virtax_program::failure_detail::<proto::CannotShow>(&status, "virtax.vmm.CannotShow")
+            .is_none(),
+        "not said as what this host lacks"
+    );
+}
+
 /// Sets the taken machine's phase and whether its pause holds it still, and
 /// tells whoever watches the holding.
 fn phase_of(orders: &Orders, phase: Phase, still: bool) {

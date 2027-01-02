@@ -1883,12 +1883,18 @@ pub struct Prepared(Built);
 #[error("this host does not take the machine's {0}")]
 pub struct NotTaken(pub String);
 
-/// What a machine's processors were shown, or what it was made with, that
-/// this host cannot give, each named: no state of the machine runs on this
-/// host, however often it is tried.
+/// What a machine's processors were shown that this host cannot give, each
+/// named: no state of the machine runs on this host, however often it is
+/// tried.
 #[derive(Debug, thiserror::Error)]
 #[error("this host's processors lack what the machine's processors were shown: {}", .0.join(", "))]
 pub struct CannotShow(pub Vec<String>);
+
+/// A state that is not of the machine as it is made, in words: it is
+/// refused on every host, not for anything of this one.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct StateUnlike(pub String);
 
 /// What a save does with a processor caught in system management mode while
 /// it holds a hypervisor its machine runs itself, which KVM cannot be given

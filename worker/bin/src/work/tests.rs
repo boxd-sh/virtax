@@ -1358,6 +1358,10 @@ struct StartsOf {
     /// What every start refuses as this host's processors lacking it, as a
     /// vmm that restores a state shown more than they can show (CannotShow).
     cannot_show: Mutex<Option<Vec<String>>>,
+    /// Why every start refuses the state as not of the machine as it is
+    /// made, as a vmm restoring an arm64 state of another interrupt
+    /// controller than the machine needs (StateUnlike).
+    state_unlike: Mutex<Option<String>>,
     asked: std::sync::atomic::AtomicUsize,
     /// The vmms are of a build that cannot be built ahead for a machine.
     old: std::sync::atomic::AtomicBool,
@@ -1739,6 +1743,15 @@ impl Vmm for FakeVmm {
         let cannot_show = self.6.cannot_show.lock().unwrap().clone();
         if let Some(lacks) = cannot_show {
             return Err(cannot_show_here(lacks));
+        }
+        let unlike = self.6.state_unlike.lock().unwrap().clone();
+        if let Some(why) = unlike {
+            return Err(virtax_program::failure(
+                tonic::Code::FailedPrecondition,
+                why.clone(),
+                "virtax.vmm.StateUnlike",
+                &vmm::StateUnlike { why },
+            ));
         }
         let cannot_build = self.6.cannot_build.lock().unwrap().clone();
         if let Some(why) = cannot_build {

@@ -639,7 +639,7 @@ async fn from_the_eleventh_rules_a_start_this_worker_can_never_make_is_given_up_
         [(
             crate::state::Doing::Start,
             format!(
-                "worker-0 can never start the machine: its processors lack what the machine's processors were shown: {LACKS}"
+                "this worker can never start the machine: its processors lack what the machine's processors were shown: {LACKS}"
             )
         )]
     );
@@ -658,6 +658,39 @@ async fn from_the_eleventh_rules_a_start_this_worker_can_never_make_is_given_up_
         1,
         "called off once"
     );
+    ending.end().await;
+}
+
+/// A start whose state is not of the machine as it is made (an arm64 state
+/// of another interrupt controller than the machine needs) is given up at its
+/// first end too, in words of the state, never of this worker's host.
+#[tokio::test]
+async fn a_start_from_a_state_not_of_the_machine_is_given_up_at_its_first_end_in_its_words() {
+    const WHY: &str = "the state was made with a gic-v2 and the machine needs a gic-v3";
+    let ending = Ending::with("state-unlike", |starts| {
+        *starts.state_unlike.lock().unwrap() = Some(String::from(WHY));
+    })
+    .await;
+    ending.local.at_the_eleventh_rules();
+    let given_up = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let off = called_off(&ending.local, &ending.id);
+            if !off.is_empty() {
+                return off;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the start is called off");
+    assert_eq!(
+        given_up,
+        [(
+            crate::state::Doing::Start,
+            format!("the machine can never start from its state: {WHY}")
+        )]
+    );
+    assert_eq!(ending.starts(), 1, "given up at its first end");
     ending.end().await;
 }
 
