@@ -1159,7 +1159,7 @@ mod made {
                     assert!(
                         matches!(&waits[..], [Some(why), None] if why.starts_with(
                             "its disk waits for room on the worker worker-1's own disk: it needs "
-                        ) && why.contains("free above the 20 GiB it keeps for itself; asked ")),
+                        ) && why.contains("is free above the 20 GiB it keeps for itself; asked ")),
                         "{waits:?}"
                     );
                 }
@@ -1280,9 +1280,7 @@ mod made {
     /// own disk of 1 GiB free, under the 20 GiB it keeps: nothing above it.
     fn short_said(why: &str) -> bool {
         why.starts_with("its disk waits for room on the worker worker-1's own disk: it needs ")
-            && why.contains(
-                ", and the disk has 0 MiB free above the 20 GiB it keeps for itself; asked ",
-            )
+            && why.contains(", and 0 MiB is free above the 20 GiB it keeps for itself; asked ")
     }
 
     fn file_pool(directory: &Path) -> Pools {
@@ -1699,20 +1697,25 @@ mod made {
         }
     }
 
-    /// A make whose data the worker's own disk can never hold above what it
-    /// keeps, with its import's copy: it fails at once, in words, and is not
-    /// waited for.
+    /// A make whose data the worker's own disk cannot hold above what it
+    /// keeps as the worker stands, with its import's copy: it waits, saying
+    /// so in those words (not that room may come), each time it asks, until
+    /// its disk is removed; then it ends at once, nothing left in scratch.
     #[test]
-    fn a_make_whose_data_can_never_fit_the_worker_fails_at_once_in_words() {
+    fn a_make_whose_data_the_worker_can_never_hold_waits_saying_so_until_its_disk_is_removed() {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let scratch = directory.path().join("scratch");
         std::fs::create_dir(&scratch).expect("a scratch directory");
         let pools = file_pool(directory.path());
-        let cluster = Arc::new(Cluster::default());
+        let cluster = Arc::new(RemovedAfter {
+            inner: Cluster::default(),
+            after: 2,
+            waits: Mutex::default(),
+        });
         let began = std::time::Instant::now();
         let ended = make(
             &Source::Url {
-                url: serve("200 OK", vec![7u8; 8 * MIB as usize]),
+                url: serve_each(vec![("200 OK", vec![7u8; 8 * MIB as usize]); 4]),
             },
             &LayerName::from("base"),
             &Making {
@@ -1724,32 +1727,28 @@ mod made {
             },
             cluster.clone(),
         );
-        let said = match &ended {
-            Err(error @ MakeError::NeverFits(_)) => error.to_string(),
-            other => panic!("refused as never fitting: {other:?}"),
-        };
-        eprintln!("{said}");
         assert!(
-            said.starts_with("its disk needs ")
-                && said.contains(
-                    "of the worker worker-1's own disk, more than it can ever keep free: 12 MiB"
-                )
-                && said.ends_with("above the 20 GiB it keeps for itself"),
-            "{said}"
+            matches!(ended, Err(MakeError::NotWanted { .. })),
+            "it waited until its disk was removed: {ended:?}"
         );
+        let waits = cluster.waits.lock().expect("not poisoned").clone();
+        for why in waits.iter().flatten() {
+            eprintln!("{why}");
+        }
+        let said: Vec<&String> = waits.iter().flatten().collect();
+        assert_eq!(said.len(), 2, "said each time it asked: {waits:?}");
+        for why in &said {
+            assert!(
+                why.starts_with("its disk needs ")
+                    && why.contains(", more than the worker worker-1's own disk can ever keep free (20.0 GiB in all, 20 GiB kept for itself); asked "),
+                "{why}"
+            );
+        }
+        assert_eq!(waits.last(), Some(&None), "its reason taken away");
         assert!(
-            began.elapsed() < std::time::Duration::from_secs(5),
-            "at once: {:?}",
+            began.elapsed() < std::time::Duration::from_secs(10),
+            "ended at once once removed: {:?}",
             began.elapsed()
-        );
-        assert!(
-            cluster
-                .waits
-                .lock()
-                .expect("not poisoned")
-                .iter()
-                .all(Option::is_none),
-            "not waited for"
         );
         assert_eq!(
             std::fs::read_dir(&scratch).expect("scratch reads").count(),

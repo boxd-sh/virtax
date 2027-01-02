@@ -164,7 +164,8 @@ pub struct Made {
 
 #[derive(Debug, thiserror::Error)]
 pub enum MakeError {
-    /// The worker's own disk can never hold what the make writes.
+    /// The worker's own disk cannot hold what the make writes as the
+    /// worker stands: the make waits, asking again, saying so.
     #[error(transparent)]
     NeverFits(NeverFits),
     #[error(transparent)]
@@ -221,11 +222,8 @@ pub fn make(
         return Err(MakeError::NotWanted { settled: true });
     }
     // What the import writes is the file's data, not its length: a disk's
-    // file is as long as the disk and holds what was written into it. One
-    // whose data the worker's own disk can never hold above what it keeps is
-    // refused at once, in words, not waited for.
+    // file is as long as the disk and holds what was written into it.
     let data = allocated(&path).map_err(MakeError::Scratch)?;
-    never_fits(with_slack(data), making)?;
     let cluster = Arc::new(Hooked {
         layer: layer.clone(),
         node: making.node.clone(),
@@ -318,30 +316,15 @@ fn allocated(path: &Path) -> io::Result<u64> {
     Ok(std::fs::metadata(path)?.blocks().saturating_mul(512))
 }
 
-/// Refuses a make that needs `needs` of the worker's own disk, more than that
-/// disk can ever keep free above what it keeps for itself.
-fn never_fits(needs: u64, making: &Making<'_>) -> Result<(), MakeError> {
-    let free = making.room.free().map_err(MakeError::Scratch)?;
-    let keep = virtax_storage::vhost::reserve(free.total);
-    let can = free.total.saturating_sub(keep);
-    match needs > can {
-        true => Err(MakeError::NeverFits(NeverFits {
-            node: making.node.to_string(),
-            needs,
-            can,
-            keep,
-        })),
-        false => Ok(()),
-    }
-}
-
-/// A make the worker's own disk can never hold: it needs `needs`, and the
-/// disk can keep at most `can` free above the `keep` it keeps for itself.
+/// A make the worker's own disk cannot hold as the worker stands: it needs
+/// `needs`, more than that disk of `total` can ever keep free above the
+/// `keep` it keeps for itself. It waits, saying so: an operator may give the
+/// disk room, or lower what it keeps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeverFits {
     pub node: String,
     pub needs: u64,
-    pub can: u64,
+    pub total: u64,
     pub keep: u64,
 }
 
@@ -349,10 +332,10 @@ impl std::fmt::Display for NeverFits {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "its disk needs {} of the worker {}'s own disk, more than it can ever keep free: {} above the {} it keeps for itself",
+            "its disk needs {}, more than the worker {}'s own disk can ever keep free ({} in all, {} kept for itself)",
             in_size(self.needs),
             self.node,
-            in_size(self.can),
+            in_size(self.total),
             in_size(self.keep)
         )
     }
@@ -491,19 +474,25 @@ impl<'a> ImportRoom<'a> {
             };
             times += 1;
             let since = *since.get_or_insert_with(std::time::SystemTime::now);
-            let why = format!(
-                "{}; {}",
-                why_short(
+            let short = match still > free.total.saturating_sub(keep) {
+                true => NeverFits {
+                    node: making.node.to_string(),
+                    needs: still,
+                    total: free.total,
+                    keep,
+                }
+                .to_string(),
+                false => why_short(
                     &Short {
                         free: free.free,
                         keep,
                         needs: still,
                         promised: others,
                     },
-                    &making.node
+                    &making.node,
                 ),
-                crate::asked_again(times, since, pause)
-            );
+            };
+            let why = format!("{short}; {}", crate::asked_again(times, since, pause));
             tracing::warn!(%why, "a disk's layer is not imported now: it waits for room");
             hooks.waiting(Some(&why));
             let until = std::time::Instant::now() + pause;
@@ -587,7 +576,9 @@ fn as_never_fits(error: MakeError) -> MakeError {
 fn passing(error: &MakeError) -> bool {
     matches!(
         error,
-        MakeError::Image(ImageError::Busy { .. }) | MakeError::Url(UrlError::Busy { .. })
+        MakeError::Image(ImageError::Busy { .. })
+            | MakeError::Url(UrlError::Busy { .. })
+            | MakeError::NeverFits(_)
     ) || short(error).is_some()
 }
 
@@ -616,7 +607,7 @@ fn why_waiting(error: &MakeError, node: &NodeName) -> String {
 fn why_short(short: &Short, node: &NodeName) -> String {
     let above = short.free.saturating_sub(short.keep);
     let said = format!(
-        "its disk waits for room on the worker {node}'s own disk: it needs {}, and the disk has {} free above the {} it keeps for itself",
+        "its disk waits for room on the worker {node}'s own disk: it needs {}, and {} is free above the {} it keeps for itself",
         in_size(short.needs),
         in_size(above),
         in_size(short.keep),
@@ -714,10 +705,11 @@ impl Sink for Kept<'_> {
             let can = free.total.saturating_sub(keep);
             let whole = holds.saturating_add(with_slack(holds));
             if whole > can {
+                self.promise.none();
                 return Err(io::Error::other(NeverFits {
                     node: self.node.to_string(),
                     needs: whole,
-                    can,
+                    total: free.total,
                     keep,
                 }));
             }
