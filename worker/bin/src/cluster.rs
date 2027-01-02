@@ -613,6 +613,11 @@ pub struct Local {
     /// has not taken them yet: none while it takes them at once.
     #[cfg(test)]
     held_claims: Mutex<Option<Vec<Change>>>,
+    /// Whether a test's worker, not held, does not follow its record yet,
+    /// as one started again whose view has not applied a report of this
+    /// program's own.
+    #[cfg(test)]
+    not_following: std::sync::atomic::AtomicBool,
     /// The rules a test's cluster is at: from the ninth a place is free
     /// again only once its holder gives it back, from the tenth a disk not
     /// written since it was last frozen is not frozen again.
@@ -662,6 +667,8 @@ impl Local {
             dropping_transitions: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             held_claims: Mutex::default(),
+            #[cfg(test)]
+            not_following: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             rules: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
@@ -742,6 +749,15 @@ impl Local {
     pub fn drop_transitions(&self, dropping: bool) {
         self.dropping_transitions
             .store(dropping, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Has this worker not follow its record yet, though not held, or
+    /// follow it again.
+    #[cfg(test)]
+    pub fn follows(&self, follows: bool) {
+        self.not_following
+            .store(!follows, std::sync::atomic::Ordering::SeqCst);
+        self.changed.send_modify(|generation| *generation += 1);
     }
 
     /// Holds back every claim of a merge registered from now on, or takes
@@ -862,6 +878,8 @@ impl Local {
             #[cfg(test)]
             held_claims: Mutex::default(),
             #[cfg(test)]
+            not_following: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
             rules: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             behind: Mutex::default(),
@@ -970,6 +988,11 @@ impl Local {
 }
 
 impl Cluster for Local {
+    #[cfg(test)]
+    fn follows_now(&self) -> bool {
+        self.held().is_none() && !self.not_following.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     #[cfg(test)]
     fn merged_fate(&self, into: &LayerName) -> MergedFate {
         let before = self

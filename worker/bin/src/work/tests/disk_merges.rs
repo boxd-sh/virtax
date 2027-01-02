@@ -1110,3 +1110,144 @@ async fn a_claim_taken_once_its_disk_is_here_no_more_is_given_up_unlent() {
     assert!(bench.local.state().merging.is_empty(), "nothing is lent");
     bench.end().await;
 }
+
+/// A worker started again whose view does not yet hold every report of its
+/// own the record took (it does not follow its record yet) neither merges
+/// nor gives anything up: over a view behind a Merged the record took, the
+/// run would be chosen again under the same name and its refusal would
+/// forget the layer the chains name. Once it follows, it does both.
+#[tokio::test]
+async fn a_worker_that_does_not_follow_its_record_yet_neither_merges_nor_gives_up() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        here.lock().unwrap().merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.local.follows(false);
+    // And a conversation that opens meanwhile with a merge held unfinished
+    // of a disk not run here.
+    let conversations = bench.shared.parts.link.heard.conversations();
+    bench.here.lock().unwrap().unfinished = vec![unfinished(
+        "gone.root",
+        &[String::from("gone.root.x"), String::from("gone.root.y")],
+        "gone.root.munfinished",
+    )];
+    restart_storage(&bench.here);
+    eventually("a new conversation", || {
+        bench.shared.parts.link.heard.conversations() > conversations
+    })
+    .await;
+    let orphan = LayerName::from("gone.root.mforgotten");
+    bench
+        .local
+        .change(|state| {
+            two_small_frozen(state);
+            state.claims.insert(
+                orphan.clone(),
+                crate::state::Claim {
+                    run: vec![
+                        LayerName::from("gone.root.a"),
+                        LayerName::from("gone.root.b"),
+                    ],
+                    by: "worker-0".into(),
+                },
+            );
+        })
+        .unwrap();
+    let (_, _, into) = the_merge();
+    tokio::time::sleep(crate::work::CLAIM_LEFT + crate::work::TICK * 2).await;
+    assert_eq!(claims_of(&bench, &into), 0, "nothing is claimed");
+    assert!(
+        bench.here.lock().unwrap().merged.is_empty(),
+        "nothing is ordered"
+    );
+    assert!(!lets_go(&bench, &orphan.0), "nothing is given up");
+    assert!(!forgets(&bench, &orphan.0), "nothing is forgotten");
+    assert!(
+        !forgets(&bench, "gone.root.munfinished"),
+        "no unfinished merge is given up"
+    );
+    bench.local.follows(true);
+    eventually("the unfinished merge is given up once it follows", || {
+        forgets(&bench, "gone.root.munfinished")
+    })
+    .await;
+    eventually("the merge is claimed once it follows", || {
+        claims_of(&bench, &into) == 1
+    })
+    .await;
+    tokio::time::timeout(crate::work::CLAIM_LEFT + crate::work::TICK * 3, async {
+        while !lets_go(&bench, &orphan.0) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the claim nothing takes up is given up once it follows");
+    bench.end().await;
+}
+
+/// A refusal of a claim (or of a Merged) whose merged layer the record took
+/// as the refusal is judged (a worker asking again over a view behind the
+/// record's Merged): judged taken from one read, its loan ends, and nothing
+/// is forgotten or let go.
+#[tokio::test]
+async fn a_refusal_of_a_merge_the_record_took_forgets_nothing() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        here.lock().unwrap().merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    let (_, run, into) = the_merge();
+    let run: Vec<LayerName> = run
+        .iter()
+        .map(|layer| LayerName::from(layer.as_str()))
+        .collect();
+    let taken = (LayerName::from(into.as_str()), run.clone());
+    bench.local.before_fate(move |local| {
+        local
+            .change(|state| {
+                state.replaced.insert(
+                    taken.0.clone(),
+                    crate::state::Replaced {
+                        run: taken.1.clone(),
+                        // Another worker's read: this one has no swap to do.
+                        readers: BTreeSet::from(["worker-1".into()]),
+                    },
+                );
+            })
+            .unwrap();
+    });
+    bench
+        .local
+        .change(|state| {
+            two_small_frozen(state);
+            state.claims.insert(
+                LayerName::from("m.root.melsewhere"),
+                crate::state::Claim {
+                    run,
+                    by: "worker-1".into(),
+                },
+            );
+        })
+        .unwrap();
+    eventually("the merge is claimed", || claims_of(&bench, &into) == 1).await;
+    eventually("the refusal is judged", || {
+        bench
+            .local
+            .state()
+            .replaced
+            .contains_key(&LayerName::from(into.as_str()))
+    })
+    .await;
+    tokio::time::sleep(crate::work::TICK + Duration::from_secs(1)).await;
+    assert!(
+        !forgets(&bench, &into),
+        "the layer the record took is not forgotten"
+    );
+    assert!(!lets_go(&bench, &into), "nor let go");
+    bench.end().await;
+}

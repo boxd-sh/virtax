@@ -7604,6 +7604,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// would be neither taken up nor given up, its places held for a layer
     /// in no chain. One the record took is the swap's, and left.
     fn unfinished_elsewhere(&self, state: &State) {
+        // Not before the view holds every report of this worker's the record
+        // took before its start: a merge taken then would be judged given up.
+        if !self.parts.cluster.follows_now() {
+            return;
+        }
         let node = self.node();
         let running_here: Vec<VolumeName> = state
             .machines
@@ -7619,21 +7624,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             // Taken, pending and neither judged from one read: a Merged of it
             // agreed between two reads would be in neither, and a Forget then
             // would leave the chains naming a layer the server let go.
-            match self
-                .parts
-                .link
-                .heard
-                .give_up_merge_unless(&*self.parts.cluster, &into)
-            {
-                crate::cluster::MergedFate::Taken => continue,
-                crate::cluster::MergedFate::Pending => {
-                    later.push((volume, run, into));
-                    continue;
-                }
-                crate::cluster::MergedFate::Neither => {}
-            }
             tracing::info!(%volume, %into, "a merge the storage server holds unfinished is of a disk no machine running here has: it is given up");
-            self.give_up_merge(&into);
+            if self.give_up_merge(&into) == crate::cluster::MergedFate::Pending {
+                later.push((volume, run, into));
+            }
         }
         self.parts.link.heard.put_back_unfinished(later);
     }
@@ -7668,7 +7662,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             lock(&self.disk_merges_failed).insert(volume.clone(), Instant::now());
             match taken(&volume, &into) {
                 true => self.parts.cluster.merge_over(&into),
-                false => self.give_up_merge(&into),
+                false => {
+                    self.give_up_merge(&into);
+                }
             }
         }
         {
@@ -7697,18 +7693,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     self.parts.cluster.merge_over(&into);
                     continue;
                 }
-                match self
-                    .parts
-                    .link
-                    .heard
-                    .give_up_merge_unless(&*self.parts.cluster, &into)
-                {
-                    crate::cluster::MergedFate::Taken => self.parts.cluster.merge_over(&into),
-                    crate::cluster::MergedFate::Pending => kept.push((into, under)),
-                    crate::cluster::MergedFate::Neither => {
-                        tracing::info!(volume = %under.volume, %into, "a merge whose run no longer lies in its chain as it was is given up");
-                        self.give_up_merge(&into);
-                    }
+                tracing::info!(volume = %under.volume, %into, "a merge whose run no longer lies in its chain as it was is given up");
+                if self.give_up_merge(&into) == crate::cluster::MergedFate::Pending {
+                    kept.push((into, under));
                 }
             }
             lock(&self.disk_merges).extend(kept);
@@ -7779,7 +7766,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Gives up each merge under way whose word, or whose claim, the record
     /// refused, as when a capture began meanwhile or another worker claimed
     /// a layer of its run: its disk is merged again once MERGE_AGAIN has
-    /// passed.
+    /// passed. Judged from one read as any give-up: a refusal of a merge the
+    /// record took (asked again over a view behind it) forgets nothing.
     fn refused_merges(&self) {
         let refused: Vec<(LayerName, UnderWay)> = lock(&self.disk_merges)
             .iter()
@@ -7793,7 +7781,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             // another worker's) would be a loan and a refusal at every pass:
             // it waits, as a failure does.
             lock(&self.disk_merges_failed).insert(under.volume.clone(), Instant::now());
-            self.give_up_merge(&into);
+            if self.give_up_merge(&into) == crate::cluster::MergedFate::Pending {
+                lock(&self.disk_merges).insert(into, under);
+            }
         }
     }
 
@@ -7805,7 +7795,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// taken, and no one else would end it.
     fn claims_nothing_takes_up(&self, state: &State) {
         let heard = &self.parts.link.heard;
-        if !heard.read(|heard| heard.merges) {
+        if !heard.read(|heard| heard.merges) || !self.parts.cluster.follows_now() {
             lock(&self.claims_left).clear();
             return;
         }
@@ -7839,29 +7829,57 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         };
         for into in left {
             lock(&self.claims_left).remove(&into);
-            if heard.give_up_merge_unless(&*self.parts.cluster, &into)
-                == crate::cluster::MergedFate::Neither
-            {
-                tracing::info!(%into, "a claim of this worker's that nothing here takes up is given up");
-                self.give_up_merge(&into);
+            // Judged again under the lock of the merges under way, which a
+            // pass's take-up of the claim holds as it lends it: a claim taken
+            // up since is not given up, and one given up here is not taken up
+            // (it is forgotten).
+            let under_way = lock(&self.disk_merges);
+            if under_way.contains_key(&into) {
+                continue;
             }
+            tracing::info!(%into, "a claim of this worker's that nothing here takes up is given up");
+            self.give_up_merge(&into);
+            drop(under_way);
         }
     }
 
-    /// Gives up the merge into `into`, which the record never took: its
-    /// claim is let go, and the storage server gives back every place held
-    /// for it.
-    fn give_up_merge(&self, into: &LayerName) {
+    /// Gives up the merge into `into` unless the record took it or a
+    /// Merged of it is on its way, judged from one read of the record under
+    /// the lock a told Merged is reported under: taken, its loan only ends,
+    /// nothing forgotten; on its way, nothing yet; neither, it is forgotten
+    /// ([`Self::forget_merge`]). What it was judged.
+    fn give_up_merge(&self, into: &LayerName) -> crate::cluster::MergedFate {
+        let fate = self
+            .parts
+            .link
+            .heard
+            .give_up_merge_unless(&*self.parts.cluster, into);
+        match fate {
+            crate::cluster::MergedFate::Taken => {
+                tracing::info!(%into, "a merge given up is one the record took: its loan ends, and nothing is forgotten");
+                self.parts.cluster.merge_over(into);
+            }
+            crate::cluster::MergedFate::Pending => {}
+            crate::cluster::MergedFate::Neither => self.forget_merge(into),
+        }
+        fate
+    }
+
+    /// Forgets the merge into `into`, which the record never took: the
+    /// storage server gives back every place held for it, and then its claim
+    /// is let go, so that no other worker claims the run while this server
+    /// still holds places for it.
+    fn forget_merge(&self, into: &LayerName) {
         tracing::info!(%into, "a merge of a disk's frozen layers the record never took is given up");
         self.parts.cluster.merge_over(into);
         self.parts.link.heard.merge_forgotten(into);
+        self.parts
+            .link
+            .order(Order::Forget(vec![LocalLayer::Disk(into.clone())]));
         self.parts.cluster.register(Change::LetGo {
             into: into.clone(),
             by: self.node(),
         });
-        self.parts
-            .link
-            .order(Order::Forget(vec![LocalLayer::Disk(into.clone())]));
     }
 
     /// From rules 17: orders the merged layer in the run's place here for
@@ -11435,8 +11453,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// the run's place here for each merge the record took that this worker
     /// still reads.
     fn merge_disks(&self, state: &State, id: &MachineId) {
+        // Not before the view holds every report of this worker's the record
+        // took before its start: over a view behind a Merged it took, the
+        // run would be chosen again under the same name, and its refusal
+        // judged over that view.
         if !virtax_cluster::rules::seventeenth_number(self.parts.cluster.rules())
             || !self.parts.link.heard.read(|heard| heard.merges)
+            || !self.parts.cluster.follows_now()
         {
             return;
         }
@@ -11549,15 +11572,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     drop(under_way);
                     // Judged again under the lock a told Merged is reported
                     // under: one reported since the read above holds it back.
-                    match self
-                        .parts
-                        .link
-                        .heard
-                        .give_up_merge_unless(&*self.parts.cluster, &into)
-                    {
-                        crate::cluster::MergedFate::Taken => {}
-                        crate::cluster::MergedFate::Pending => later.push((volume, run, into)),
-                        crate::cluster::MergedFate::Neither => self.give_up_merge(&into),
+                    if self.give_up_merge(&into) == crate::cluster::MergedFate::Pending {
+                        later.push((volume, run, into));
                     }
                 }
             }
@@ -11589,7 +11605,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         // This worker's own claim of this very run, kept in
                         // the record with nothing here under it (as after a
                         // start): lent, and ordered, under it.
-                        Some(claim) if claim.by == node && claim.run == merge.run => {
+                        // One this worker gave up, its let-go not yet in the
+                        // view, is not taken up again.
+                        Some(claim)
+                            if claim.by == node
+                                && claim.run == merge.run
+                                && !self.parts.link.heard.is_merge_forgotten(&into) =>
+                        {
                             if let Err(refused) = self.parts.cluster.merging(&into, &merge.run) {
                                 if lock(&self.disk_merges_wait).insert(volume.clone()) {
                                     tracing::warn!(%id, %volume, %into, "a disk's frozen layers are not merged: the merged layer is lent no places: {refused}");

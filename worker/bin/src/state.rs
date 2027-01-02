@@ -1874,6 +1874,16 @@ impl State {
                 "a run no layer of which another claimed merge names",
             )));
         }
+        if self.replaced.contains_key(into)
+            || self
+                .volumes
+                .values()
+                .any(|volume| volume.frozen.contains(into))
+        {
+            return Err(Refused::Wrong(String::from(
+                "a merged layer that nothing names yet",
+            )));
+        }
         if run.len() < 2
             || !run
                 .iter()
