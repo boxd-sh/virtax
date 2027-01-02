@@ -509,7 +509,7 @@ impl Transport {
             for (index, event) in self.notify.iter().enumerate() {
                 let address = IoEventAddress::Mmio(new + NOTIFY + index as u64 * 4);
                 if let Err(error) = vm.register_ioevent(event, &address, NoDatamatch) {
-                    tracing::warn!(%error, "cannot place a queue's notification");
+                    virtax_program::sparingly!(warn, %error, "cannot place a queue's notification");
                 }
             }
             self.registered = Some(new);

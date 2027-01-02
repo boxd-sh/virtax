@@ -1821,3 +1821,59 @@ fn a_driver_starting_its_device_wrong_a_thousand_times_writes_a_bounded_number_o
         );
     }
 }
+
+/// A driver that turns its device's memory on and off a thousand times,
+/// its window where a notification the host placed already is, has "cannot
+/// place a queue's notification" said a bounded number of times: ten, and
+/// then how many more at most once a minute.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_notification_that_cannot_be_placed_a_thousand_times_is_said_a_bounded_number_of_times() {
+    use vmm_sys_util::eventfd::EventFd;
+    const TIMES: usize = 1000;
+    const AT: u64 = 0xe000_0000;
+    let kept = Kept::default();
+    let _logs = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(kept.clone())
+            .finish(),
+    );
+    let vm = Arc::new(crate::vm::arch::machine_for_tests());
+    // What makes the placing fail: the host's own notification there first.
+    let taken = EventFd::new(0).expect("an eventfd");
+    vm.register_ioevent(&taken, &IoEventAddress::Mmio(AT + NOTIFY), NoDatamatch)
+        .expect("placed");
+    let routes = Arc::new(Routes::new(vm, Default::default()).expect("routes"));
+    let activated = Arc::new(AtomicUsize::new(0));
+    let mut device = Transport::new(
+        Label {
+            kind: saved::Kind::Block,
+            name: String::from("root"),
+        },
+        Box::new(Taking {
+            activated: Arc::clone(&activated),
+            failing: Arc::new(AtomicBool::new(false)),
+            mends: Arc::default(),
+            offers: Arc::new(AtomicU64::new(1 << 32)),
+        }),
+        routes,
+        Arc::new(Windows(vec![(AT, 0x1000_0000)])),
+        memory(),
+        AT,
+        0,
+    )
+    .expect("a transport");
+    device.config_write(pci::BAR0, &u32::try_from(AT).unwrap().to_le_bytes());
+    device.config_write(pci::BAR0 + 4, &0_u32.to_le_bytes());
+    for _ in 0..TIMES {
+        device.config_write(pci::COMMAND, &pci::COMMAND_MEMORY.to_le_bytes());
+        device.config_write(pci::COMMAND, &0_u16.to_le_bytes());
+    }
+    let lines = kept.lines_with("cannot place a queue's notification");
+    assert!(
+        (1..=virtax_program::restarts::EACH as usize + 1).contains(&lines),
+        "written {lines} times for {TIMES}"
+    );
+}
