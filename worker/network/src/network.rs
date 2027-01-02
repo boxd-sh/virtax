@@ -284,21 +284,20 @@ pub struct Network {
     walk_again: bool,
     /// The nodes' and this host's own addresses, as the programs see them.
     nodes: Arc<Mutex<Nodes>>,
-    /// The addresses the outside card's translation was last written for:
-    /// every net the routes name, wherever it is. A move changes none of
-    /// them, so a move's applies write nothing; none until the first write.
-    /// A write that fails leaves it as it was.
-    translated: Option<BTreeSet<Ipv4Addr>>,
-    /// The addresses the translation is meant to hold, as the last apply's
-    /// routes name them, and whether its last write failed: then the look
-    /// writes the table and these again, whatever was applied between.
-    translation_wanted: BTreeSet<Ipv4Addr>,
-    translation_failed: bool,
     /// Whether the host took the table that keeps it from answering its
     /// machines' connections at its last write: a kernel without nft_socket
     /// does not, and is then never asked for it.
     unanswered: bool,
-    /// How many times the translation was written, for the tests.
+    /// The cluster's own nets, as the last apply's routes name them (the
+    /// programs' at the open): what the outside table's set is to hold for
+    /// an earlier build given again ([`Self::outside_set_due`]).
+    set_meant: BTreeSet<Ipv4Addr>,
+    /// What the look last wrote the set to hold; none before its first write.
+    set_kept: Option<BTreeSet<Ipv4Addr>>,
+    /// The cluster's nets outside its machines' block already said.
+    outside_the_block: BTreeSet<Ipv4Addr>,
+    /// How many times the outside card's table was written, for the tests:
+    /// at the open and at a look that finds it wiped, never at an apply.
     pub(crate) translations: u64,
     _watch: Watch,
     /// A test's way to have every link update refused.
@@ -610,10 +609,10 @@ impl Network {
             own_seed,
             walk_again: false,
             nodes,
-            translated: None,
-            translation_wanted: BTreeSet::new(),
-            translation_failed: false,
             unanswered: false,
+            set_meant: BTreeSet::new(),
+            set_kept: None,
+            outside_the_block: BTreeSet::new(),
             translations: 0,
             _watch: watch,
             #[cfg(test)]
@@ -633,8 +632,20 @@ impl Network {
             &network.settings.pins.join(Program::FromThisHost.name()),
         )?;
         network.fabric = network.open_fabric()?;
+        if network.settings.outside.is_some() {
+            let carried: BTreeSet<Ipv4Addr> =
+                table::<Address, maps::Net>(&mut network.ebpf, names::NETS)?
+                    .keys()
+                    .filter_map(Result::ok)
+                    .map(Ipv4Addr::from)
+                    .collect();
+            network.said_outside_the_block(carried.iter().copied());
+            network.set_meant = carried;
+        }
         if let Some(outside) = &network.settings.outside {
-            network.unanswered = outside::keep(outside)?;
+            network.unanswered =
+                outside::keep(outside, network.settings.addresses, &network.set_meant)?;
+            network.translations += 1;
         }
         network.edge = match network.settings.edges.as_slice() {
             [] => {
@@ -1013,66 +1024,6 @@ impl Network {
     pub fn redo(&mut self) {
         self.connected_applied = None;
         self.again.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Writes the outside card's translation for every net it has and every
-    /// one of `routes` it lacks, the cluster's own alone, when any is lacking:
-    /// before the apply carries them. Gives the nets it could not take that
-    /// the programs do not carry yet, to be held back from the apply; none
-    /// when it wrote them, or had them. A net the programs carry already,
-    /// as over their pinned maps at a start, is never held back.
-    fn translate_first(&mut self, routes: &[NetRoute]) -> BTreeSet<Ipv4Addr> {
-        let Some(outside) = &self.settings.outside else {
-            return BTreeSet::new();
-        };
-        self.translation_wanted = routes
-            .iter()
-            .filter(|net| net.scope == Scope::Cluster)
-            .map(|net| net.address)
-            .collect();
-        // Unknown at a start: the host's own set, so that a net gone while
-        // the worker was down leaves it only after the programs let it go.
-        let written = match &self.translated {
-            Some(written) => written.clone(),
-            None => outside::listed().unwrap_or_default(),
-        };
-        let new: BTreeSet<Ipv4Addr> = self
-            .translation_wanted
-            .iter()
-            .filter(|address| !written.contains(address))
-            .copied()
-            .collect();
-        if new.is_empty() {
-            return new;
-        }
-        let both: BTreeSet<Ipv4Addr> = written.union(&new).copied().collect();
-        self.translations += 1;
-        match outside::translate(both.iter().copied()) {
-            Ok(()) => {
-                self.translated = Some(both);
-                self.translation_failed = false;
-                BTreeSet::new()
-            }
-            Err(error) => {
-                self.translation_failed = true;
-                let card = outside.card.clone();
-                // What the programs carry already, as after a start over their
-                // pinned maps, they go on carrying: only what they do not yet
-                // carry waits for its translation.
-                let carried: BTreeSet<Ipv4Addr> =
-                    table::<Address, maps::Net>(&mut self.ebpf, names::NETS)
-                        .map(|map| {
-                            map.keys()
-                                .filter_map(Result::ok)
-                                .map(Ipv4Addr::from)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                let held: BTreeSet<Ipv4Addr> = new.difference(&carried).copied().collect();
-                warn!(%card, error = %error, held = ?held, "the outside card's translation cannot take the nets new here: they are not carried until it can, at the next look");
-                held
-            }
-        }
     }
 
     /// Has the device `name` of `index`, just set up, looked at again soon,
@@ -1731,65 +1682,89 @@ impl Network {
         Ok(())
     }
 
-    /// The outside card, the nets its translation was last written for, and
-    /// whether the host took the table that keeps it from answering its
-    /// machines' connections: what a look at the host, outside the network's
-    /// lock, compares the host's tables with: after a write that failed, the
-    /// nets meant, which the host does not hold. None without an outside card,
-    /// or before any apply named a net and any write.
-    pub fn outside_written(&self) -> Option<(CardName, BTreeSet<Ipv4Addr>, bool)> {
+    /// The outside card, the block its translation is keyed on, and whether
+    /// the host took the table that keeps it from answering its machines'
+    /// connections: what a look at the host, outside the network's lock,
+    /// compares the host's tables with. None without an outside card.
+    pub fn outside_written(&self) -> Option<(CardName, crate::Block, bool)> {
         let outside = self.settings.outside.as_ref()?;
-        let nets = match (&self.translated, self.translation_failed) {
-            (Some(nets), false) => nets.clone(),
-            (None, false) if self.translation_wanted.is_empty() => return None,
-            _ => self.translation_wanted.clone(),
-        };
-        Some((outside.card.clone(), nets, self.unanswered))
+        Some((
+            outside.card.clone(),
+            self.settings.addresses,
+            self.unanswered,
+        ))
     }
 
-    /// Writes the outside card's table and its translation again, for the
-    /// nets the last apply meant: after the host lost them behind the worker,
-    /// or a write failed. The nets an apply held back are carried at the next.
+    /// The nets the outside table's set is to hold, when the look has not
+    /// written them yet: none without an outside card, or when it has. This
+    /// build's rules never name the set; an earlier build's do, and fill it
+    /// only at their first apply.
+    pub fn outside_set_due(&self) -> Option<BTreeSet<Ipv4Addr>> {
+        self.settings.outside.as_ref()?;
+        (self.set_kept.as_ref() != Some(&self.set_meant)).then(|| self.set_meant.clone())
+    }
+
+    /// The nets the outside table's set is to hold, whatever was written:
+    /// none without an outside card.
+    pub fn outside_set_meant(&self) -> Option<BTreeSet<Ipv4Addr>> {
+        self.settings.outside.as_ref()?;
+        Some(self.set_meant.clone())
+    }
+
+    /// Whether the set lacks a net the last apply named, by what was last
+    /// written to it: then it is written at once, not at the next look.
+    pub fn outside_set_lacks(&self) -> bool {
+        self.settings.outside.is_some()
+            && self
+                .set_kept
+                .as_ref()
+                .is_none_or(|kept| !self.set_meant.is_subset(kept))
+    }
+
+    /// The look wrote the set to hold `nets`.
+    pub fn outside_set_kept(&mut self, nets: BTreeSet<Ipv4Addr>) {
+        self.set_kept = Some(nets);
+    }
+
+    /// Says loudly, once each, a net of the cluster's own that lies outside
+    /// the addresses the cluster gives its machines: the outside table,
+    /// keyed on those, neither translates nor drops what it sends. The
+    /// control refuses such a net's range (NotInAddresses) and gives no net
+    /// an address outside them; a change of those addresses under running
+    /// machines would make one.
+    fn said_outside_the_block(&mut self, nets: impl IntoIterator<Item = Ipv4Addr>) {
+        let block = self.settings.addresses;
+        for address in nets {
+            if !block.contains(address) && self.outside_the_block.insert(address) {
+                error!(%address, %block, "a net of the cluster's own lies outside the addresses the cluster gives its machines: what its machine sends to the outside is neither translated nor dropped at the outside card; were the cluster's addresses changed under running machines?");
+            }
+        }
+    }
+
+    /// Writes the outside card's table again: after the host lost it behind
+    /// the worker.
     pub fn outside_again(&mut self) -> Result<(), Error> {
         let Some(outside) = &self.settings.outside else {
             return Ok(());
         };
-        let nets = match (&self.translated, self.translation_failed) {
-            (Some(nets), false) => nets.clone(),
-            _ => self.translation_wanted.clone(),
-        };
-        self.unanswered = outside::keep(outside)?;
+        self.unanswered = outside::keep(outside, self.settings.addresses, &self.set_meant)?;
         self.translations += 1;
-        outside::translate(nets.iter().copied())?;
-        self.translated = Some(nets);
-        self.translation_failed = false;
         self.again.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 
     pub fn apply(&mut self, routes: &Routes) -> Result<(), Error> {
         let started = std::time::Instant::now();
-        // The translation takes a new net before anything of the apply
-        // carries it, and lets one go only after, below. A net it cannot take
-        // yet is held back from the whole apply, as if the routes did not name
-        // it yet; the rest of the apply is made.
-        let held = self.translate_first(&routes.nets);
-        let kept;
-        let routes = match held.is_empty() {
-            true => routes,
-            false => {
-                kept = Routes {
-                    nets: routes
-                        .nets
-                        .iter()
-                        .filter(|net| net.scope != Scope::Cluster || !held.contains(&net.address))
-                        .cloned()
-                        .collect(),
-                    ..routes.clone()
-                };
-                &kept
-            }
-        };
+        if self.settings.outside.is_some() {
+            let own: BTreeSet<Ipv4Addr> = routes
+                .nets
+                .iter()
+                .filter(|net| net.scope == Scope::Cluster)
+                .map(|net| net.address)
+                .collect();
+            self.said_outside_the_block(own.iter().copied());
+            self.set_meant = own;
+        }
         // First, and its failure told only once the rest is applied: it
         // depends on nothing else here, and no failure elsewhere skips it.
         let published = self.keep_published(&routes.replies);
@@ -2045,23 +2020,6 @@ impl Network {
             "addresses of the host services"
         );
         let linked = started.elapsed();
-        if self.settings.outside.is_some() {
-            // The cluster's own nets alone: a net of a connected network never
-            // leaves by the outside card. Written only when they change, so a
-            // move's apply, which changes no address, runs no nft.
-            let nets: BTreeSet<Ipv4Addr> = own.iter().map(|net| net.address).collect();
-            if self.translated.as_ref() != Some(&nets) && !self.translation_failed {
-                self.translations += 1;
-                match outside::translate(nets.iter().copied()) {
-                    Ok(()) => self.translated = Some(nets),
-                    Err(error) => {
-                        self.translation_failed = true;
-                        warn!(error = %error, "the outside card's translation cannot be written: it is written again at the next look");
-                    }
-                }
-            }
-        }
-        let translated_at = started.elapsed();
         let here: BTreeSet<Vni> = routes
             .nets
             .iter()
@@ -2149,9 +2107,8 @@ impl Network {
                 took_us = took.as_micros(),
                 maps_us = mapped.as_micros(),
                 netlink_us = linked.saturating_sub(mapped).as_micros(),
-                nft_us = translated_at.saturating_sub(linked).as_micros(),
-                connected_us = took.saturating_sub(translated_at).as_micros(),
-                "an apply took long, and held the network's lock as long: its maps, its routes and addresses, its nft, its connected networks' maps and devices for names"
+                connected_us = took.saturating_sub(linked).as_micros(),
+                "an apply took long, and held the network's lock as long: its maps, its routes and addresses, its connected networks' maps and devices for names"
             );
         }
         match untapped {

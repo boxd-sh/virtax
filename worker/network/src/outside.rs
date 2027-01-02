@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
 use std::io::Write as _;
 use std::net::Ipv4Addr;
 use std::process::{Command, Stdio};
@@ -26,7 +25,7 @@ fn program() -> Command {
     Command::new("nft")
 }
 
-use crate::{CardName, Error};
+use crate::{Block, CardName, Error};
 
 const TABLE: &str = "ip virtax-net";
 const UNANSWERED: &str = "ip virtax-unanswered";
@@ -42,8 +41,12 @@ const UNANSWERED_AT_THE_EDGE: &str = "ip virtax-unanswered-edge";
 /// answering its machines' connections, apart: a kernel that refuses the
 /// second (one without nft_socket) has the first all the same, and its
 /// machines their way out. Says whether the second is on the host.
-pub(crate) fn keep(outside: &crate::Outside) -> Result<bool, Error> {
-    translating(outside)?;
+pub(crate) fn keep(
+    outside: &crate::Outside,
+    block: Block,
+    nets: &BTreeSet<Ipv4Addr>,
+) -> Result<bool, Error> {
+    translating(outside, block, nets)?;
     Ok(loaded(&unanswered(outside), &outside.kept_for_boot))
 }
 
@@ -127,13 +130,30 @@ fn not_kept_for_boot(path: &std::path::Path) {
     }
 }
 
-fn translating(outside: &crate::Outside) -> Result<(), Error> {
+/// The translation is keyed on `block`, the addresses the cluster gives its
+/// own machines, which never changes while the worker runs: so a net added
+/// or taken away writes nothing, and a machine's first packet finds its
+/// translation there whatever an apply has written yet. A connected
+/// network's range never shares the block, and a machine of another worker
+/// never leaves by this card under its own address. The set `nets` of
+/// earlier builds is kept, emptied: a table of theirs is taken over in the
+/// same write, and nothing of this build refers to the set. It is never
+/// emptied here, and it is given `nets`, the nets the programs carry: a
+/// worker given an earlier build again, whose rules name the set and which
+/// fills it only at its first apply, finds its machines in it from its open.
+/// Its other nets the look keeps there ([`keep_set`]), off every apply.
+fn translating(
+    outside: &crate::Outside,
+    block: Block,
+    nets: &BTreeSet<Ipv4Addr>,
+) -> Result<(), Error> {
+    let block = masked(block);
     let card = &outside.card;
     // nft maps ports only after a transport is matched: TCP and UDP take
     // their source ports from the span, the rest is translated plainly.
     let within = match &outside.source_ports {
         Some(ports) => format!(
-            "add rule {TABLE} out oifname \"{card}\" ip saddr @nets meta l4proto {{ tcp, udp }} masquerade to :{}-{}\n",
+            "add rule {TABLE} out oifname \"{card}\" ip saddr {block} meta l4proto {{ tcp, udp }} masquerade to :{}-{}\n",
             ports.start(),
             ports.end()
         ),
@@ -161,6 +181,10 @@ fn translating(outside: &crate::Outside) -> Result<(), Error> {
     // (`leaving` on the forward hook, and `untranslating`) are taken away
     // in the same transaction, whether they are there or not: declared
     // with no hook (nothing when there), emptied, then deleted.
+    let elements = match listing(nets.iter().copied()) {
+        listed if listed.is_empty() => String::new(),
+        listed => format!("add element {TABLE} nets {{ {listed} }}\n"),
+    };
     nft(&format!(
         "table {TABLE} {{\n\
          \tset nets {{ type ipv4_addr; }}\n\
@@ -169,11 +193,12 @@ fn translating(outside: &crate::Outside) -> Result<(), Error> {
          \tchain {OUTWARD} {{ type filter hook postrouting priority srcnat + 1; policy accept; }}\n\
          }}\n\
          {earlier}\
+         {elements}\
          flush chain {TABLE} out\n\
          flush chain {TABLE} {OUTWARD}\n\
-         add rule {TABLE} {OUTWARD} oifname \"{card}\" ip saddr @nets counter name {UNTRANSLATED} drop\n\
+         add rule {TABLE} {OUTWARD} oifname \"{card}\" ip saddr {block} counter name {UNTRANSLATED} drop\n\
          {within}\
-         add rule {TABLE} out oifname \"{card}\" ip saddr @nets masquerade\n"
+         add rule {TABLE} out oifname \"{card}\" ip saddr {block} masquerade\n"
     ))
 }
 
@@ -193,20 +218,6 @@ pub(crate) fn untranslated() -> Option<u64> {
         .skip_while(|word| *word != "packets")
         .nth(1)
         .and_then(|count| count.parse().ok())
-}
-
-pub(crate) fn translate(addresses: impl IntoIterator<Item = Ipv4Addr>) -> Result<(), Error> {
-    let mut ruleset = format!("flush set {TABLE} nets\n");
-    let mut elements = String::new();
-    for address in addresses {
-        let separator = if elements.is_empty() { "" } else { ", " };
-        write!(elements, "{separator}{address}").map_err(|_| Error::Nft(String::new()))?;
-    }
-    if !elements.is_empty() {
-        writeln!(ruleset, "add element {TABLE} nets {{ {elements} }}")
-            .map_err(|_| Error::Nft(String::new()))?;
-    }
-    nft(&ruleset)
 }
 
 pub(crate) fn remove(outside: &crate::Outside) -> Result<(), Error> {
@@ -304,16 +315,118 @@ fn kept_for_boot(path: &std::path::Path, ruleset: &str) -> Result<(), Error> {
     std::fs::rename(&written, path).map_err(failed("renaming"))
 }
 
-/// Whether the host has the worker's table as it was last written: the rule
-/// that translates what leaves by `card`, and the set holding `nets` and no
-/// other; and, when it was loaded (`unanswered`), the table that keeps the
-/// host from answering its machines' connections. Something else on the host
-/// may have wiped them (a flush of every rule); then false is said.
-pub(crate) fn holds(
-    card: &CardName,
+/// `block` as nft lists it: its address masked to its prefix, whatever host
+/// bits it was configured with.
+fn masked(block: Block) -> String {
+    let address = u32::from(block.address()) & u32::from(block.mask());
+    format!("{}/{}", Ipv4Addr::from(address), block.prefix())
+}
+
+fn listing(addresses: impl IntoIterator<Item = Ipv4Addr>) -> String {
+    addresses
+        .into_iter()
+        .map(|address| address.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// How long one write of the set may take before its nft is killed: sixty
+/// times the longest seen (52 ms), and far inside a worker's stop timeout.
+pub(crate) const SET_WRITTEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Writes the set `nets` of the outside card's table to hold `nets` alone,
+/// within `bound`: nothing of this build's rules refers to it. It is kept for
+/// an earlier build given again, whose rules do. The nft run is named in
+/// `running` for as long as it runs, so that a stop can kill it; one that
+/// has not ended within `bound` is killed here.
+pub(crate) fn keep_set(
     nets: &BTreeSet<Ipv4Addr>,
-    unanswered: bool,
-) -> Result<bool, Error> {
+    bound: std::time::Duration,
+    running: &std::sync::Mutex<Option<u32>>,
+) -> Result<(), Error> {
+    let mut ruleset = format!("flush set {TABLE} nets\n");
+    let listed = listing(nets.iter().copied());
+    if !listed.is_empty() {
+        ruleset.push_str(&format!("add element {TABLE} nets {{ {listed} }}\n"));
+    }
+    nft_within(&ruleset, bound, running)
+}
+
+/// `nft -f -` of `ruleset`, killed and waited for when it has not ended
+/// within `bound`. Its pid is in `running` from its start until it is waited
+/// for, and taken out under the same lock as the wait: whoever kills the pid
+/// found there kills this nft, never a process given the pid after it.
+fn nft_within(
+    ruleset: &str,
+    bound: std::time::Duration,
+    running: &std::sync::Mutex<Option<u32>>,
+) -> Result<(), Error> {
+    let failed = |error: std::io::Error| Error::Nft(error.to_string());
+    let began = std::time::Instant::now();
+    let mut child = program()
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(failed)?;
+    *running
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child.id());
+    let written = child
+        .stdin
+        .take()
+        .ok_or_else(|| Error::Nft("nft took no input".to_owned()))
+        .and_then(|mut input| input.write_all(ruleset.as_bytes()).map_err(failed));
+    let ended = loop {
+        {
+            let mut named = running
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    *named = None;
+                    break Ok(status);
+                }
+                Ok(None) if began.elapsed() >= bound => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    *named = None;
+                    break Err(Error::Nft(format!(
+                        "nft did not end within {} ms, and was killed",
+                        bound.as_millis()
+                    )));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    *named = None;
+                    break Err(failed(error));
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    let status = ended?;
+    written?;
+    if !status.success() {
+        let mut said = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = std::io::Read::read_to_string(&mut stderr, &mut said);
+        }
+        return Err(Error::Nft(said.trim().to_owned()));
+    }
+    Ok(())
+}
+
+/// Whether the host has the worker's table as it was last written: the rule
+/// that translates what leaves by `card` from `block` and the drop after
+/// it; and, when it was loaded (`unanswered`), the table that keeps the host
+/// from answering its machines' connections. Something else on the host may
+/// have wiped them (a flush of every rule); then false is said.
+pub(crate) fn holds(card: &CardName, block: Block, unanswered: bool) -> Result<bool, Error> {
+    let block = masked(block);
     let listed = program()
         .args(["-n", "list", "table", "ip", "virtax-net"])
         .output()
@@ -322,12 +435,11 @@ pub(crate) fn holds(
         return Ok(false);
     }
     let text = String::from_utf8_lossy(&listed.stdout);
-    let rule = text.contains(&format!("oifname \"{card}\""))
-        && text.contains("@nets masquerade")
+    let rule = text.contains(&format!("oifname \"{card}\" ip saddr {block} masquerade"))
         && text.contains("hook postrouting priority 101")
-        && text.contains("@nets counter name");
+        && text.contains(&format!("oifname \"{card}\" ip saddr {block} counter name"));
     if !unanswered {
-        return Ok(rule && elements(&text) == *nets);
+        return Ok(rule);
     }
     let listed = program()
         .args(["-n", "list", "table", "ip", "virtax-unanswered"])
@@ -335,32 +447,7 @@ pub(crate) fn holds(
         .map_err(|error| Error::Nft(error.to_string()))?;
     let unanswered = listed.status.success()
         && String::from_utf8_lossy(&listed.stdout).contains(&format!("iifname != \"{card}\""));
-    Ok(rule && unanswered && elements(&text) == *nets)
-}
-
-/// The addresses the set of the outside card's table holds on the host now;
-/// none when it cannot be read (no table, or no nft).
-pub(crate) fn listed() -> Option<BTreeSet<Ipv4Addr>> {
-    let listed = program()
-        .args(["-n", "list", "set", "ip", "virtax-net", "nets"])
-        .output()
-        .ok()?;
-    listed
-        .status
-        .success()
-        .then(|| elements(&String::from_utf8_lossy(&listed.stdout)))
-}
-
-/// The addresses nft lists in the set's elements.
-fn elements(listed: &str) -> BTreeSet<Ipv4Addr> {
-    let Some((_, after)) = listed.split_once("elements = {") else {
-        return BTreeSet::new();
-    };
-    let inside = after.split_once('}').map_or(after, |(inside, _)| inside);
-    inside
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .filter_map(|word| word.parse().ok())
-        .collect()
+    Ok(rule && unanswered)
 }
 
 pub(crate) fn nft(ruleset: &str) -> Result<(), Error> {
