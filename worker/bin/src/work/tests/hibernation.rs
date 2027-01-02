@@ -691,6 +691,7 @@ pub(super) fn serve_storage(
 pub(super) fn logs() -> &'static tracing::Dispatch {
     static LOGS: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
     LOGS.get_or_init(|| {
+        virtax_program::testing::every_callsite_seen();
         tracing::Dispatch::new(
             tracing_subscriber::fmt()
                 .with_env_filter(

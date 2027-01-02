@@ -6597,6 +6597,7 @@ mod room_said_tests {
     #[test]
     fn a_long_answer_for_room_says_how_long_and_whether_it_counted_again() {
         let kept = Kept::default();
+        virtax_program::testing::every_callsite_seen();
         let _logs = tracing::subscriber::set_default(
             tracing_subscriber::fmt()
                 .with_ansi(false)

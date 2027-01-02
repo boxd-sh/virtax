@@ -1220,16 +1220,13 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Kept {
 #[tokio::test]
 async fn a_machine_whose_last_came_straight_says_what_taking_its_last_waited_for() {
     let kept = Kept::default();
+    virtax_program::testing::every_callsite_seen();
     let _logs = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(kept.clone())
             .finish(),
     );
-    // With this test's the only dispatcher alive, tracing takes a callsite's
-    // interest from the default of whichever thread reaches it first: another
-    // test's thread, with none, would leave the step line unlogged here.
-    let _not_alone = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let mut coming = coming_built(Some(built())).await;
     coming.sent().await;
     prepared(&coming.processes).await;
@@ -1395,6 +1392,7 @@ fn on_a_real_network(
                 .expect("the network opens");
                 let network = Arc::new(Mutex::new(network));
                 let kept = Kept::default();
+                virtax_program::testing::every_callsite_seen();
                 let logs = tracing::Dispatch::new(
                     tracing_subscriber::fmt()
                         .with_ansi(false)

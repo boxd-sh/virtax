@@ -20,6 +20,7 @@ virtax-program.workspace = true
 virtax-storage.workspace = true
 
 [dev-dependencies]
+virtax-program = { workspace = true, features = ["testing"] }
 flate2.workspace = true
 sha2.workspace = true
 tracing-subscriber.workspace = true

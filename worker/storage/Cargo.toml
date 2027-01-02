@@ -39,6 +39,7 @@ protox.workspace = true
 tonic-prost-build.workspace = true
 
 [dev-dependencies]
+virtax-program = { workspace = true, features = ["testing"] }
 virtax-storage = { workspace = true, features = ["testing"] }
 virtax-bucket-harness = { path = "bucket/harness" }
 virtax-bucket-store = { path = "bucket/store" }

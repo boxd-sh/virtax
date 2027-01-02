@@ -7304,54 +7304,13 @@ fn a_kept_public_flow_s_answers_leave_under_its_port_only_while_it_points_at_it(
 }
 /// What a test's own subscriber was told: each line's level, and its message
 /// and fields as written. Made only with [`Told::new`], which registers the
-/// binary's [`KEEPER`] first.
+/// test binary's keeper first ([`virtax_program::testing::every_callsite_seen`]).
 #[derive(Clone)]
 struct Told(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
 
-/// A dispatcher registered for the whole of this test binary, beside every
-/// test's own capture. tracing caches a callsite's interest at its first hit;
-/// while one dispatcher alone is registered it asks the hitting thread's own,
-/// so a test's thread with no capture that reaches a callsite first, while
-/// one capture is live, makes it "never", and that capture misses every line
-/// from it. With this one registered too, a first hit asks every capture
-/// that lives.
-static KEEPER: std::sync::LazyLock<tracing::Dispatch> =
-    std::sync::LazyLock::new(|| tracing::Dispatch::new(Keeper));
-
-/// The keeper's subscriber: interested in every callsite, so that each is
-/// asked of the thread's own dispatcher, and enabling nothing itself.
-struct Keeper;
-
-impl tracing::Subscriber for Keeper {
-    fn register_callsite(
-        &self,
-        _: &'static tracing::Metadata<'static>,
-    ) -> tracing::subscriber::Interest {
-        tracing::subscriber::Interest::sometimes()
-    }
-
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        false
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, _: &tracing::Event<'_>) {}
-
-    fn enter(&self, _: &tracing::span::Id) {}
-
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
 impl Told {
     fn new() -> Self {
-        std::sync::LazyLock::force(&KEEPER);
+        virtax_program::testing::every_callsite_seen();
         Self(std::sync::Arc::default())
     }
 

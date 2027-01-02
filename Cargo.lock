@@ -6014,6 +6014,7 @@ dependencies = [
  "virtax-fabric-maps",
  "virtax-forward-path",
  "virtax-network-maps",
+ "virtax-program",
 ]
 
 [[package]]
@@ -6099,6 +6100,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "virtax-guest-program",
+ "virtax-program",
  "x509-parser",
 ]
 

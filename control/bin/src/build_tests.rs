@@ -271,6 +271,7 @@ fn a_watch_a_question_begins_is_said_once_as_one_the_look_begins_is() {
     let watch = Watch::default();
     let leader = Leader::new();
     let count = || begun.load(std::sync::atomic::Ordering::SeqCst);
+    virtax_program::testing::every_callsite_seen();
     tracing::subscriber::with_default(Begun(std::sync::Arc::clone(&begun)), || {
         watch.due_or_begin(2, AFTER, leader.began, leader.wall, |_, _| {});
         assert_eq!(count(), 1, "the question that begins the watch says so");

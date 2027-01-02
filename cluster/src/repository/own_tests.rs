@@ -231,6 +231,7 @@ impl tracing::Subscriber for Counting {
 fn the_views_log_nothing_of_a_pending_report_the_agreed_apply_says_something_of() {
     let counting = Arc::new(Counting(std::sync::atomic::AtomicUsize::new(0)));
     let misfit = report(proto::reported::Reported::Whole(disk_layer("l0")), 9, true);
+    virtax_program::testing::every_callsite_seen();
     tracing::subscriber::with_default(Arc::clone(&counting), || {
         apply::apply_to(&mut agreed(), misfit);
     });
@@ -245,6 +246,7 @@ fn the_views_log_nothing_of_a_pending_report_the_agreed_apply_says_something_of(
         9,
         false,
     ));
+    virtax_program::testing::every_callsite_seen();
     tracing::subscriber::with_default(Arc::clone(&counting), || {
         repository.merged();
         repository.merged_light();
