@@ -434,8 +434,22 @@ enum Ended {
 }
 
 async fn end(socket: &Path, within: Duration) -> anyhow::Result<Ended> {
+    let started_here = held(&SPAWNED).get(socket).copied();
     let pid = match peer(socket) {
         Ok(pid) => pid,
+        // A socket nothing listens on yet, of a vmm this run of the worker
+        // started and has not seen end: a vmm still starting, given up before
+        // it bound its socket. Ended by its pid, or it would bind later as a
+        // process that no list of this worker's knows.
+        Err(_)
+            if !listened(socket)
+                && let Some(pid) = started_here =>
+        {
+            held(&UNREACHED).remove(socket);
+            ended_by_its_pid(socket, pid, within).await?;
+            tracing::info!(%pid, socket = %socket.display(), "a vmm given up before it listened is ended by its pid");
+            return Ok(Ended::Here);
+        }
         // Only a socket nothing listens on is of a vmm gone: one that could
         // not be reached otherwise (a backlog full) is of a vmm still there,
         // which keeps its socket and is ended at a later try.
@@ -1015,6 +1029,54 @@ mod tests {
             let _ = child.wait();
         });
         (pid, waiter)
+    }
+
+    /// A stand-in vmm that binds its socket only `after` it started.
+    fn binds_late(directory: &Path, after: Duration) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let program = directory.join("late-vmm");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nexec python3 -c 'import socket, sys, time\ntime.sleep({})\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])\ns.listen(1)\ntime.sleep(60)' \"$2\"\n",
+                after.as_secs_f64()
+            ),
+        )
+        .expect("the program");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("runs");
+        program
+    }
+
+    /// A vmm this worker started and gave up before it bound its socket (a
+    /// spare dropped between its start and its connection) is ended by its
+    /// pid: it never binds later as a process no list of the worker's knows.
+    #[tokio::test]
+    async fn a_vmm_given_up_before_it_listens_is_ended_by_its_pid() {
+        let vmms = tempfile::tempdir().expect("a directory");
+        let socket = vmms.path().join("vmm.starting.sock");
+        let program = Program {
+            program: binds_late(vmms.path(), Duration::from_secs(2)),
+            blocks: PathBuf::from("/nonexistent/blocks"),
+            assets: None,
+            carried: None,
+        };
+        program.spawn(&socket).expect("started");
+        let pid = held(&SPAWNED)
+            .get(&socket)
+            .copied()
+            .expect("its pid is kept");
+        program
+            .end(&socket, Duration::from_secs(1))
+            .await
+            .expect("ended before it listens");
+        assert!(gone(pid), "its process is gone");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!socket.exists(), "nothing binds its socket later");
+        assert_eq!(
+            program.signalled(&socket),
+            None,
+            "the signal that ended it is the worker's own"
+        );
     }
 
     #[tokio::test]
