@@ -8169,8 +8169,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     silences += 1;
                     if silences >= SILENCES {
                         bail!(
-                            "the storage server said nothing for {} seconds, {SILENCES} times, while waiting for {what}",
-                            silence.as_secs()
+                            "the storage server said nothing for {silence:?}, {SILENCES} times in a row, while waiting for {what}"
                         );
                     }
                     let again: Vec<Order> = unanswered
