@@ -73,37 +73,34 @@ impl Fault<'_> {
     }
 }
 
-/// Once a boot's `finish` answered, made or failed: what the machine's
-/// devices say from then on (a block joined again hours later, what a tap
-/// left at a crash, or what a boot that failed lets go) is said as any
-/// machine's is, until an ending says otherwise ([`Vm::quiet`]).
-fn said_after_boot<T>(
-    quieted: &std::sync::atomic::AtomicBool,
-    finished: anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    quieted.store(false, std::sync::atomic::Ordering::Relaxed);
-    finished
+/// Has the machine's devices said as any machine's are once it is dropped:
+/// made after what it must outlive, it goes first, so that what a boot that
+/// fails lets go (what a tap left, above all) is said at info, and from the
+/// boot's end on (a block joined again hours later, what a tap left at a
+/// crash) until an ending says otherwise ([`Vm::quiet`]).
+struct SaidAgain(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for SaidAgain {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
-#[cfg(test)]
-mod said_after_boot_tests {
-    /// A counted restart's boot quiets its devices while it is made; once
-    /// its finish answers, made or failed, they are said as any machine's.
-    #[test]
-    fn a_counted_restart_whose_boot_fails_in_finish_has_its_devices_said_again() {
-        let quieted = std::sync::atomic::AtomicBool::new(true);
-        let failed: anyhow::Result<()> = Err(anyhow::anyhow!("cannot start the processors"));
-        assert!(super::said_after_boot(&quieted, failed).is_err());
-        assert!(
-            !quieted.load(std::sync::atomic::Ordering::Relaxed),
-            "a failed boot is said"
-        );
-        quieted.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(super::said_after_boot(&quieted, Ok(7)).unwrap(), 7);
-        assert!(
-            !quieted.load(std::sync::atomic::Ordering::Relaxed),
-            "a made boot is said"
-        );
+/// For the vmm's tests: the boot of this number in this vmm
+/// (VIRTAX_VMM_TEST_FAIL_BOOT, counted from 1) fails in its finish once its
+/// devices are made, as a start that cannot be had does.
+fn planted_failure(how: How) -> anyhow::Result<()> {
+    static BOOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if how != How::Booted {
+        return Ok(());
+    }
+    let boot = BOOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    match std::env::var("VIRTAX_VMM_TEST_FAIL_BOOT")
+        .ok()
+        .and_then(|at| at.parse::<u64>().ok())
+    {
+        Some(at) if at == boot => anyhow::bail!("boot {boot} fails: a planted failure, for a test"),
+        _ => Ok(()),
     }
 }
 
@@ -1641,6 +1638,9 @@ impl Built {
             mut steps,
             presence_written,
         } = self;
+        // After every local taken out of the machine: dropped before them
+        // on every return, made or failed.
+        let _said = SaidAgain(maker.quiet.clone());
         giver.seal()?;
         if !presence_written {
             arch::given(&presence, &guest);
@@ -1706,6 +1706,7 @@ impl Built {
             )
             .context("cannot tell the machine it was carried on")?;
         }
+        planted_failure(how)?;
         let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
         steps.mark("started");
         if how != How::Booted {
@@ -1931,6 +1932,8 @@ impl Vm {
                     .maker
                     .quiet
                     .store(quiet, std::sync::atomic::Ordering::Relaxed);
+                // After `built`, so dropped before it on any `?` here.
+                let _said = SaidAgain(built.maker.quiet.clone());
                 comeback::booted(&built.guest)?;
                 let entry = arch::boot(
                     &built.guest,
@@ -1945,8 +1948,7 @@ impl Vm {
                     arch::processor(&built.kvm, vcpu, u8::try_from(id)?, built.room.cpus, entry)?;
                 }
                 built.steps.mark("set");
-                let quieted = built.maker.quiet.clone();
-                said_after_boot(&quieted, built.finish(wanted, How::Booted))
+                built.finish(wanted, How::Booted)
             }
             Beginning::Carry(state) => {
                 let shape = Shape::of_state(state)?;

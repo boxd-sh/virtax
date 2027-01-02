@@ -454,18 +454,23 @@ fn restarted(line: &str) -> Option<u64> {
     after.split_whitespace().next()?.parse().ok()
 }
 
-/// A machine whose disk is served over vhost-user (and with a tap where
-/// VIRTAX_TRY_TAP names one) restarts itself thirty times in a row: of the
-/// first ten the vmm writes at info each restart, its boot and what its tap
-/// left, and of the twenty after them, within the same minute,
-/// only how many there were (once a minute, and the rest at the machine's
-/// end), so that every restart is counted and none written one by one.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "boots a machine from a vhost-user-blk disk: needs KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
-async fn a_machine_that_restarts_itself_thirty_times_has_the_twenty_after_the_tenth_counted_not_written()
- {
-    let each = virtax_program::restarts::EACH as usize;
-    let restarts = 3 * each;
+/// A vmm of its own restarting a machine of alpine from a disk served by a
+/// stand-in storage server (and with a tap where VIRTAX_TRY_TAP names one),
+/// its log at info and above kept, started and up once; `extra` is given the
+/// vmm's environment beside.
+struct Restarting {
+    network: Option<(String, String)>,
+    _directory: tempfile::TempDir,
+    stand_in: StandIn,
+    stop: CancellationToken,
+    log: std::path::PathBuf,
+    running: Running,
+    vmm: VmmClient<tonic::transport::Channel>,
+    seen: Arc<Mutex<String>>,
+    typing: mpsc::Sender<ConsoleRequest>,
+}
+
+async fn restarting(extra: &[(&str, &str)]) -> Restarting {
     let network = std::env::var("VIRTAX_TRY_TAP")
         .ok()
         .map(|tap| (tap, wanted("VIRTAX_TRY_ADDRESS")));
@@ -520,7 +525,11 @@ async fn a_machine_that_restarts_itself_thirty_times_has_the_twenty_after_the_te
             "--assets",
             cache.to_str().expect("the assets cache has a name"),
         ],
-        &[("VIRTAX_TRY_WRITTEN", log_name.as_str()), ("NO_COLOR", "1")],
+        &[
+            &[("VIRTAX_TRY_WRITTEN", log_name.as_str()), ("NO_COLOR", "1")][..],
+            extra,
+        ]
+        .concat(),
     );
     let channel = unix(&mut running, &orders).await;
     let mut vmm = VmmClient::new(channel.clone());
@@ -575,6 +584,66 @@ async fn a_machine_that_restarts_itself_thirty_times_has_the_twenty_after_the_te
     vmm.start(StartRequest::default())
         .await
         .expect("the machine starts");
+    let restarting = Restarting {
+        network,
+        _directory: directory,
+        stand_in,
+        stop,
+        log,
+        running,
+        vmm,
+        seen,
+        typing,
+    };
+    restarting.up(1).await;
+    restarting
+}
+
+impl Restarting {
+    /// Waits until the machine came up `boots` times.
+    async fn up(&self, boots: usize) {
+        let booted = Instant::now();
+        while self.seen.lock().expect("not poisoned").matches(UP).count() < boots {
+            assert!(booted.elapsed() < BOOT, "the machine never came up");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn typed(&self, line: &[u8]) {
+        self.typing
+            .send(ConsoleRequest {
+                typed: Some(Characters {
+                    bytes: line.to_vec(),
+                }),
+            })
+            .await
+            .expect("the console takes what is typed");
+    }
+}
+
+/// A machine whose disk is served over vhost-user (and with a tap where
+/// VIRTAX_TRY_TAP names one) restarts itself thirty times in a row: of the
+/// first ten the vmm writes at info each restart, its boot and what its tap
+/// left, and of the twenty after them, within the same minute,
+/// only how many there were (once a minute, and the rest at the machine's
+/// end), so that every restart is counted and none written one by one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine from a vhost-user-blk disk: needs KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
+async fn a_machine_that_restarts_itself_thirty_times_has_the_twenty_after_the_tenth_counted_not_written()
+ {
+    let each = virtax_program::restarts::EACH as usize;
+    let restarts = 3 * each;
+    let Restarting {
+        network,
+        _directory,
+        stand_in,
+        stop,
+        log,
+        running,
+        mut vmm,
+        seen,
+        typing,
+    } = restarting(&[]).await;
     let up = |boots: usize| {
         let seen = seen.clone();
         async move {
@@ -585,7 +654,6 @@ async fn a_machine_that_restarts_itself_thirty_times_has_the_twenty_after_the_te
             }
         }
     };
-    up(1).await;
     let began = Instant::now();
     let mut after = vec![written_at_info(&log).len()];
     for restart in 1..=restarts {
@@ -697,4 +765,69 @@ async fn a_machine_that_restarts_itself_thirty_times_has_the_twenty_after_the_te
         u64::try_from(restarts - each).expect("a count"),
         "every restart after the first {each} is counted, once a minute or at the end: {ended:#?}"
     );
+}
+
+/// A machine that restarted itself more than ten times within a minute,
+/// whose next restart, a counted one, fails to boot (a failure planted in
+/// its vmm's finish, after the devices were made): what its devices say as
+/// they are let go is said at info, as after any failure, not quieted as a
+/// counted restart's.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine from a vhost-user-blk disk: needs KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT, and VIRTAX_TRY_TAP"]
+async fn a_counted_restart_whose_boot_fails_says_what_its_tap_left_at_info() {
+    let each = virtax_program::restarts::EACH as usize;
+    // The boot after the restart past the first `each`: a counted one.
+    let failing = (each + 2).to_string();
+    let mut machine = restarting(&[("VIRTAX_VMM_TEST_FAIL_BOOT", failing.as_str())]).await;
+    assert!(
+        machine.network.is_some(),
+        "this test needs a tap: set VIRTAX_TRY_TAP and VIRTAX_TRY_ADDRESS"
+    );
+    for restart in 1..=each {
+        machine.typed(b"reboot -f\n").await;
+        machine.up(restart + 1).await;
+    }
+    let before = written_at_info(&machine.log).len();
+    machine.typed(b"reboot -f\n").await;
+    let asked = Instant::now();
+    loop {
+        let answer = machine
+            .vmm
+            .holding(HoldingRequest::default())
+            .await
+            .expect("the vmm answers");
+        if phase_of(answer.get_ref()) != Some(machine::Phase::Running) {
+            break;
+        }
+        assert!(
+            asked.elapsed() < BOOT,
+            "the failed boot never ended the machine"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let lines = written_at_info(&machine.log);
+    let failed = &lines[before..];
+    println!("\nvirtax-try: after the failed counted restart, at info: {failed:#?}");
+    assert!(
+        failed.iter().any(|line| line.contains("a planted failure")),
+        "the boot failed as planted: {failed:#?}"
+    );
+    assert!(
+        failed
+            .iter()
+            .any(|line| line.contains("the frames left unread on the tap")),
+        "the failed boot's tap is said at info as it is let go: {failed:#?}"
+    );
+    let Restarting {
+        stop,
+        running,
+        typing,
+        vmm,
+        ..
+    } = machine;
+    drop(typing);
+    drop(vmm);
+    stop.cancel();
+    let _ = running.stop().await;
 }
