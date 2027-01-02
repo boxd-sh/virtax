@@ -1360,6 +1360,9 @@ struct Shared<C, P> {
     /// The registry questions for disks' images under way: one for each
     /// name asked at once.
     asks: Arc<asking::Asks>,
+    /// The images this worker asked to be made anew, counted against the
+    /// room of the next (see [`crate::state::Remakes`]).
+    remakes: Arc<crate::state::Remakes>,
     merge_failed: Mutex<BTreeMap<MachineId, Instant>>,
     /// From rules 17: the merges of a disk's frozen layers claimed or
     /// ordered and not yet taken by the record, by merged layer.
@@ -4584,6 +4587,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 called_off: Mutex::default(),
                 bringing: Mutex::default(),
                 asks: Arc::default(),
+                remakes: Arc::default(),
                 merge_failed: Mutex::default(),
                 disk_merges: Mutex::default(),
                 claims_left: Mutex::default(),
@@ -7080,12 +7084,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let Some(maker) = self.maker(disk, Stage::Resolve) else {
             return;
         };
-        let (cluster, disk, image, node, asks) = (
+        let (cluster, disk, image, node, asks, remakes) = (
             self.shared.parts.cluster.clone(),
             disk.clone(),
             image.clone(),
             self.shared.node(),
             Arc::clone(&self.shared.asks),
+            Arc::clone(&self.shared.remakes),
         );
         tokio::spawn(async move {
             tracing::info!(%disk, image = image.image, "resolving the disk's image");
@@ -7117,8 +7122,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         ended(waited.is_some());
                         cluster.register(match resolved {
                             Ok(digest) => {
-                                tracing::info!(%disk, %digest, "the disk's image is resolved");
-                                Change::Resolved { disk, digest }
+                                let conversion =
+                                    remakes.asked(&cluster.state(), &node, &digest.0, &disk);
+                                tracing::info!(%disk, %digest, conversion, "the disk's image is resolved");
+                                Change::Resolved {
+                                    disk,
+                                    digest,
+                                    conversion,
+                                }
                             }
                             Err(why) => Change::DiskFailed { disk, why },
                         });

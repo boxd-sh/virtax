@@ -155,10 +155,22 @@ async fn a_merge_s_place_left_unsure_and_untaken_is_given_back_and_no_longer_cou
         !held_for_the_merge(&pool.agreed(), &unsure)
     })
     .await;
-    let lent = worker
-        .grant(&merged())
-        .await
-        .expect("the place given back no longer counts to the loan");
+    // The give-back agreed in the pool, the worker's own view of it may lag a
+    // moment: the place counts to the loan until it sees it gone. Asked
+    // again within the patience, the merge is lent once it no longer does.
+    let lent = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match worker.grant(&merged()).await {
+                Ok(placed) => return placed,
+                Err(crate::state::Refused::MergeLent { .. }) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(other) => panic!("the merge is lent, or waits for its loan: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the place given back no longer counts to the loan");
     // Free again, it may be the lowest free place and granted anew: then
     // by a grant of its own, which the cluster agrees.
     let lent = (lent.on, lent.at);

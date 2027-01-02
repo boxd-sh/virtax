@@ -153,10 +153,14 @@ pub fn reporting(change: &Change) -> Reporting {
             disk: disk.0.clone(),
             why: why.clone(),
         }),
-        Change::Resolved { disk, digest } => R::Resolved(cluster::reported::Resolved {
+        Change::Resolved {
+            disk,
+            digest,
+            conversion,
+        } => R::Resolved(cluster::reported::Resolved {
             disk: disk.0.clone(),
             digest: digest.0.clone(),
-            conversion: virtax_images::CONVERSION,
+            conversion: *conversion,
         }),
         Change::Unreadable { layer, why } => R::Unreadable(cluster::reported::Unreadable {
             layer: layer.0.clone(),
@@ -548,6 +552,7 @@ mod tests {
             reporting(&Change::Resolved {
                 disk: "dsk_a".into(),
                 digest: "sha256:ab".into(),
+                conversion: virtax_images::CONVERSION,
             }),
             Reporting::Reported(cluster::Reported {
                 reported: Some(cluster::reported::Reported::Resolved(cluster::reported::Resolved { conversion, disk, digest })),

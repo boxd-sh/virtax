@@ -1212,6 +1212,11 @@ fn a_log_at_the_newest_rules_takes_its_merges_and_makes_an_older_image_anew() {
             (Some(String::from("imaged-1")), true, None),
             "seed {seed}: the start's disk keeps the old block, ready and not failed"
         );
+        assert_eq!(
+            disk("dconv-short"),
+            (Some(String::from("imaged-1")), true, None),
+            "seed {seed}: a disk resolved while the pool had no room for the image anew asks the block's own conversion, and is made from the block there is, ready at once"
+        );
         for id in ["dconv-anew", "dconv-after", "dconv-older"] {
             assert_eq!(
                 disk(id),

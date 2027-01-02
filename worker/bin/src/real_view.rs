@@ -516,6 +516,16 @@ impl Index {
         for key in &images {
             let old = self.images.get(key).cloned();
             self.index_image(key, agreed.table::<Images>().get(key));
+            match agreed.table::<Images>().get(key) {
+                Some(row) => {
+                    state
+                        .image_rows
+                        .insert(row.digest.clone(), super::image_row(row));
+                }
+                None => {
+                    state.image_rows.retain(|digest, _| digest != key);
+                }
+            }
             if let Some(old) = old
                 && !self.image_counts.contains_key(&old)
             {
