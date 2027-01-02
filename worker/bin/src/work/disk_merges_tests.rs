@@ -194,3 +194,81 @@ fn the_record_is_not_walked_for_a_disk_of_one_frozen_layer() {
     );
     assert!(namers.get().is_none());
 }
+
+/// A run a disk shares with a copy open on another worker is merged once in
+/// the cluster: by the worker of the least-named namer open or held there,
+/// which every worker finds alike from the record; the other leaves it, and
+/// takes it up once that namer is neither open nor held.
+#[test]
+fn a_run_shared_with_a_copy_elsewhere_is_merged_by_one_namer_alone() {
+    let mut state = disk(&[("a", 2), ("b", 2)]);
+    let mut copy = volume(["a", "b"]);
+    copy.open = Some("worker-1".into());
+    state.volumes.insert(VolumeName::from("c"), copy);
+    let of = |state: &State, volume: &str| {
+        chosen(
+            state,
+            &OnceCell::new(),
+            &VolumeName::from(volume),
+            &BTreeSet::new(),
+            PLENTY,
+        )
+    };
+    assert_eq!(
+        of(&state, "d"),
+        Choice::Nothing,
+        "the copy's worker merges it"
+    );
+    assert_eq!(merged(of(&state, "c")), (names(&["a", "b"]), Rule::Small));
+    let c = VolumeName::from("c");
+    state.volumes.get_mut(&c).unwrap().open = None;
+    state.volumes.get_mut(&c).unwrap().held = Some("worker-1".into());
+    assert_eq!(
+        of(&state, "d"),
+        Choice::Nothing,
+        "held, as while its let-go waits for its merge, it is still the copy's"
+    );
+    state.volumes.get_mut(&c).unwrap().held = None;
+    assert_eq!(
+        merged(of(&state, "d")),
+        (names(&["a", "b"]), Rule::Small),
+        "once the copy is neither open nor held, the disk's worker merges it"
+    );
+}
+
+/// A disk marked lost, or one held by a worker that is no longer a member,
+/// is never its run's decider: it is never merged where it is, and a run it
+/// would decide would be merged by no one.
+#[test]
+fn a_disk_lost_or_held_by_no_member_is_never_its_runs_decider() {
+    let mut state = disk(&[("a", 2), ("b", 2)]);
+    let mut copy = volume(["a", "b"]);
+    copy.open = None;
+    copy.held = Some("worker-1".into());
+    state.volumes.insert(VolumeName::from("c"), copy);
+    state.members = Some(BTreeSet::from(["worker-0".into(), "worker-1".into()]));
+    let d = |state: &State| {
+        chosen(
+            state,
+            &OnceCell::new(),
+            &VolumeName::from("d"),
+            &BTreeSet::new(),
+            PLENTY,
+        )
+    };
+    assert_eq!(d(&state), Choice::Nothing, "c, held by a member, decides");
+    let c = VolumeName::from("c");
+    state.volumes.get_mut(&c).unwrap().lost = Some("worker-1".into());
+    assert_eq!(
+        merged(d(&state)),
+        (names(&["a", "b"]), Rule::Small),
+        "c marked lost decides nothing: d merges"
+    );
+    state.volumes.get_mut(&c).unwrap().lost = None;
+    state.members = Some(BTreeSet::from(["worker-0".into()]));
+    assert_eq!(
+        merged(d(&state)),
+        (names(&["a", "b"]), Rule::Small),
+        "c held by a worker no longer a member decides nothing: d merges"
+    );
+}

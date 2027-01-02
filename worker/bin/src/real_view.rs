@@ -406,6 +406,7 @@ impl Index {
             TouchedKeys::Some(keys) if keys.is_empty()
         );
         let asked_on = touched::<virtax_cluster::state::AskedOn>(since);
+        let members = touched::<virtax_cluster::state::Members>(since);
         let makings = touched::<Makings>(since);
         let disks = touched::<Disks>(since);
         let mut dirty = Dirty::default();
@@ -533,6 +534,9 @@ impl Index {
         }
         if !asked_on.is_empty() {
             state.asked_on = super::asked_on_of(agreed);
+        }
+        if !members.is_empty() {
+            state.members = Some(super::members_of(agreed));
         }
         for layer in &dirty.disk_layers {
             self.disk_layer(agreed, layer, state);

@@ -9,6 +9,37 @@ use crate::names::{ImageDigest, LayerName, MachineId, NodeName, PointId, VolumeN
 use crate::reported::{self, Reporting};
 use crate::state::{AnyLayer, Change, Placed, Refused, State, Stretch, Switch};
 
+/// What became of this node's own merge into a layer (see
+/// [`Cluster::merged_fate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergedFate {
+    /// Its Merged is on its way: the record may yet take it.
+    Pending,
+    /// The record took it.
+    Taken,
+    /// Neither: it is given up or asked again.
+    Neither,
+}
+
+/// The fate of a merge into `into` from one view and whether its report is
+/// `pending` in the same read.
+pub fn fate_of(pending: bool, state: &State, into: &LayerName) -> MergedFate {
+    let taken = state.replaced.contains_key(into)
+        || state
+            .volumes
+            .values()
+            .any(|volume| volume.frozen.contains(into));
+    match (taken, pending) {
+        (true, _) => MergedFate::Taken,
+        (false, true) => MergedFate::Pending,
+        (false, false) => MergedFate::Neither,
+    }
+}
+
+/// For tests: what runs once as a merge's fate is next judged.
+#[cfg(test)]
+type BeforeFate = Box<dyn FnOnce(&Local) + Send>;
+
 /// What a wait needs to know of a layer of memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryFacts {
@@ -208,9 +239,20 @@ pub trait Cluster: Send + Sync + 'static {
         async {}
     }
 
+    /// What became of this node's own merge into `into`, judged from one
+    /// read of the record and of this node's reports on their way: its
+    /// Merged still on its way, taken (a replaced row, or a chain naming
+    /// `into`), or neither. Two reads of different age would miss a Merged
+    /// agreed between them: in neither, and given up though taken.
+    fn merged_fate(&self, into: &LayerName) -> MergedFate {
+        let pending = self.own_report_pending(&AnyLayer::Disk(into.clone()));
+        fate_of(pending, &self.state(), into)
+    }
+
     /// Whether a report of this node's own that `thing` (a layer, or a point's
-    /// state) is whole or kept is on its way to the cluster: proposed, and not
-    /// agreed or refused yet. Its view may show it applied already.
+    /// state) is whole or kept, or that a merge into it was made, is on its
+    /// way to the cluster: proposed, and not agreed or refused yet. Its view
+    /// may show it applied already.
     fn own_report_pending(&self, _thing: &AnyLayer) -> bool {
         false
     }
@@ -547,6 +589,15 @@ pub struct Local {
     stayed: Mutex<Vec<(MachineId, String)>>,
     #[cfg(test)]
     registered: Mutex<Vec<Change>>,
+    /// For tests: the layers whose report of this node's own is said to be
+    /// still on its way, as the real cluster's may be.
+    #[cfg(test)]
+    reports_pending: Mutex<std::collections::BTreeSet<AnyLayer>>,
+    /// For tests: run once as a merge's fate is next judged, before the
+    /// record is read: what the record does between a pass's own read and
+    /// that judgement.
+    #[cfg(test)]
+    before_fate: Mutex<Option<BeforeFate>>,
     /// The merged layers whose Merged this cluster turned down, not asked of
     /// yet.
     merges_refused: Mutex<std::collections::BTreeSet<LayerName>>,
@@ -595,6 +646,10 @@ impl Local {
             stayed: Mutex::default(),
             #[cfg(test)]
             registered: Mutex::default(),
+            #[cfg(test)]
+            reports_pending: Mutex::default(),
+            #[cfg(test)]
+            before_fate: Mutex::default(),
             merges_refused: Mutex::default(),
             #[cfg(test)]
             held: Mutex::default(),
@@ -689,6 +744,26 @@ impl Local {
         self.changed.send_modify(|generation| *generation += 1);
     }
 
+    /// For tests: `before` runs once as a merge's fate is next judged.
+    #[cfg(test)]
+    pub fn before_fate(&self, before: impl FnOnce(&Local) + Send + 'static) {
+        *self.before_fate.lock().expect("the hook is not poisoned") = Some(Box::new(before));
+    }
+
+    /// For tests: a report of this node's own about `thing` is on its way,
+    /// or no longer.
+    #[cfg(test)]
+    pub fn report_pending(&self, thing: AnyLayer, pending: bool) {
+        let mut reports = self
+            .reports_pending
+            .lock()
+            .expect("the pending reports are not poisoned");
+        match pending {
+            true => reports.insert(thing),
+            false => reports.remove(&thing),
+        };
+    }
+
     /// Every change registered here, in order.
     #[cfg(test)]
     pub fn registered(&self) -> Vec<Change> {
@@ -730,6 +805,10 @@ impl Local {
             usage: Mutex::new(None),
             stayed: Mutex::default(),
             registered: Mutex::default(),
+            #[cfg(test)]
+            reports_pending: Mutex::default(),
+            #[cfg(test)]
+            before_fate: Mutex::default(),
             merges_refused: Mutex::default(),
             held: Mutex::default(),
             #[cfg(test)]
@@ -843,6 +922,28 @@ impl Local {
 }
 
 impl Cluster for Local {
+    #[cfg(test)]
+    fn merged_fate(&self, into: &LayerName) -> MergedFate {
+        let before = self
+            .before_fate
+            .lock()
+            .expect("the hook is not poisoned")
+            .take();
+        if let Some(before) = before {
+            before(self);
+        }
+        let pending = self.own_report_pending(&AnyLayer::Disk(into.clone()));
+        fate_of(pending, &self.state(), into)
+    }
+
+    #[cfg(test)]
+    fn own_report_pending(&self, thing: &AnyLayer) -> bool {
+        self.reports_pending
+            .lock()
+            .expect("the pending reports are not poisoned")
+            .contains(thing)
+    }
+
     fn node(&self) -> &NodeName {
         &self.node
     }
