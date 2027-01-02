@@ -4,6 +4,7 @@ use proto::reported::Reported;
 
 pub fn reported(state: &mut State, reported: proto::Reported) -> Applied {
     if reported.by.is_empty() {
+        its_member(state, &reported)?;
         return super::reported(state, reported);
     }
     let told = (reported.incarnation, reported.sequence);
@@ -28,13 +29,26 @@ pub fn reported(state: &mut State, reported: proto::Reported) -> Applied {
 /// From the seventeenth rules a report is taken only from a member of the
 /// cluster: said by a node that has left, it is refused before anything is
 /// written, the sequence told of it too, so that it changes nothing. A node
-/// that left joins anew before anything it says counts.
+/// that left joins anew before anything it says counts. The node is the one
+/// that stamps the report, or, for one sent unstamped, the one its body
+/// names: a grant's holder, the node that asks for room or gives it back, or
+/// gives places back; any other unstamped report is a node's own, and goes
+/// on. It holds against a worker of this program heard late, not against a
+/// holder of the node key: that key is one on every node, so `by` is a claim.
 fn its_member(state: &State, reported: &proto::Reported) -> Result<(), Refusal> {
-    if !crate::rules::seventeenth(state) || super::member_at(state, &reported.by).is_ok() {
+    let node = match (reported.by.as_str(), &reported.reported) {
+        ("", Some(Reported::Granted(granted))) => granted.by.as_str(),
+        ("", Some(Reported::RoomWanted(wanted))) => wanted.node.as_str(),
+        ("", Some(Reported::RoomGiven(given))) => given.node.as_str(),
+        ("", Some(Reported::GivenBack(given))) => given.node.as_str(),
+        (by, _) => by,
+    };
+    if node.is_empty() || !crate::rules::seventeenth(state) || super::member_at(state, node).is_ok()
+    {
         return Ok(());
     }
     Err(proto::NotAMember {
-        node: reported.by.clone(),
+        node: String::from(node),
     }
     .into())
 }

@@ -33,6 +33,18 @@ fn report(state: &mut State, by: &str, reported: Reported) -> Outcome {
     )
 }
 
+/// `reported` unstamped, as a worker sends a grant and its asks for room:
+/// the node is the one its body names.
+fn unstamped(state: &mut State, reported: Reported) -> Outcome {
+    apply_to(
+        state,
+        change(Change::Reported(proto::Reported {
+            reported: Some(reported),
+            ..Default::default()
+        })),
+    )
+}
+
 /// Workers w1 and w2 at `rules`; disks X and Y made from one image, which
 /// w1 resolved: X makes the image's layer, and Y waits for it.
 fn cluster(rules: u32) -> State {
@@ -237,4 +249,58 @@ fn below_the_seventeenth_rules_a_late_failure_from_a_worker_that_left_is_taken_a
     }
     assert_eq!(disk(&state, "X"), (false, true));
     assert_eq!(disk(&state, "Y"), (false, true));
+}
+
+#[test]
+fn from_the_seventeenth_rules_a_left_worker_s_unstamped_grant_and_room_are_refused_as_it_sends_them()
+ {
+    let mut state = cluster(crate::rules::SEVENTEENTH);
+    left(&mut state);
+    let said = [
+        ("its grant", grant(&state)),
+        (
+            "its ask for room",
+            Reported::RoomWanted(proto::reported::RoomWanted {
+                node: String::from("w1"),
+            }),
+        ),
+        (
+            "its room given back",
+            Reported::RoomGiven(proto::reported::RoomGiven {
+                node: String::from("w1"),
+                piece: Some(proto::PoolStretch {
+                    pool: String::from("pool-a"),
+                    from: 0,
+                    to: 1 << 30,
+                }),
+            }),
+        ),
+    ];
+    for (what, reported) in said {
+        let before = state.encode();
+        match unstamped(&mut state, reported) {
+            Outcome::Refused(refusal) => {
+                assert_eq!(refusal.detail_type, "virtax.cluster.NotAMember", "{what}");
+            }
+            Outcome::Done(answer) => panic!("{what}: taken from a node that left: {answer:?}"),
+        }
+        assert!(state.encode() == before, "{what}: the state is as it was");
+    }
+    assert!(
+        state.segments().at("pool-a", 9).is_none(),
+        "the place stays free"
+    );
+}
+
+#[test]
+fn a_member_s_unstamped_grant_is_taken() {
+    let mut state = cluster(crate::rules::SEVENTEENTH);
+    let grant = grant(&state);
+    if let Outcome::Refused(refusal) = unstamped(&mut state, grant) {
+        panic!("w1's grant: {refusal:?}");
+    }
+    assert!(
+        state.segments().at("pool-a", 9).is_some(),
+        "the place is taken"
+    );
 }
