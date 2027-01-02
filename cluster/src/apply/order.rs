@@ -14,6 +14,7 @@ pub fn reported(state: &mut State, reported: proto::Reported) -> Applied {
     {
         return Ok(Answer::of(&proto::Noted {}));
     }
+    its_member(state, &reported)?;
     let Ok(_) = state.put::<ReportedUpTo>(proto::ReportsUpTo {
         node: reported.by.clone(),
         incarnation: reported.incarnation,
@@ -22,6 +23,20 @@ pub fn reported(state: &mut State, reported: proto::Reported) -> Applied {
     its_worker(state, &reported)?;
     its_volume(state, &reported)?;
     super::reported(state, reported)
+}
+
+/// From the seventeenth rules a report is taken only from a member of the
+/// cluster: said by a node that has left, it is refused before anything is
+/// written, the sequence told of it too, so that it changes nothing. A node
+/// that left joins anew before anything it says counts.
+fn its_member(state: &State, reported: &proto::Reported) -> Result<(), Refusal> {
+    if !crate::rules::seventeenth(state) || super::member_at(state, &reported.by).is_ok() {
+        return Ok(());
+    }
+    Err(proto::NotAMember {
+        node: reported.by.clone(),
+    }
+    .into())
 }
 
 /// A freeze is taken only from the worker that has the volume: the one that

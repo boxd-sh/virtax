@@ -1024,6 +1024,12 @@ message NotItsVolume {
   string node = 2;
 }
 
+// From rules 17: a report is taken only from a member of the cluster; one
+// said by a node that has left changes nothing.
+message NotAMember {
+  string node = 1;
+}
+
 // From rules 9: a disk or a point is pinned, to the workers named or to
 // every worker of its architecture when none is, or pinned no longer.
 // Pinning one that is pinned already pins it to what this change says;

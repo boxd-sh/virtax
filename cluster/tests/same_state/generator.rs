@@ -4352,6 +4352,43 @@ impl Log {
         }));
     }
 
+    /// w8's late words after it left: a disk failed and ready, and a
+    /// place of the pool granted to it.
+    fn left_worker_heard_again(&mut self, round: u64) {
+        let disk = format!("d{round}");
+        self.stamped(
+            "w8",
+            Reported::Failed(proto::reported::Failed {
+                failed: disk.clone(),
+                why: String::from("could not be made"),
+            }),
+            None,
+        );
+        self.stamped(
+            "w8",
+            Reported::Ready(proto::ReadyDisk {
+                disk: disk.clone(),
+                size: 1 << 30,
+                ..Default::default()
+            }),
+            None,
+        );
+        self.stamped(
+            "w8",
+            Reported::Granted(proto::reported::Granted {
+                granted: Some(proto::Segment {
+                    on: String::from(POOLS[0]),
+                    at: (PLACES + round) << 26,
+                    r#use: None,
+                }),
+                to: Some(disk_layer(&format!("{disk}-live"))),
+                by: String::from("w8"),
+                ..Default::default()
+            }),
+            None,
+        );
+    }
+
     fn covered_nodes(&mut self, round: u64) {
         let node = |name: &str| String::from(name);
         self.push(C::LeaderElected(proto::LeaderElected {
@@ -4502,6 +4539,12 @@ impl Log {
         }));
         self.push(C::Drain(proto::DrainNode { node: node("w8") }));
         self.push(C::Leave(proto::LeaveNode { node: node("w8") }));
+        // From the seventeenth rules w8, gone while it was only cut off, is
+        // heard again: its late word of a disk, either way, and a place it
+        // asks for, none of which counts. Below them the log is as it was.
+        if virtax_cluster::rules::seventeenth_number(self.rules) {
+            self.left_worker_heard_again(round);
+        }
         for (build, applies) in [
             (
                 format!("ctl-build{round}"),
