@@ -78,9 +78,6 @@ pub struct Host {
     /// (KVM_CAP_NESTED_STATE): what it holds of a hypervisor its machine
     /// runs itself.
     nested: bool,
-    /// What this host shows a machine started by firmware of Hyper-V
-    /// ([`super::hyper_v::served`]): none where it serves none.
-    hyper_v: Option<&'static [kvm_cpuid_entry2]>,
 }
 
 impl Host {
@@ -101,7 +98,6 @@ impl Host {
             msrs,
             cpuid,
             nested,
-            hyper_v: super::hyper_v::served(kvm),
         })
     }
 
@@ -900,9 +896,13 @@ pub fn shown_saved<'a>(
 }
 
 /// What a machine started here with `count` processors is shown.
-pub fn shown_here(kvm: &Kvm, count: u8) -> anyhow::Result<Shown> {
+pub fn shown_here(kvm: &Kvm, count: u8, boot: &crate::fitting::Boot) -> anyhow::Result<Shown> {
+    let guest = match boot {
+        crate::fitting::Boot::Firmware { .. } => cpu::Guest::Firmware,
+        crate::fitting::Boot::Kernel { .. } => cpu::Guest::Kernel,
+    };
     Ok(Shown::of_machine(
-        cpu::cpuid(kvm, 0, u32::from(count), cpu::Guest::Kernel)?.as_slice(),
+        cpu::cpuid(kvm, 0, u32::from(count), guest)?.as_slice(),
     ))
 }
 
@@ -1000,7 +1000,14 @@ pub fn restore_processor(
     host: &Host,
 ) -> anyhow::Result<()> {
     let entries = entries(saved)?;
-    check_features(&entries, &host.cpuid, host.hyper_v)?;
+    // Hyper-V is asked of this host's KVM only for a machine shown it: a
+    // kernel's machine pays nothing for it.
+    let hyper_v = if super::hyper_v::shown(&entries) {
+        Kvm::new().ok().and_then(|kvm| super::hyper_v::served(&kvm))
+    } else {
+        None
+    };
+    check_features(&entries, &host.cpuid, hyper_v)?;
     let cpuid = CpuId::from_entries(&entries).map_err(|error| anyhow::anyhow!("{error:?}"))?;
     vcpu.set_cpuid2(&cpuid)
         .context("this host does not take the machine's CPUID")?;
@@ -2961,7 +2968,7 @@ mod tests {
             "processor 1 shows leaf 7 as processor 0 was saved with it"
         );
         assert_eq!(leaf(&given, 7).ebx & dropped, 0, "not this host's leaf 7");
-        let here = shown_here(&kvm, 2).expect("this host's set");
+        let here = shown_here(&kvm, 2, &kernel_s_boot()).expect("this host's set");
         let older = shown_saved([&saved]).expect("its CPUID reads");
         assert!(
             older.lacks(&here).is_empty() && !here.lacks(&older).is_empty(),
@@ -2996,7 +3003,7 @@ mod tests {
         );
         assert_ne!(
             Shown::of_machine(given.as_slice()),
-            shown_here(&kvm, 2).expect("this host's set"),
+            shown_here(&kvm, 2, &kernel_s_boot()).expect("this host's set"),
             "it is not this host's set"
         );
 
@@ -3342,6 +3349,53 @@ mod tests {
         };
         restore_processor(&zero, &saved, &host).expect("carried on");
         assert_eq!(pointer(&zero), 0);
+    }
+
+    /// How a kernel's machine boots, for what it is shown.
+    fn kernel_s_boot() -> crate::fitting::Boot {
+        crate::fitting::Boot::Kernel {
+            kernel: virtax_machine::HostFile::from(String::from("/nowhere/bzImage")),
+            command_line: String::new(),
+            initramfs: None,
+        }
+    }
+
+    /// On KVM: what a machine started by firmware is built as shown (the
+    /// `shown` the vmm says it was built with, which the worker carries and
+    /// the next placement and prepare compare) holds its Hyper-V; so it is
+    /// refused where a host serves none, before it is held, though it was
+    /// never restored. A kernel's machine holds none.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn on_kvm_a_firmware_s_machine_is_built_shown_its_hyper_v_and_refused_where_none_is_served() {
+        let kvm = Kvm::new().expect("KVM");
+        let firmware = crate::fitting::Boot::Firmware {
+            firmware: virtax_machine::HostFile::from(String::from("/nowhere/CLOUDHV.fd")),
+        };
+        let built = shown_here(&kvm, 2, &firmware).expect("what it is built shown");
+        let said = built.to_string();
+        assert!(
+            said.contains("hyper-v 0x40000001.0 Eax 0x31237648"),
+            "{said}"
+        );
+        let carried: Shown = said.parse().expect("carried by the worker as words");
+        let supported = kvm
+            .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
+            .expect("CPUID");
+        let lacking = carried.lacks(&Shown::of_host(&supported).with_hyper_v(None));
+        assert!(
+            !lacking.is_empty() && lacking.iter().all(|said| said.starts_with("Hyper-V's")),
+            "refused where none is served: {lacking:?}"
+        );
+        assert!(
+            carried
+                .lacks(&Shown::here_for(&carried).expect("here"))
+                .is_empty(),
+            "taken here, which serves it"
+        );
+        let kernel = shown_here(&kvm, 2, &kernel_s_boot()).expect("a kernel's");
+        assert!(!kernel.shows_hyper_v());
+        assert!(!kernel.to_string().contains("hyper-v"));
     }
 
     /// A restore sets the TSC first, Hyper-V's guest identity before its

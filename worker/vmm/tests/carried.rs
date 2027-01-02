@@ -24,7 +24,12 @@ async fn a_vmm_told_what_its_host_carries_makes_no_machine_to_learn_it() {
     arch::given_host(words.trim()).expect("its own words");
     let kvm = kvm_ioctls::Kvm::new().expect("KVM");
     for _ in 0..3 {
-        arch::shown_here(&kvm, 2).expect("what a machine started here is shown");
+        let boot = virtax_vmm::fitting::Boot::Kernel {
+            kernel: virtax_machine::HostFile::from(String::from("/nowhere/bzImage")),
+            command_line: String::new(),
+            initramfs: None,
+        };
+        arch::shown_here(&kvm, 2, &boot).expect("what a machine started here is shown");
     }
     let stopping = tokio_util::sync::CancellationToken::new();
     let storage = virtax_vmm::storage::Storage::new(

@@ -134,6 +134,29 @@ impl Shown {
         .with_hyper_v(super::hyper_v::served(&kvm)))
     }
 
+    /// What this host can show a machine shown `machine`: as [`Self::here`],
+    /// but of Hyper-V only where `machine` shows it, so that a kernel's
+    /// machine asks this host's KVM nothing of it.
+    pub fn here_for(machine: &Self) -> anyhow::Result<Self> {
+        let kvm = Kvm::new()?;
+        let here = Self::carried_of_host(
+            &kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?,
+            super::state::carried(),
+        )?;
+        Ok(match machine.shows_hyper_v() {
+            true => here.with_hyper_v(super::hyper_v::served(&kvm)),
+            false => here,
+        })
+    }
+
+    /// Whether this shows any of Hyper-V, as a machine started by firmware is
+    /// shown it.
+    pub fn shows_hyper_v(&self) -> bool {
+        self.0
+            .keys()
+            .any(|(function, ..)| of_a_hypervisor(*function))
+    }
+
     /// What a host whose KVM supports `supported`, and that carries
     /// `carried` of a machine's state, can show a machine.
     pub(super) fn carried_of_host(

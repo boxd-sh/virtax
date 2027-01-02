@@ -515,7 +515,7 @@ fn shows_here(shown: &str) -> Result<(), Status> {
             return Ok(());
         }
     };
-    match crate::vm::arch::Shown::here() {
+    match crate::vm::arch::Shown::here_for(&shown) {
         Ok(host) => shows(&shown, &host),
         Err(error) => {
             tracing::warn!(

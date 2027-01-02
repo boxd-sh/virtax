@@ -127,6 +127,12 @@ fn read_offered(kvm: &Kvm) -> anyhow::Result<Shown> {
 }
 
 impl Shown {
+    /// What this host can show a machine shown `_machine`: all it can, as
+    /// [`Self::here`]; arm64 has no hypervisor's leaves to leave out.
+    pub fn here_for(_machine: &Self) -> anyhow::Result<Self> {
+        Self::here()
+    }
+
     /// All this host can show a machine, as its KVM says.
     pub fn here() -> anyhow::Result<Self> {
         offered(&Kvm::new()?)
@@ -373,7 +379,7 @@ pub fn restore_chips(_vm: &VmFd, irqchip: &Irqchip, saved: &saved::Chips) -> any
     }
 }
 
-pub fn shown_here(kvm: &Kvm, _count: u8) -> anyhow::Result<Shown> {
+pub fn shown_here(kvm: &Kvm, _count: u8, _boot: &crate::fitting::Boot) -> anyhow::Result<Shown> {
     offered(kvm)
 }
 

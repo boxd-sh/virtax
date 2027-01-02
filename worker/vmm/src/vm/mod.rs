@@ -1268,7 +1268,7 @@ impl Built {
         let mut steps = Steps::new();
         let kvm = Kvm::new().context("cannot open KVM")?;
         let host = arch::Host::new(&kvm)?;
-        let shown = arch::shown_here(&kvm, room.cpus)?;
+        let shown = arch::shown_here(&kvm, room.cpus, &fittings.boot)?;
         let vm = Arc::new(kvm.create_vm().context("cannot create a virtual machine")?);
         if !arch::aborts_to_vmm(&vm) && cfg!(target_arch = "aarch64") {
             tracing::debug!(
