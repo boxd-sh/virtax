@@ -23,9 +23,9 @@ pub fn below(chain: *const Chain, index: u64, depth: u32) Layer.Error!?*kernel.P
 /// The own layer's page for a write, and the page it takes the place of in
 /// the machine's sight: the page copied up from below, or the zero page.
 /// `held` tells the two zero pages apart: the own layer held the page as
-/// zeros (a read maps it straight from the own layer, marking nothing), or
-/// no layer has it at all (a read maps the zero page from below, marking
-/// that the region may map it there: `Region.markMappedBelow`).
+/// zeros, or no layer has it at all. A read maps the zero page either way,
+/// and marks that the region may map it there (`Region.markMappedBelow`), so
+/// that a write zaps it only where it is mapped.
 pub const Owned = struct { page: *kernel.Page, displaced: ?*kernel.Page, held: bool = false };
 
 /// The own layer's page at `index`, copied up from the layers below when it
