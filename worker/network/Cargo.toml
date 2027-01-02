@@ -19,6 +19,7 @@ virtax-fabric-maps = { workspace = true, features = ["user"] }
 virtax-forward-path.workspace = true
 
 [dev-dependencies]
+virtax-program = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 
 [lints]

@@ -6014,6 +6014,7 @@ dependencies = [
  "virtax-fabric-maps",
  "virtax-forward-path",
  "virtax-network-maps",
+ "virtax-program",
 ]
 
 [[package]]
