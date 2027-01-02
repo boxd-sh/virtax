@@ -2858,11 +2858,26 @@ impl FakeStorage {
                     true => merge.run[..1].to_vec(),
                     false => merge.run,
                 };
+                // Whole in a place it was granted for the merged layer, as a
+                // storage server's merge is: the record takes a merge only
+                // in places its reporter holds for it.
+                let layer = crate::state::AnyLayer::Disk(LayerName::from(merge.into.as_str()));
+                let places = match self
+                    .cluster
+                    .change(|state| state.grant(&layer, &"worker-0".into()))
+                {
+                    Ok(Ok(placed)) => vec![wire::Segment {
+                        on: placed.on.0,
+                        at: placed.at,
+                        r#use: None,
+                    }],
+                    _ => Vec::new(),
+                };
                 vec![told(wire::told::Told::Merged(wire::TellMerged {
                     volume: merge.volume,
                     run,
                     into: merge.into,
-                    places: Some(wire::Places { places: Vec::new() }),
+                    places: Some(wire::Places { places }),
                 }))]
             }
             O::Replace(replace) => {
@@ -4372,6 +4387,7 @@ async fn an_image_is_resolved_first_and_made_from_its_digest_once_the_state_says
         [Change::Resolved {
             disk: disk.clone(),
             digest: DIGEST.into(),
+            conversion: virtax_images::CONVERSION,
         }]
     );
 
@@ -4423,6 +4439,7 @@ async fn an_image_s_layer_is_made_only_under_the_name_and_by_the_maker_the_agree
     cluster.local.register(Change::Resolved {
         disk: disk.clone(),
         digest: DIGEST.into(),
+        conversion: virtax_images::CONVERSION,
     });
     let viewed = cluster.state();
     let Step::Make { layer, .. } = &viewed.making[&disk].step else {
@@ -4484,6 +4501,7 @@ async fn a_disk_whose_image_s_layer_waits_long_for_the_agreed_record_says_so() {
     cluster.local.register(Change::Resolved {
         disk: disk.clone(),
         digest: DIGEST.into(),
+        conversion: virtax_images::CONVERSION,
     });
     let viewed = cluster.state();
     let Step::Make { layer, .. } = &viewed.making[&disk].step else {
@@ -4540,6 +4558,7 @@ fn resolved_disk(cluster: &Recorded, disk: &VolumeName) -> (Arc<State>, LayerNam
     cluster.local.register(Change::Resolved {
         disk: disk.clone(),
         digest: DIGEST.into(),
+        conversion: virtax_images::CONVERSION,
     });
     let viewed = cluster.state();
     let Step::Make { layer, .. } = &viewed.making[disk].step else {
