@@ -512,7 +512,17 @@ impl Disk {
         self.chunk_lines(false);
     }
 
+    /// The same, said only at debug where `quiet`: after a session of a
+    /// restart the rule for restarts only counts.
+    pub fn log_chunks_quietly(&self, quiet: bool) {
+        self.chunk_lines_at(false, quiet);
+    }
+
     pub(super) fn chunk_lines(&self, changed_only: bool) {
+        self.chunk_lines_at(changed_only, false);
+    }
+
+    fn chunk_lines_at(&self, changed_only: bool, quiet: bool) {
         let chain = self.chain();
         for layer in chain.top_down() {
             let Some(counts) = chain.counts.get(&layer.name) else {
@@ -524,7 +534,10 @@ impl Disk {
                 continue;
             }
             counts.logged.store(seen, Ordering::Relaxed);
-            tracing::info!("{}", counts.line(&self.volume, &layer.name));
+            match quiet {
+                true => tracing::debug!("{}", counts.line(&self.volume, &layer.name)),
+                false => tracing::info!("{}", counts.line(&self.volume, &layer.name)),
+            }
         }
     }
 

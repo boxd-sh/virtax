@@ -39,7 +39,12 @@ impl Device for Power {
             2 if value == RESET_VALUE => Ending::Reset,
             _ => return,
         };
-        tracing::info!(?ending, "the machine asks to end");
+        // A reset is said by the restart's own line, under its bound.
+        if matches!(ending, Ending::Reset) {
+            tracing::debug!("the machine resets itself through the ACPI reset register");
+        } else {
+            tracing::info!(?ending, "the machine asks to end");
+        }
         let _ = self.endings.send(ending);
     }
 }
@@ -212,6 +217,64 @@ impl Device for Clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct Kept(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Kept {
+        type Writer = Kept;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn kept_logs() -> (Kept, tracing::subscriber::DefaultGuard, tracing::Dispatch) {
+        let kept = Kept::default();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(kept.clone())
+                .finish(),
+        );
+        (
+            kept,
+            guard,
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+        )
+    }
+
+    /// A thousand resets through the ACPI reset register, as a Linux guest
+    /// restarts itself, write nothing at info here: the restart's own line,
+    /// under its bound, says them.
+    #[test]
+    fn a_thousand_resets_through_the_acpi_register_write_nothing_at_info() {
+        let (kept, _logs, _not_alone) = kept_logs();
+        let (endings, mut ended) = tokio::sync::mpsc::unbounded_channel();
+        let mut power = Power::new(endings);
+        for _ in 0..1000 {
+            crate::vm::bus::Device::write(&mut power, 2, &[RESET_VALUE]);
+        }
+        assert_eq!(kept.0.lock().unwrap().len(), 0, "nothing at info");
+        let mut resets = 0;
+        while let Ok(ending) = ended.try_recv() {
+            assert!(matches!(ending, Ending::Reset));
+            resets += 1;
+        }
+        assert_eq!(resets, 1000, "each is a reset all the same");
+    }
 
     #[test]
     fn days_since_the_epoch_become_dates() {

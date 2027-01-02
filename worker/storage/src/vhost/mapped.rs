@@ -32,6 +32,11 @@ pub struct Mapped {
     /// The volume's writes copied and not yet given back by its disk, by
     /// this session and the ones before it.
     landing: Arc<Landing>,
+    /// The volume whose session this is, as its lines name it.
+    volume: String,
+    /// Whether what this session does is said only at debug: a session of a
+    /// restart the rule for restarts only counts.
+    quiet: bool,
 }
 
 /// A volume's writes copied from a machine's memory and not yet given back
@@ -120,7 +125,7 @@ impl Mapped {
         let mut held = locked(&self.held);
         if held.gone {
             drop(held);
-            replace(&memory);
+            replace(&memory, &self.volume, self.quiet);
             return false;
         }
         held.before.retain(|before| Arc::strong_count(before) > 1);
@@ -140,6 +145,21 @@ impl Mapped {
             landing,
             ..Self::default()
         }
+    }
+
+    /// The same, for the session of `volume`, with what it does said only at
+    /// debug where `quiet`.
+    pub fn said(self, volume: &str, quiet: bool) -> Self {
+        Self {
+            volume: volume.to_owned(),
+            quiet,
+            ..self
+        }
+    }
+
+    /// Whether what this session does is said only at debug.
+    pub(super) fn quiet(&self) -> bool {
+        self.quiet
     }
 
     /// Waits, for a new session of `volume`, until the writes of the
@@ -188,12 +208,12 @@ impl Mapped {
         };
         self.ended.store(true, std::sync::atomic::Ordering::Release);
         for memory in &memories {
-            replace(memory);
+            replace(memory, &self.volume, self.quiet);
         }
     }
 }
 
-fn replace(memory: &GuestMemoryMmap) {
+fn replace(memory: &GuestMemoryMmap, volume: &str, quiet: bool) {
     let null = File::open("/dev/null");
     let mut regions = 0;
     for region in memory.iter() {
@@ -227,7 +247,10 @@ fn replace(memory: &GuestMemoryMmap) {
         }
         regions += 1;
     }
-    tracing::info!(regions, "the machine's memory is let go");
+    match quiet {
+        true => tracing::debug!(volume, regions, "the machine's memory is let go"),
+        false => tracing::info!(volume, regions, "the machine's memory is let go"),
+    }
 }
 
 /// A write counted on its way to the disk, until it is dropped: counted as

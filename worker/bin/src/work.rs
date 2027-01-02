@@ -821,6 +821,9 @@ struct Running {
     /// from then, as init forgets the ends of another machine whose point
     /// this one was made from only as it hears this machine's Begin.
     told_begin: Arc<AtomicBool>,
+    /// Whether the run began by a restart only counted (the rule for
+    /// restarts): what its begin says is said at debug alone.
+    counted: bool,
     /// How many times the machine's init library was replaced: an init that
     /// did not know how the command ended is asked again once it is.
     replaced: Arc<std::sync::atomic::AtomicU64>,
@@ -840,6 +843,9 @@ struct Running {
     /// save goes through whole, or with this vmm; a restart of the machine's
     /// own keeps it.
     in_smm: SmmRefusals,
+    /// Its restarts of itself, as they are said: each of the first, and
+    /// beyond them only how many, at most once a minute.
+    restarts: virtax_program::restarts::Restarts,
     /// Whether the vmm may hold a run of the machine that the cluster no
     /// longer has: found at this worker's start, or resumed here since it
     /// was made. A start or a wake whose resume has not gone through holds
@@ -2713,12 +2719,14 @@ fn found_running(
         given: Given::default(),
         after: After::default(),
         library_checked: Arc::default(),
+        counted: false,
         outlived: true,
         ends: None,
         told_begin: Arc::default(),
         replaced: Arc::default(),
         never_runs_on: BTreeMap::new(),
         in_smm: SmmRefusals::default(),
+        restarts: virtax_program::restarts::Restarts::default(),
     }
 }
 
@@ -4413,6 +4421,32 @@ fn say_lost(id: &MachineId, lost: &[String]) {
         tracing::error!(%id, ?lost, "{why}");
     }
     waiting::says(id, waiting::Source::Lost, why);
+}
+
+/// Says that machine `id` restarted itself, `boots` boots in, as `said` has
+/// it: each of the first, and beyond them only how many, at most once a
+/// minute.
+fn said_restarted(id: &MachineId, boots: u64, said: virtax_program::restarts::Said) {
+    use virtax_program::restarts::Said;
+    match said {
+        Said::Each { untold: 0 } => {
+            tracing::info!(%id, boots, "the machine restarted itself; init is told everything again");
+        }
+        Said::Each { untold } => {
+            tracing::info!(%id, boots, untold, "the machine restarted itself, after {untold} restarts not said one by one; init is told everything again");
+        }
+        Said::Since { restarts, over } => {
+            tracing::info!(
+                %id,
+                boots,
+                restarts,
+                over_s = over.as_secs(),
+                "the machine restarted itself {restarts} more times in {}s; its restarts are no longer said one by one",
+                over.as_secs()
+            );
+        }
+        Said::Nothing => {}
+    }
 }
 
 /// Shows the devices machine `id` set up so that they cannot run, which its
@@ -10013,6 +10047,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 says_how_it_arrived(here && without, id);
                 running.phase = phase;
                 running.has = has;
+                if !matches!(phase, Phase::Running | Phase::Paused) {
+                    let untold = running.restarts.untold();
+                    if untold > 0 {
+                        tracing::info!(%id, untold, "the machine restarted itself {untold} more times, not said one by one, before it ended");
+                    }
+                }
                 self.why_ended = why_ended;
                 self.faulted = faulted;
                 if phase == Phase::Paused {
@@ -10021,7 +10061,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 say_lost(id, &lost);
                 say_reset(id, &reset);
                 if boots != running.boots {
-                    tracing::info!(%id, boots, "the machine restarted itself; init is told everything again");
+                    let restarted = boots.saturating_sub(running.boots).max(1);
+                    let said = running.restarts.seen(std::time::Instant::now(), restarted);
+                    said_restarted(id, boots, said);
+                    running.counted = !said.each();
                     running.boots = boots;
                     running.telling = None;
                     running.begun = Arc::new(AtomicBool::new(false));
@@ -11301,6 +11344,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .map(|_| crate::services::library::Checking::begin(&running.socket));
         let socket = running.socket.clone();
         let library_checked = Arc::clone(&running.library_checked);
+        let counted = running.counted;
         let replaced = Arc::clone(&running.replaced);
         let begun = Arc::clone(&running.begun);
         let told_begin = Arc::clone(&running.told_begin);
@@ -11354,6 +11398,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         checking,
                         &replaced,
                         &library_checked,
+                        counted,
                     )
                     .await;
                 }
@@ -11380,6 +11425,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         crate::services::library::Checking::begin(&socket),
                         &replaced,
                         &library_checked,
+                        counted,
                     )
                     .await;
                 }
@@ -12712,12 +12758,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             )),
             after: After::default(),
             library_checked: Arc::default(),
+            counted: false,
             outlived: false,
             ends: None,
             told_begin: Arc::default(),
             replaced: Arc::default(),
             never_runs_on: BTreeMap::new(),
             in_smm: SmmRefusals::default(),
+            restarts: virtax_program::restarts::Restarts::default(),
         })
     }
 
@@ -12855,12 +12903,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 )),
                 after: After::default(),
                 library_checked: Arc::default(),
+                counted: false,
                 outlived: false,
                 ends: None,
                 told_begin: Arc::default(),
                 replaced: Arc::default(),
                 never_runs_on: BTreeMap::new(),
                 in_smm: SmmRefusals::default(),
+                restarts: virtax_program::restarts::Restarts::default(),
             }),
             // A refusal for holding a machine already is that machine's
             // vmm: a start that failed ends no vmm but the one made for it.
@@ -15742,8 +15792,9 @@ async fn library_ensured(
     checking: crate::services::library::Checking,
     replaced: &std::sync::atomic::AtomicU64,
     checked: &AtomicBool,
+    counted: bool,
 ) {
-    match crate::services::library::ensure(machine, orders, library, checking).await {
+    match crate::services::library::ensure(machine, orders, library, checking, counted).await {
         Ok(swapped) => {
             if swapped {
                 replaced.fetch_add(1, Ordering::AcqRel);

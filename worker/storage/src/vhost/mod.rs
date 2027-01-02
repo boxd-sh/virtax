@@ -340,12 +340,20 @@ impl<B: Block> Device<B> {
                     );
                 }
                 if !recovered.heads.is_empty() {
-                    tracing::info!(
-                        queue = index,
-                        again = recovered.heads.len(),
-                        used,
-                        "requests in flight when the last session ended are taken again"
-                    );
+                    match self.mapped.quiet() {
+                        true => tracing::debug!(
+                            queue = index,
+                            again = recovered.heads.len(),
+                            used,
+                            "requests in flight when the last session ended are taken again"
+                        ),
+                        false => tracing::info!(
+                            queue = index,
+                            again = recovered.heads.len(),
+                            used,
+                            "requests in flight when the last session ended are taken again"
+                        ),
+                    }
                 }
                 queue.set_next_avail(recovered.next_avail);
                 queue.set_next_used(used);
@@ -360,7 +368,17 @@ impl<B: Block> Device<B> {
         let kick = kick.try_clone().map_err(Error::ReqHandlerError)?;
         if !self.landed {
             if !self.mapped.wait_landed(&self.volume) {
-                tracing::warn!(volume = %self.volume, "the session ended while it waited for the writes of the one before to reach the disk: its rings are not started");
+                // A machine that restarts itself while its disk's writes wait
+                // for room meets this at every restart: it is said as the
+                // session's other lines are.
+                match self.mapped.quiet() {
+                    true => {
+                        tracing::debug!(volume = %self.volume, "the session ended while it waited for the writes of the one before to reach the disk: its rings are not started")
+                    }
+                    false => {
+                        tracing::warn!(volume = %self.volume, "the session ended while it waited for the writes of the one before to reach the disk: its rings are not started")
+                    }
+                }
                 return Err(Error::InvalidOperation(
                     "the session ended before the volume's earlier writes reached its disk",
                 ));
@@ -625,11 +643,18 @@ impl<B: Block> VhostUserBackendReqHandlerMut for Device<B> {
         let most = u16::try_from(self.slots.len()).unwrap_or(u16::MAX);
         match inflight::Region::take(given, file, most) {
             Ok(region) => {
-                tracing::info!(
-                    queues = given.num_queues,
-                    size = given.queue_size,
-                    "the vmm's region of what is in flight is taken"
-                );
+                match self.mapped.quiet() {
+                    true => tracing::debug!(
+                        queues = given.num_queues,
+                        size = given.queue_size,
+                        "the vmm's region of what is in flight is taken"
+                    ),
+                    false => tracing::info!(
+                        queues = given.num_queues,
+                        size = given.queue_size,
+                        "the vmm's region of what is in flight is taken"
+                    ),
+                }
                 self.inflight = Some(Arc::new(region));
                 Ok(())
             }

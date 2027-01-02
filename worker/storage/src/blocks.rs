@@ -19,11 +19,39 @@ use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 use crate::engine::{Disk, Engine, EngineError};
 use crate::link::Link;
 use crate::vhost;
+use virtax_program::restarts::{Restarts, Said};
+
+/// Says a line of a vmm's attach as the rule for restarts says it (`said`):
+/// at info when it is said, with what was counted, and at debug when it is
+/// only counted.
+macro_rules! said_as {
+    ($said:expr, $($arg:tt)+) => {
+        match $said {
+            Said::Each { untold: 0 } => tracing::info!($($arg)+),
+            Said::Each { untold } => tracing::info!(untold, $($arg)+),
+            Said::Since { restarts, over } => {
+                tracing::info!(repeated = restarts, over_s = over.as_secs(), $($arg)+)
+            }
+            Said::Nothing => tracing::debug!($($arg)+),
+        }
+    };
+}
+
+/// Says a line of a session at info, or at debug where it is `quiet`: one
+/// of a restart the rule for restarts only counts.
+macro_rules! quietly {
+    ($quiet:expr, $($arg:tt)+) => {
+        match $quiet {
+            true => tracing::debug!($($arg)+),
+            false => tracing::info!($($arg)+),
+        }
+    };
+}
 
 const SOCKET_NAME: usize = 32;
 const SOCKET_PATH: usize = 107;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Pid(i32);
 
 impl std::fmt::Display for Pid {
@@ -94,6 +122,9 @@ struct Attachment {
     /// names: a new one at every Attach, also by a vmm that has the volume.
     number: u64,
     ending: Arc<Ending>,
+    /// Whether this attachment's lines are said at debug alone, as the rule
+    /// for restarts only counted its attach.
+    quiet: bool,
     thread: Option<JoinHandle<()>>,
     watcher: Option<tokio::task::AbortHandle>,
 }
@@ -284,9 +315,55 @@ struct Inner {
     /// its attachment only if none came since it began, so that no vmm is
     /// served a volume let go of while its attach was under way.
     let_gos: Mutex<HashMap<VolumeName, u64>>,
+    /// The attaches of each volume by each vmm, as a machine that restarts
+    /// itself makes them, said by the rule for restarts; kept while one came
+    /// within its minute.
+    restarts: Mutex<HashMap<(VolumeName, Pid), Attaches>>,
+}
+
+/// The attaches of one volume by one vmm, as the rule for restarts says them.
+#[derive(Default)]
+struct Attaches {
+    restarts: Restarts,
+    /// That vmm's process, as a pidfd: once it is gone, a new vmm given its
+    /// pid is not taken for it.
+    process: Option<OwnedFd>,
+    /// Whether the last was only counted: what its session and its detach
+    /// write is said at debug alone, also once the attachment is gone.
+    quiet: bool,
 }
 
 impl Inner {
+    /// An attach of `volume` by the vmm `pid`: what is said of it, by the
+    /// rule for restarts. What is kept of a volume and a vmm with no attach
+    /// for a minute goes, its attaches not yet said said first.
+    fn attaching(&self, volume: &VolumeName, pid: Pid) -> Said {
+        let process = pidfd(pid).ok();
+        attached_at(
+            &mut locked(&self.restarts),
+            volume,
+            pid,
+            process,
+            Instant::now(),
+        )
+    }
+
+    /// Whether the last attach of `volume` by `pid` was only counted.
+    fn quiet(&self, volume: &VolumeName, pid: Pid) -> bool {
+        locked(&self.restarts)
+            .get(&(volume.clone(), pid))
+            .is_some_and(|attaches| attaches.quiet)
+    }
+
+    /// Says the attaches of `volume` by `pid` counted and not yet said, as
+    /// the vmm is gone.
+    fn untold(&self, volume: &VolumeName, pid: Pid) {
+        let attaches = locked(&self.restarts).remove(&(volume.clone(), pid));
+        if let Some(mut attaches) = attaches {
+            said_untold(volume, pid, attaches.restarts.untold());
+        }
+    }
+
     /// How many times `volume` was let go of here so far.
     fn let_gos(&self, volume: &VolumeName) -> u64 {
         locked(&self.let_gos).get(volume).copied().unwrap_or(0)
@@ -464,6 +541,7 @@ impl Blocks {
                 changing: tokio::sync::Mutex::new(()),
                 sockets: Mutex::new(HashMap::new()),
                 let_gos: Mutex::new(HashMap::new()),
+                restarts: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -559,12 +637,13 @@ impl Blocks {
             tracing::info!(%volume, %pid, "the volume was let go of here while the vmm's attach was under way: it is not served");
             return Err(Refused::NoSuchVolume);
         }
+        let said = self.inner.attaching(&volume, pid);
         let earlier = {
             let mut attached = locked(&self.inner.attached);
             match attached.get_mut(&volume) {
                 Some(attachment) if attachment.pid == pid => {
                     attachment.number = self.inner.generations.fetch_add(1, Ordering::Relaxed) + 1;
-                    tracing::info!(%volume, %pid, attachment = attachment.number, "the vmm attaches again: the same link is served under a new number");
+                    said_as!(said, %volume, %pid, attachment = attachment.number, "the vmm attaches again: the same link is served under a new number");
                     return Ok(attachment.number);
                 }
                 Some(attachment) => {
@@ -615,7 +694,10 @@ impl Blocks {
             stopped: AtomicBool::new(false),
             connection: Mutex::new(None),
             channel: vhost::Channel::default(),
-            mapped: Arc::new(vhost::Mapped::of_volume(self.inner.landing_of(&volume))),
+            mapped: Arc::new(
+                vhost::Mapped::of_volume(self.inner.landing_of(&volume))
+                    .said(volume.as_str(), !said.each()),
+            ),
         });
         let held = disk.held();
         let serving = Serving {
@@ -628,6 +710,7 @@ impl Blocks {
             listener,
             path,
             ending: ending.clone(),
+            quiet: !said.each(),
         };
         let thread = std::thread::Builder::new()
             .name("virtax-blk".into())
@@ -641,6 +724,7 @@ impl Blocks {
             generation,
             number: generation + 1,
             ending,
+            quiet: !said.each(),
             thread: Some(thread),
             watcher: Some(watcher),
         };
@@ -661,7 +745,7 @@ impl Blocks {
                 .map_err(|_| Cause::Stopping)?;
             return Err(Refused::NoSuchVolume);
         }
-        tracing::info!(%volume, %pid, attachment = generation + 1, "attached");
+        said_as!(said, %volume, %pid, attachment = generation + 1, "attached");
         self.inner
             .link
             .attached_unsaid(&volume, self.inner.engine.live_of(&volume), held);
@@ -677,7 +761,7 @@ impl Blocks {
             let mut attached = locked(&self.inner.attached);
             let current = attached.get(&volume).map(|attachment| attachment.number);
             if named != 0 && current != Some(named) {
-                tracing::info!(%volume, %pid, named, ?current, "a detach of an attachment a later one superseded lets nothing go");
+                quietly!(self.inner.quiet(&volume, pid), %volume, %pid, named, ?current, "a detach of an attachment a later one superseded lets nothing go");
                 return Ok(true);
             }
             match attached.get(&volume) {
@@ -686,14 +770,53 @@ impl Blocks {
             }
         }
         .ok_or(Refused::NoSuchVolume)?;
+        let quiet = attachment.quiet;
         tokio::task::spawn_blocking(move || attachment.end())
             .await
             .map_err(|_| Cause::Stopping)?;
-        tracing::info!(%volume, %pid, "detached");
+        quietly!(quiet, %volume, %pid, "detached");
         if let Some(disk) = self.inner.engine.disk(&volume) {
-            disk.log_chunks();
+            disk.log_chunks_quietly(quiet);
         }
         Ok(false)
+    }
+}
+
+/// An attach of `volume` by `pid` (its process, `process`) at `now`, kept in
+/// `restarts`: what is said of it. What is kept of a volume and a vmm with no
+/// attach for a minute, or whose vmm is gone, goes first, its attaches not
+/// yet said said: a new vmm given a gone one's pid counts afresh.
+fn attached_at(
+    restarts: &mut HashMap<(VolumeName, Pid), Attaches>,
+    volume: &VolumeName,
+    pid: Pid,
+    process: Option<OwnedFd>,
+    now: Instant,
+) -> Said {
+    restarts.retain(|(volume, pid), attaches| {
+        let gone = attaches.restarts.quiet(now)
+            || attaches
+                .process
+                .as_ref()
+                .is_some_and(|process| !alive(process));
+        if gone {
+            said_untold(volume, *pid, attaches.restarts.untold());
+        }
+        !gone
+    });
+    let attaches = restarts.entry((volume.clone(), pid)).or_default();
+    if attaches.process.is_none() {
+        attaches.process = process;
+    }
+    let said = attaches.restarts.seen(now, 1);
+    attaches.quiet = !said.each();
+    said
+}
+
+/// Says the attaches of `volume` by the vmm `pid` counted and not yet said.
+fn said_untold(volume: &VolumeName, pid: Pid, untold: u64) {
+    if untold > 0 {
+        tracing::info!(%volume, %pid, untold, "the vmm attached the volume {untold} more times, not said one by one");
     }
 }
 
@@ -729,6 +852,7 @@ fn watch(
             }
         }
         if let Some(attachment) = inner.release(&volume, generation) {
+            inner.untold(&volume, attachment.pid);
             tracing::info!(%volume, pid = %attachment.pid, "the vmm is gone; the volume is let go");
             let _ = tokio::task::spawn_blocking(move || attachment.end()).await;
             if let Some(disk) = inner.engine.disk(&volume) {
@@ -749,12 +873,14 @@ struct Serving {
     listener: UnixListener,
     path: PathBuf,
     ending: Arc<Ending>,
+    /// Whether the session's lines are said at debug alone.
+    quiet: bool,
 }
 
 impl Serving {
     fn run(self) {
         if let Some(stream) = self.accept() {
-            tracing::info!(volume = %self.volume, pid = %self.pid, "the vmm connected");
+            quietly!(self.quiet, volume = %self.volume, pid = %self.pid, "the vmm connected");
             let id = vhost::id(self.block.as_str());
             match vhost::serve(
                 stream,
@@ -768,7 +894,7 @@ impl Serving {
                     mapped: &self.ending.mapped,
                 },
             ) {
-                Ok(()) => tracing::info!(volume = %self.volume, "the vmm disconnected"),
+                Ok(()) => quietly!(self.quiet, volume = %self.volume, "the vmm disconnected"),
                 Err(error) => {
                     tracing::warn!(volume = %self.volume, %error, "the vmm's connection ended")
                 }
@@ -993,6 +1119,139 @@ pub mod paused {
 mod tests {
     use super::*;
     use crate::storage_server::Storage as _;
+
+    #[derive(Clone, Default)]
+    struct Written(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Written {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            locked(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A vmm that attached a volume thirty times and is gone: a new vmm
+    /// given its pid, within the same minute, has its first attach said as
+    /// a first, and the gone one's count said as it goes.
+    #[test]
+    fn a_new_vmm_given_a_gone_vmms_pid_counts_its_attaches_afresh() {
+        let written = Written::default();
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer({
+                    let written = written.clone();
+                    move || written.clone()
+                })
+                .finish(),
+        );
+        let mut gone = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let pid = Pid(i32::try_from(gone.id()).unwrap());
+        let mut restarts = HashMap::new();
+        let volume = VolumeName::from("v");
+        let mut now = Instant::now();
+        for _ in 0..30 {
+            now += Duration::from_millis(30);
+            attached_at(&mut restarts, &volume, pid, pidfd(pid).ok(), now);
+        }
+        now += Duration::from_millis(30);
+        assert_eq!(
+            attached_at(&mut restarts, &volume, pid, pidfd(pid).ok(), now),
+            Said::Nothing,
+            "the same vmm, still there, is counted"
+        );
+        gone.kill().unwrap();
+        gone.wait().unwrap();
+        now += Duration::from_millis(30);
+        let new = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let mut new = new;
+        let said = attached_at(
+            &mut restarts,
+            &volume,
+            pid,
+            pidfd(Pid(i32::try_from(new.id()).unwrap())).ok(),
+            now,
+        );
+        new.kill().unwrap();
+        new.wait().unwrap();
+        assert_eq!(
+            said,
+            Said::Each { untold: 0 },
+            "a new vmm under the gone one's pid is said as a first"
+        );
+        let lines = String::from_utf8(locked(&written.0).clone()).unwrap();
+        assert!(
+            lines.contains("the vmm attached the volume 21 more times, not said one by one"),
+            "{lines}"
+        );
+    }
+
+    /// Of a vmm that attached a volume thirty times within a minute, and
+    /// then not again, what was counted and not said is said once the next
+    /// attach of any vmm finds it a minute old, and what was kept of it goes:
+    /// what is kept is only what attached within its minute.
+    #[test]
+    fn a_vmm_quiet_for_a_minute_has_its_untold_attaches_said_and_is_forgotten() {
+        let written = Written::default();
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer({
+                    let written = written.clone();
+                    move || written.clone()
+                })
+                .finish(),
+        );
+        let mut restarts = HashMap::new();
+        let (volume, other) = (VolumeName::from("v"), VolumeName::from("w"));
+        let mut now = Instant::now();
+        let each = usize::try_from(virtax_program::restarts::EACH).unwrap();
+        let said: Vec<Said> = (0..30)
+            .map(|_| {
+                now += Duration::from_millis(30);
+                attached_at(&mut restarts, &volume, Pid(7), None, now)
+            })
+            .collect();
+        assert!(said[..each].iter().all(|said| said.each()));
+        assert!(said[each..].iter().all(|said| *said == Said::Nothing));
+        assert!(
+            restarts[&(volume.clone(), Pid(7))].quiet,
+            "the last was only counted"
+        );
+        attached_at(
+            &mut restarts,
+            &other,
+            Pid(8),
+            None,
+            now + Duration::from_secs(30),
+        );
+        assert_eq!(restarts.len(), 2, "within its minute, it is kept");
+        attached_at(
+            &mut restarts,
+            &other,
+            Pid(8),
+            None,
+            now + Duration::from_secs(61),
+        );
+        assert_eq!(restarts.len(), 1, "a minute after its last, it goes");
+        let lines = String::from_utf8(locked(&written.0).clone()).unwrap();
+        assert!(
+            lines.contains("the vmm attached the volume 20 more times, not said one by one"),
+            "{lines}"
+        );
+    }
 
     /// The pidfd an attachment keeps answers for its own process: alive while
     /// it runs, and not once it has ended, whatever takes its pid after.

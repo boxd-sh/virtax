@@ -615,6 +615,7 @@ pub mod oom;
 #[cfg(feature = "pair")]
 pub mod pair;
 pub mod passed;
+pub mod restarts;
 #[cfg(any(feature = "config", feature = "otel-vmm"))]
 pub mod telemetry;
 

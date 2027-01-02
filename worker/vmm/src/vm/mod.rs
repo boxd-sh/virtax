@@ -73,6 +73,41 @@ impl Fault<'_> {
     }
 }
 
+/// Has the machine's devices said as any machine's are once it is dropped:
+/// made after what it must outlive, it goes first, so that what a boot that
+/// fails lets go (what a tap left, above all) is said at info, and from the
+/// boot's end on (a block joined again hours later, what a tap left at a
+/// crash) until an ending says otherwise ([`Vm::quiet`]).
+struct SaidAgain(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for SaidAgain {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// For the vmm's tests: the boot of this number in this vmm
+/// (VIRTAX_VMM_TEST_FAIL_BOOT, counted from 1) fails in its finish once its
+/// devices are made, as a start that cannot be had does. Only in a build of
+/// the vmm's own tests (its `testing` feature): never in one that runs
+/// machines, where a stray word in a worker's environment would fail every
+/// spare's boot of that number.
+#[cfg(feature = "testing")]
+fn planted_failure(how: How) -> anyhow::Result<()> {
+    static BOOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if how != How::Booted {
+        return Ok(());
+    }
+    let boot = BOOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    match std::env::var("VIRTAX_VMM_TEST_FAIL_BOOT")
+        .ok()
+        .and_then(|at| at.parse::<u64>().ok())
+    {
+        Some(at) if at == boot => anyhow::bail!("boot {boot} fails: a planted failure, for a test"),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod fault_tests {
     use super::Fault;
@@ -113,9 +148,15 @@ pub enum Beginning<'a> {
     /// The first boot over memory made for this machine: it reads as zeros
     /// already, and nothing of it is walked.
     New,
-    /// A boot over memory given back whole just before, as a restart's is
-    /// once its machine is let go: only its first 16 MiB are written anew.
-    Again,
+    /// A boot of a machine that restarted itself: as [`Beginning::Boot`],
+    /// over memory given back whole just before where `given_back` (only its
+    /// first 16 MiB are written anew then), and its making said only where
+    /// `said`: beyond the first restarts only counted, so that what is
+    /// written of them stays bounded.
+    Restart {
+        said: bool,
+        given_back: bool,
+    },
     Carry(&'a saved::State),
 }
 
@@ -305,6 +346,10 @@ pub struct Maker {
     joins: Arc<Joins>,
     /// How the machine's disks end with it (`vhost_user::Leaving`).
     leaving: Arc<virtio::vhost_user::Leaving>,
+    /// Whether the machine's devices say at debug what they say of a
+    /// restart: set for a machine booted by a restart only counted, and for
+    /// one let go at such a restart.
+    quiet: Arc<std::sync::atomic::AtomicBool>,
     routes: Arc<Routes>,
     windows: Arc<Windows>,
     guest: vm_memory::GuestMemoryMmap,
@@ -578,7 +623,8 @@ impl Maker {
                     self.queues(),
                     queues,
                 )
-                .leaving_with(self.leaving.clone()),
+                .leaving_with(self.leaving.clone())
+                .quiet_with(self.quiet.clone()),
             ),
             (None, None) => {
                 let lease = storage.attach(&block.volume, &block.name)?;
@@ -594,7 +640,8 @@ impl Maker {
                             block.name
                         )
                     })?
-                    .leaving_with(self.leaving.clone()),
+                    .leaving_with(self.leaving.clone())
+                    .quiet_with(self.quiet.clone()),
                 )
             }
         };
@@ -633,7 +680,8 @@ impl Maker {
             virtio::net::Unmade::Owned { path, error } => {
                 anyhow::anyhow!("cannot set up {path} for the net {}: {error:#}", net.name)
             }
-        })?;
+        })?
+        .quiet_with(self.quiet.clone());
         Ok((
             Label {
                 kind: saved::Kind::Net,
@@ -854,6 +902,8 @@ struct Steps {
     started: std::time::Instant,
     last: std::time::Instant,
     marks: Vec<(&'static str, u128)>,
+    /// Whether the making is said only at debug: a restart only counted.
+    quiet: bool,
 }
 
 impl Steps {
@@ -863,6 +913,7 @@ impl Steps {
             started: now,
             last: now,
             marks: Vec::new(),
+            quiet: false,
         }
     }
 
@@ -879,12 +930,12 @@ impl Steps {
             .iter()
             .map(|(step, us)| format!("{step}={us}"))
             .collect();
-        tracing::info!(
-            how,
-            total_us = self.started.elapsed().as_micros(),
-            steps_us = steps.join(" "),
-            "the machine is made"
-        );
+        let (total_us, steps_us) = (self.started.elapsed().as_micros(), steps.join(" "));
+        if self.quiet {
+            tracing::debug!(how, total_us, steps_us, "the machine is made");
+        } else {
+            tracing::info!(how, total_us, steps_us, "the machine is made");
+        }
     }
 }
 
@@ -982,6 +1033,63 @@ impl Differing {
 
 #[cfg(test)]
 mod differing_tests;
+
+#[cfg(test)]
+mod made_said_tests {
+    use super::Steps;
+
+    #[derive(Clone, Default)]
+    struct Kept(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Kept {
+        type Writer = Kept;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// The making of a restart only counted is said at debug, never at
+    /// info: hundreds of restarts in a row write the first ten makings.
+    #[test]
+    fn a_restart_only_counted_says_its_making_at_debug_alone() {
+        let kept = Kept::default();
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(kept.clone())
+                .finish(),
+        );
+        let _not_alone = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let mut restarts = virtax_program::restarts::Restarts::default();
+        let mut now = std::time::Instant::now();
+        for _ in 0..300 {
+            now += std::time::Duration::from_millis(30);
+            let mut steps = Steps::new();
+            steps.quiet = !restarts.seen(now, 1).each();
+            steps.mark("set");
+            steps.log("booted");
+        }
+        let made = String::from_utf8(kept.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("the machine is made"))
+            .count();
+        assert_eq!(made, 10);
+    }
+}
 
 /// What of a machine's memory is made anew before it is built on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1349,6 +1457,7 @@ impl Built {
                         "the machine's memory could not all be given back before it boots: past its first 16 MiB, a part of it may read as its last run left it"
                     ),
                 }
+                steps.mark("given");
             }
             first_zeroed(&guest)?;
             steps.mark("cleared");
@@ -1398,6 +1507,7 @@ impl Built {
         let maker = Arc::new(Maker {
             joins: Arc::default(),
             leaving: Arc::default(),
+            quiet: Arc::default(),
             routes: routes.clone(),
             windows,
             guest: guest.clone(),
@@ -1690,6 +1800,15 @@ impl Built {
             mut steps,
             presence_written,
         } = self;
+        // After every local taken out of the machine: dropped before them
+        // on every return, made or failed. What would break it, silently: a
+        // device moved into a local declared below this one before a later
+        // `?` would be dropped before the guard, said at debug while the flag
+        // is still true. Below it today: `refills`, `still`, `refill` and
+        // `processors`, none of which holds a net or a block; the helper
+        // threads' clones of the root and the maker outlive this function,
+        // and let go once the guard has stored false.
+        let _said = SaidAgain(maker.quiet.clone());
         giver.seal()?;
         if !presence_written {
             arch::given(&presence, &guest);
@@ -1830,7 +1949,13 @@ impl Built {
             }
         }
         let (processors, replugs) = started_or_ended(
-            || Processors::start(gate, vcpus, buses.clone(), endings),
+            || {
+                // A planted failure fails as the start does, so that what was
+                // set going beside the machine ends with it.
+                #[cfg(feature = "testing")]
+                planted_failure(how).map_err(std::io::Error::other)?;
+                Processors::start(gate, vcpus, buses.clone(), endings)
+            },
             &running,
             &hotplug,
             replugs,
@@ -1962,6 +2087,15 @@ impl Vm {
         self.maker.leaving.clone()
     }
 
+    /// Has what the machine's devices say as it is let go said at debug
+    /// where `counted`, this ending a restart only counted; and said as any
+    /// machine's is where not.
+    pub fn quiet(&self, counted: bool) {
+        self.maker
+            .quiet
+            .store(counted, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// What gives the machine's memory back, and how many bytes it has: kept
     /// past the machine, so that a machine that restarted itself has its
     /// memory given back once it is let go, and before it boots again.
@@ -1983,15 +2117,34 @@ impl Vm {
         wanted: Wanted,
     ) -> anyhow::Result<Self> {
         match beginning {
-            Beginning::Boot | Beginning::New | Beginning::Again => {
+            Beginning::Boot | Beginning::New | Beginning::Restart { .. } => {
                 let shape = Shape::of_machine(setup.machine)?;
                 let clear = match beginning {
-                    Beginning::Again => Clear::First,
+                    Beginning::Restart {
+                        given_back: true, ..
+                    } => Clear::First,
                     // Plain memory is a file made anew for every boot.
-                    Beginning::Boot if setup.memory.keeps_contents() => Clear::Whole,
+                    Beginning::Boot | Beginning::Restart { .. }
+                        if setup.memory.keeps_contents() =>
+                    {
+                        Clear::Whole
+                    }
                     _ => Clear::Nothing,
                 };
                 let mut built = Built::make(setup, shape, false, clear)?;
+                let quiet = matches!(beginning, Beginning::Restart { said: false, .. });
+                built.steps.quiet = quiet;
+                built
+                    .maker
+                    .quiet
+                    .store(quiet, std::sync::atomic::Ordering::Relaxed);
+                // After `built`, so dropped before it on any `?` here. What
+                // would break it, silently: a device moved out of `built` into
+                // a local declared below this one before a later `?` would be
+                // dropped before the guard, said at debug while the flag is
+                // still true. Below it today: `entry` alone, which holds no
+                // device.
+                let _said = SaidAgain(built.maker.quiet.clone());
                 comeback::booted(&built.guest)?;
                 let entry = arch::boot(
                     &built.guest,

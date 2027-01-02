@@ -148,6 +148,7 @@ fn rig() -> Rig {
     let vm = crate::vm::arch::machine_for_tests();
     let maker = Maker {
         leaving: Arc::default(),
+        quiet: Arc::default(),
         joins: Arc::default(),
         routes: Arc::new(Routes::new(Arc::new(vm), Default::default()).expect("routes")),
         windows: Arc::new(Windows(Vec::new())),

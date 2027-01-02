@@ -168,7 +168,23 @@ async fn boots_a_machine_and_follows_what_it_does() {
     // Declared before the vmm, so dropped after it, a failure's way too: the
     // region is in use until the vmm is gone.
     let made: std::cell::OnceCell<Made> = std::cell::OnceCell::new();
-    let mut running = Running::start(&program, &["--orders", orders.to_str().unwrap()]);
+    // What the vmm writes is kept as well as shown: its "the machine is
+    // made" lines say how each boot cleared its memory.
+    let written = directory.path().join("vmm.log");
+    let mut running = Running::start_with(
+        "/bin/sh",
+        &[
+            "-c",
+            "mkfifo \"$VIRTAX_TRY_WRITTEN.fifo\" && { tee \"$VIRTAX_TRY_WRITTEN\" <\"$VIRTAX_TRY_WRITTEN.fifo\" >&2 & } && exec \"$0\" \"$@\" 2>\"$VIRTAX_TRY_WRITTEN.fifo\"",
+            &program,
+            "--orders",
+            orders.to_str().unwrap(),
+        ],
+        &[
+            ("VIRTAX_TRY_WRITTEN", written.to_str().unwrap()),
+            ("NO_COLOR", "1"),
+        ],
+    );
     let mut vmm = VmmClient::new(unix(&mut running, &orders).await);
     let mut console = Console::open(&mut vmm).await;
     let mut changes = vmm
@@ -509,6 +525,56 @@ async fn boots_a_machine_and_follows_what_it_does() {
     drop(console);
     drop(vmm);
     assert!(running.stop().await.success());
+    cleared_as_each_boot_asks(&written, layered.is_some(), restarts);
+}
+
+/// How each boot cleared the machine's memory, in order, as the vmm's "the
+/// machine is made" lines say it: (given back whole before it, the first
+/// 16 MiB written anew). Over the host module's memory: the first boot,
+/// over memory made for the machine, neither; each restart, given back
+/// whole as the machine was let go, only its first 16 MiB, never given back
+/// again; the start after the power-off, over memory of the run before,
+/// both. Over plain memory, a file anew every boot, neither ever.
+fn cleared_as_each_boot_asks(written: &std::path::Path, module: bool, restarts: u32) {
+    let restarted = usize::try_from(restarts).expect("a count");
+    // What tee has yet to write once the vmm ended is waited for, a while.
+    let began = std::time::Instant::now();
+    let log = loop {
+        let log = std::fs::read_to_string(written).expect("the vmm's log");
+        let boots = log
+            .lines()
+            .filter(|line| line.contains("the machine is made") && line.contains("how=\"booted\""))
+            .count();
+        if boots >= restarted + 2 || began.elapsed() > std::time::Duration::from_secs(5) {
+            break log;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let made: Vec<(bool, bool)> = log
+        .lines()
+        .filter(|line| line.contains("the machine is made") && line.contains("how=\"booted\""))
+        .map(|line| {
+            let steps = line.split("steps_us=\"").nth(1).unwrap_or_default();
+            let has = |step: &str| {
+                steps
+                    .split([' ', '"'])
+                    .any(|said| said.starts_with(&format!("{step}=")))
+            };
+            (has("given"), has("cleared"))
+        })
+        .collect();
+    let wanted: Vec<(bool, bool)> = if module {
+        std::iter::once((false, false))
+            .chain(std::iter::repeat_n((false, true), restarted))
+            .chain(std::iter::once((true, true)))
+            .collect()
+    } else {
+        vec![(false, false); restarted + 2]
+    };
+    println!(
+        "\nvirtax-try: each boot's memory, (given back before it, first 16 MiB written): {made:?}"
+    );
+    assert_eq!(made, wanted, "each boot clears the memory as it asks");
 }
 
 /// What the test made in the host module, taken away when it is dropped.

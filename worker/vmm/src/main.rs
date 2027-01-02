@@ -27,13 +27,20 @@ struct Flags {
 }
 
 /// For tests: how long the closing waits before it closes the telemetry (VIRTAX_VMM_TEST_CLOSE_DELAY_MS), so that
-/// a test can hold the close open while the vmm ends.
+/// a test can hold the close open while the vmm ends. Only in a build of the vmm's own tests (its `testing` feature):
+/// never in one that runs machines.
+#[cfg(feature = "testing")]
 fn close_delay() -> Option<Duration> {
     std::env::var("VIRTAX_VMM_TEST_CLOSE_DELAY_MS")
         .ok()?
         .parse()
         .ok()
         .map(Duration::from_millis)
+}
+
+#[cfg(not(feature = "testing"))]
+fn close_delay() -> Option<Duration> {
+    None
 }
 
 /// The environment word the worker hands this host's facts in.

@@ -51,6 +51,7 @@ testing = []
 
 [dev-dependencies]
 virtax-vmm = { path = ".", features = ["testing"] }
+tracing-subscriber.workspace = true
 http-body.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util"] }

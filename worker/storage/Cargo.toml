@@ -45,6 +45,7 @@ virtax-bucket-store = { path = "bucket/store" }
 tempfile.workspace = true
 vhost = { workspace = true, features = ["vhost-user-frontend"] }
 tokio = { workspace = true, features = ["sync"] }
+tracing-subscriber.workspace = true
 
 [features]
 testing = []
