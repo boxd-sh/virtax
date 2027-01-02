@@ -7,12 +7,12 @@
 //! still read them has said it reads them no more.
 
 use super::{
-    Applied, Refusal, disk_layer, given, malformed, noted, proto, settle_points, volume,
+    Answer, Applied, Refusal, disk_layer, given, malformed, noted, proto, settle_points, volume,
     whole_layer,
 };
 use crate::state::{
-    ByDisk, Disks, Images, MachineDisk, Machines, Points, ReplacedTop, Replacements, State,
-    VolumeByLayer, Volumes,
+    ByDisk, Disks, Images, MachineDisk, Machines, MergingBy, Mergings, Points, ReplacedTop,
+    Replacements, State, VolumeByLayer, Volumes,
 };
 use proto::chain_layer::Is;
 use proto::segment::Use;
@@ -137,34 +137,48 @@ fn sealed_places(state: &State, run: &[String]) -> usize {
         .sum()
 }
 
-/// A worker's word that its storage server merged `run` into `into`, whole
-/// in `places`. Refused, changing nothing, unless every volume that names a
-/// layer of the run names the whole run, frozen, in order and with nothing
-/// between; each layer of it is whole and no image's; no namer's waiting
-/// capture would find a layer it names taken apart, no namer is pinned and
-/// none is on its way to another worker; the reporter has a namer open or
-/// still holds one, whatever its machine's phase, so a merge made while a
-/// hibernation is wanted is taken; every place named is held by the reporter
-/// for `into`; and they are fewer than the run's own sealed places. A
-/// capture whose top at the ask was the run's top names `into` from then
-/// on.
-pub fn said(state: &mut State, merged: proto::Merged, by: &str) -> Applied {
-    let proto::Merged { run, into, places } = merged;
+/// Where a merge of `run` lies: each namer with the position of the run's
+/// bottom in its chain; and the workers that may still read the run, the
+/// reporter among them.
+struct Judged {
+    at: Vec<(String, usize)>,
+    readers: BTreeSet<String>,
+}
+
+/// Whether `by` may merge `run` into `into`, whatever places it is made in:
+/// every volume that names a layer of the run names the whole run, frozen,
+/// in order and with nothing between; each layer of it is whole and no
+/// image's, and none is the merged layer of a row still kept; `into` is a
+/// name the record has never known; no namer's waiting capture would find
+/// a layer it names taken apart, no namer is pinned and none is on its way
+/// to another worker; and `by` has a namer open or still holds one,
+/// whatever its machine's phase, so that a merge made while a hibernation
+/// is wanted is taken.
+fn judged(
+    state: &State,
+    run: &[String],
+    into: &str,
+    by: &str,
+    refused: &dyn Fn(&str) -> Refusal,
+) -> Result<Judged, Refusal> {
     given(by, "the worker that merged")?;
-    given(&into, "the merged layer")?;
+    given(into, "the merged layer")?;
     if run.len() < 2 {
         return Err(refused("a run of at least two layers"));
     }
     let distinct: BTreeSet<&String> = run.iter().collect();
-    if distinct.len() != run.len() || distinct.contains(&into) {
+    if distinct.len() != run.len() || distinct.contains(&String::from(into)) {
         return Err(refused(
             "a run of distinct layers, the merged layer not among them",
         ));
     }
-    if !namers(state, &into).is_empty()
-        || state.table::<Replacements>().get(&into).is_some()
-        || state.table::<Images>().names(&into)
-        || known_before(state, &into, by)
+    if !namers(state, into).is_empty()
+        || state
+            .table::<Replacements>()
+            .get(&String::from(into))
+            .is_some()
+        || state.table::<Images>().names(into)
+        || known_before(state, into, by)
     {
         return Err(refused("a merged layer that nothing names yet"));
     }
@@ -177,7 +191,7 @@ pub fn said(state: &mut State, merged: proto::Merged, by: &str) -> Applied {
         ));
     }
     let images = state.table::<Images>();
-    for layer in &run {
+    for layer in run {
         if images.names(layer) {
             return Err(refused("a run of no image's layer"));
         }
@@ -204,12 +218,12 @@ pub fn said(state: &mut State, merged: proto::Merged, by: &str) -> Applied {
         let Some(known) = volume(state, name) else {
             return Err(refused("a run that some chain names"));
         };
-        let Some(bottom) = lies_at(&known.chain, &run) else {
+        let Some(bottom) = lies_at(&known.chain, run) else {
             return Err(refused(
                 "a run every chain that names it holds frozen, in order and with nothing between",
             ));
         };
-        if !under_its_captures(known, bottom, &run) {
+        if !under_its_captures(known, bottom, run) {
             return Err(refused(
                 "a run that lies no higher than the top each waiting capture's disk had at the ask, and that names no layer one left",
             ));
@@ -229,6 +243,106 @@ pub fn said(state: &mut State, merged: proto::Merged, by: &str) -> Applied {
             "a run a disk the reporter has open or still holds names",
         ));
     }
+    Ok(Judged { at, readers })
+}
+
+/// The merge of `run` into `into` as the record took it already, if it did:
+/// the row it keeps for `into`, naming that very run; or, once every reader
+/// has let that row go, `into` named by the chains, its stored layer whole,
+/// and no chain naming any layer of the run any more, as the row then reads.
+/// A claim or a word of that merge said again (a worker whose view lags the
+/// record, as after a restart) is answered with it, done and changing
+/// nothing: its worker reads the answer's kind as the merge taken, and
+/// lends, orders and gives up nothing for it.
+fn taken_already(state: &State, run: &[String], into: &str) -> Option<proto::Replaced> {
+    if let Some(row) = state.table::<Replacements>().get(&String::from(into)) {
+        return (row.run == run).then(|| row.clone());
+    }
+    let whole = super::stored_layer(state, &disk_layer(into)).is_some_and(|stored| stored.whole);
+    (whole
+        && !run.is_empty()
+        && !namers(state, into).is_empty()
+        && run.iter().all(|layer| namers(state, layer).is_empty()))
+    .then(|| proto::Replaced {
+        into: String::from(into),
+        run: run.to_vec(),
+        readers: Vec::new(),
+    })
+}
+
+/// A worker's claim of a merge of `run` into `into`, said before it lends
+/// the merged layer any place: taken as [`judged`] takes a merge, and only
+/// while no other claim names a layer of the run or `into`, and the run
+/// gives back at least two places (a merged layer is taken only in fewer).
+/// Taken, it is kept until the worker says it merged, gives the claim up
+/// with a let-go of `into`, or leaves; asked again by the same worker for
+/// the same run, as after a restart, it is noted.
+pub fn claimed(state: &mut State, merging: proto::Merging, by: &str) -> Applied {
+    let proto::Merging { run, into } = merging;
+    given(by, "the worker that merges")?;
+    given(&into, "the merged layer")?;
+    if let Some(taken) = taken_already(state, &run, &into) {
+        return Ok(Answer::of(&taken));
+    }
+    if let Some(kept) = state.table::<Mergings>().get(&into) {
+        return match kept.by == by && kept.run == run {
+            true => noted(),
+            false => Err(refused("a merged layer no other claim names")),
+        };
+    }
+    if state.table::<Mergings>().in_order().any(|kept| {
+        run.contains(&kept.into)
+            || kept
+                .run
+                .iter()
+                .any(|layer| run.contains(layer) || *layer == into)
+    }) {
+        return Err(refused(
+            "a run no layer of which another claimed merge names",
+        ));
+    }
+    judged(state, &run, &into, by, &refused)?;
+    if sealed_places(state, &run) < 2 {
+        return Err(refused("a run that gives back at least two places"));
+    }
+    let Ok(_) = state.put::<Mergings>(proto::Claimed {
+        into,
+        run,
+        by: String::from(by),
+    });
+    noted()
+}
+
+/// A worker's word that its storage server merged `run` into `into`, whole
+/// in `places`. Refused, changing nothing, unless the worker claimed that
+/// very merge and the claim is kept; [`judged`] takes it; every place named
+/// is held by the reporter for `into`; and they are fewer than the run's own
+/// sealed places. Taken, the claim ends. A capture whose top at the ask was
+/// the run's top names `into` from then on.
+pub fn said(state: &mut State, merged: proto::Merged, by: &str) -> Applied {
+    let proto::Merged { run, into, places } = merged;
+    given(by, "the worker that merged")?;
+    given(&into, "the merged layer")?;
+    if let Some(taken) = taken_already(state, &run, &into) {
+        return Ok(Answer::of(&taken));
+    }
+    if !state
+        .table::<Mergings>()
+        .get(&into)
+        .is_some_and(|claim| claim.by == by && claim.run == run)
+    {
+        return Err(refused(
+            "a merge the reporter claimed first, of the same run",
+        ));
+    }
+    // Refused under a kept claim, the words say the claim is kept: its
+    // worker gives it up.
+    let refused = |why: &str| {
+        refused(&format!(
+            "{why}; the merge's claim is kept until its worker gives it up"
+        ))
+    };
+    let Judged { at, readers } = judged(state, &run, &into, by, &refused)?;
     let name = disk_layer(&into);
     let places = places.unwrap_or_default();
     if places.places.is_empty() {
@@ -282,6 +396,7 @@ pub fn said(state: &mut State, merged: proto::Merged, by: &str) -> Applied {
             by: String::from(by),
         },
     );
+    state.delete::<Mergings>(&into);
     let Ok(_) = state.put::<Replacements>(proto::Replaced {
         into,
         run,
@@ -293,16 +408,85 @@ pub fn said(state: &mut State, merged: proto::Merged, by: &str) -> Applied {
 
 /// A worker's word that it reads no more the layers the merge into `into`
 /// replaced: it leaves the row's readers, and the last one's word takes the
-/// row out, so that the run's places are given back. Noted, changing
-/// nothing, from a worker the row does not wait for, or for no row.
+/// row out, so that the run's places are given back. For no row, of a merge
+/// the worker claimed, it gives the claim up. Noted, changing nothing, from
+/// a worker the row does not wait for, or for no row and no claim of its.
 pub fn let_go(state: &mut State, into: &str, by: &str) -> Applied {
     given(into, "the merged layer")?;
     given(by, "the worker that lets the replaced layers go")?;
-    left(state, &BTreeSet::from([String::from(into)]), by);
+    let key = String::from(into);
+    if state.table::<Replacements>().get(&key).is_none()
+        && state
+            .table::<Mergings>()
+            .get(&key)
+            .is_some_and(|claim| claim.by == by)
+    {
+        state.delete::<Mergings>(&key);
+    }
+    left(state, &BTreeSet::from([key]), by);
     noted()
 }
 
-/// A worker has left the cluster: no row waits for it any more.
+/// The claims no one can ever merge, taken out at the change that made them
+/// so: one whose run no chain names any more (the disk and every copy of it
+/// removed while the merge was under way), and one whose worker has no
+/// volume naming its run open or held any more (its machine moved or its
+/// disk closed), whose word that it merged is refused from then on while its
+/// claim would refuse every other worker's. None may rest on a worker that
+/// can be down for good while still a member, or that forgot its merge.
+pub fn forget_claims_none_can_merge(state: &mut State) {
+    if state.table::<Mergings>().is_empty() {
+        return;
+    }
+    let ended: Vec<String> = state
+        .table::<Mergings>()
+        .in_order()
+        .filter(|claim| {
+            let namers: BTreeSet<String> = claim
+                .run
+                .iter()
+                .flat_map(|layer| namers(state, layer))
+                .collect();
+            !namers.iter().any(|name| {
+                volume(state, name).is_some_and(|known| {
+                    known.open.as_deref() == Some(claim.by.as_str())
+                        || known.held.as_deref() == Some(claim.by.as_str())
+                })
+            })
+        })
+        .map(|claim| claim.into.clone())
+        .collect();
+    for into in ended {
+        state.delete::<Mergings>(&into);
+    }
+}
+
+/// A worker found dead: from the seventeenth rules its claims are given up
+/// at that change. A worker down stays a member, holding its disks, until its
+/// machines are moved or it is drained and leaves; its claims would refuse
+/// every other worker's merge of those runs meanwhile, and the runs it
+/// claims are the ones shared with copies on other workers, whose frozen
+/// layers would pile up. It is found dead only past the control's
+/// `dead_after`. A worker only cut off, still merging, has its word that it
+/// merged refused for want of a claim and gives the merge up at its next
+/// pass: a run can then be lent for twice for that while, and nothing is
+/// lost by it, as the refused merge changes nothing and its places go back.
+pub fn worker_found_dead(state: &mut State, worker: &str) {
+    if !crate::rules::seventeenth(state) {
+        return;
+    }
+    let claims: Vec<String> = state
+        .table::<Mergings>()
+        .on::<MergingBy>(&String::from(worker))
+        .map(|claim| claim.into.clone())
+        .collect();
+    for into in claims {
+        state.delete::<Mergings>(&into);
+    }
+}
+
+/// A worker has left the cluster: no row waits for it any more, and its
+/// claims are given up.
 pub fn worker_left(state: &mut State, worker: &str) {
     if !crate::rules::seventeenth(state) {
         return;
@@ -314,6 +498,14 @@ pub fn worker_left(state: &mut State, worker: &str) {
         .map(|row| row.into.clone())
         .collect();
     left(state, &rows, worker);
+    let claims: Vec<String> = state
+        .table::<Mergings>()
+        .on::<MergingBy>(&String::from(worker))
+        .map(|claim| claim.into.clone())
+        .collect();
+    for into in claims {
+        state.delete::<Mergings>(&into);
+    }
 }
 
 /// `worker` leaves the readers of each row of `rows`; a row no reader is

@@ -46,3 +46,32 @@ impl Feeds for Replacements {
         derived.layers.moved(run(before), run(after));
     }
 }
+
+/// The merges a worker claimed and has not said merged or given up, by the
+/// merged layer (`apply::merged`): while one is kept no other worker merges
+/// a layer of its run. A claim holds nothing of the pool and refers to no
+/// layer: the places its worker holds for the merged layer are its own.
+pub struct Mergings;
+
+crate::index!(
+    /// The claims by the worker that made them: a worker that leaves gives
+    /// its claims up.
+    pub MergingBy on Mergings: String = |row: &proto::Claimed| Some(row.by.clone())
+);
+crate::indexes!(pub MergingIndexes for Mergings { MergingBy });
+
+impl Field for Mergings {
+    const FIELD: &'static str = "mergings";
+    type Key = String;
+    type Row = proto::Claimed;
+}
+
+impl Kind for Mergings {
+    type Indexes = MergingIndexes;
+
+    fn key(row: &proto::Claimed) -> String {
+        row.into.clone()
+    }
+}
+
+impl Feeds for Mergings {}

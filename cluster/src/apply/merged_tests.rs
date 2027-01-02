@@ -157,10 +157,40 @@ fn merge(state: &mut State, by: &str, run: &[&str], into: &str, at: u64) -> Outc
     merged_only(state, by, run, into, at)
 }
 
-/// [`merge`] with the place already granted, or not.
+/// [`merge`] with the place already granted, or not: claimed first, the
+/// claim's outcome answered when it is refused.
 fn merged_only(state: &mut State, by: &str, run: &[&str], into: &str, at: u64) -> Outcome {
+    if let refused @ Outcome::Refused(_) = claim(state, by, run, into) {
+        return refused;
+    }
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     merged_at(state, by, run, into, at, sequence)
+}
+
+/// `by`'s claim of a merge of `run` into `into`.
+fn claim(state: &mut State, by: &str, run: &[&str], into: &str) -> Outcome {
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    claim_at(state, by, run, into, sequence)
+}
+
+fn claim_at(state: &mut State, by: &str, run: &[&str], into: &str, sequence: u64) -> Outcome {
+    report_at(
+        state,
+        by,
+        Some(Reported::Merging(proto::Merging {
+            run: run.iter().map(|layer| String::from(*layer)).collect(),
+            into: String::from(into),
+        })),
+        sequence,
+    )
+}
+
+fn claims(state: &State) -> Vec<(String, String)> {
+    state
+        .table::<crate::state::Mergings>()
+        .in_order()
+        .map(|claim| (claim.into.clone(), claim.by.clone()))
+        .collect()
 }
 
 fn merged_at(
@@ -217,11 +247,26 @@ fn in_the_pool(state: &State, layer: &str) -> bool {
     pool::has_segments(state, &disk_layer(layer))
 }
 
-/// A merge that `state` refuses, changing no more of it than a report of
-/// nothing from the same worker changes.
+/// A merge that `state` refuses, at its claim or at the word that it
+/// merged under the claim, changing no more of it than a report of nothing
+/// from the same worker changes.
 fn refused_changing_nothing(state: &State, by: &str, run: &[&str], into: &str, at: u64) {
     let mut merged = state.clone();
     grant(&mut merged, by, at, into);
+    let mut twin = merged.clone();
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    if let Outcome::Refused(_) = claim_at(&mut merged, by, run, into, sequence) {
+        assert!(matches!(
+            report_at(&mut twin, by, None, sequence),
+            Outcome::Refused(_)
+        ));
+        assert_eq!(
+            merged.encode(),
+            twin.encode(),
+            "the refused claim of {run:?} changes nothing"
+        );
+        return;
+    }
     let mut twin = merged.clone();
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     assert!(
@@ -551,6 +596,9 @@ fn a_merge_is_refused_changing_nothing_as_the_rule_says() {
 fn merged_in(state: &mut State, by: &str, run: &[&str], into: &str, ats: &[u64]) -> Outcome {
     for at in ats {
         grant(state, by, *at, into);
+    }
+    if let refused @ Outcome::Refused(_) = claim(state, by, run, into) {
+        return refused;
     }
     report(
         state,
@@ -934,4 +982,350 @@ fn a_merge_never_taken_leaves_its_layer_s_place_held_until_its_worker_gives_it_b
         held(&state)
     );
     assert!(!in_the_pool(&state, "m"));
+}
+
+/// D on w1 and its copy C on w2, both naming a, b and c.
+fn shared() -> State {
+    let mut state = cluster();
+    put_volume(
+        &mut state,
+        "C",
+        vec![frozen("a"), frozen("b"), frozen("c"), live("C-live")],
+        Some("w2"),
+    );
+    running(&mut state, "m2", "C", "w2");
+    state
+}
+
+fn claim_refused_changing_nothing(state: &State, by: &str, run: &[&str], into: &str) {
+    let mut claimed = state.clone();
+    let mut twin = state.clone();
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    assert!(
+        matches!(
+            claim_at(&mut claimed, by, run, into, sequence),
+            Outcome::Refused(_)
+        ),
+        "{by}'s claim of {run:?} into {into} is refused"
+    );
+    assert!(matches!(
+        report_at(&mut twin, by, None, sequence),
+        Outcome::Refused(_)
+    ));
+    assert_eq!(
+        claimed.encode(),
+        twin.encode(),
+        "the refused claim of {run:?} changes nothing"
+    );
+}
+
+/// A run shared by a disk and its copy, open on two workers, is claimed by
+/// one: the other's claim of it, or of a run sharing a layer with it, is
+/// refused, changing nothing, whatever volume it names it through; the same
+/// claim asked again by its worker is noted; a word that a merge was made
+/// is taken only under its worker's own claim of that run, and ends it.
+#[test]
+fn a_run_is_claimed_once_in_the_cluster_and_merged_only_under_its_claim() {
+    let mut state = shared();
+    taken(claim(&mut state, "w1", &["a", "b"], "D.mab"));
+    assert_eq!(
+        claims(&state),
+        [(String::from("D.mab"), String::from("w1"))]
+    );
+    claim_refused_changing_nothing(&state, "w2", &["a", "b"], "C.mab");
+    claim_refused_changing_nothing(&state, "w2", &["b", "c"], "C.mbc");
+    claim_refused_changing_nothing(&state, "w1", &["a", "b"], "D.other");
+    claim_refused_changing_nothing(&state, "w2", &["a", "b"], "D.mab");
+    let before = claims(&state);
+    taken(claim(&mut state, "w1", &["a", "b"], "D.mab"));
+    assert_eq!(
+        claims(&state),
+        before,
+        "asked again, the claim is noted and stands as it was"
+    );
+
+    grant(&mut state, "w2", 10, "C.mab");
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut twin = state.clone();
+    assert!(matches!(
+        merged_at(&mut state, "w2", &["a", "b"], "C.mab", 10, sequence),
+        Outcome::Refused(_)
+    ));
+    assert!(matches!(
+        report_at(&mut twin, "w2", None, sequence),
+        Outcome::Refused(_)
+    ));
+    assert_eq!(
+        state.encode(),
+        twin.encode(),
+        "a merge with no claim of its own is refused, changing nothing"
+    );
+    grant(&mut state, "w1", 11, "D.mab");
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    assert!(
+        matches!(
+            merged_at(&mut state, "w1", &["a", "b", "c"], "D.mab", 11, sequence),
+            Outcome::Refused(_)
+        ),
+        "a merge of another run than its claim's is refused"
+    );
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    taken(merged_at(
+        &mut state,
+        "w1",
+        &["a", "b"],
+        "D.mab",
+        11,
+        sequence,
+    ));
+    assert!(claims(&state).is_empty(), "the merge ends its claim");
+    assert_eq!(chain_of(&state, "C"), ["D.mab", "c", "C-live"]);
+}
+
+/// A claim its worker gives up with a let-go of the merged layer goes, and
+/// the run may be claimed by another; a let-go of it by another worker
+/// leaves it. A claim whose worker leaves the cluster goes with it.
+#[test]
+fn a_claim_goes_when_its_worker_gives_it_up_or_leaves() {
+    let mut state = shared();
+    taken(claim(&mut state, "w1", &["a", "b"], "D.mab"));
+    noted_by(&mut state, "w2", Reported::LetGo(String::from("D.mab")));
+    assert_eq!(claims(&state).len(), 1, "another's let-go leaves the claim");
+    noted_by(&mut state, "w1", Reported::LetGo(String::from("D.mab")));
+    assert!(claims(&state).is_empty(), "its worker's let-go gives it up");
+    taken(claim(&mut state, "w2", &["a", "b"], "C.mab"));
+    assert_eq!(
+        claims(&state),
+        [(String::from("C.mab"), String::from("w2"))]
+    );
+    merged::worker_left(&mut state, "w2");
+    assert!(
+        claims(&state).is_empty(),
+        "a worker that leaves gives its claims up"
+    );
+    taken(claim(&mut state, "w1", &["a", "b"], "D.mab"));
+}
+
+/// A claim whose run no chain names any more, the disk and its copy removed
+/// while the merge was under way, is taken out by the record at the change
+/// that takes the last namer away: its worker may never come to give it up.
+/// A let-go for a merged layer with neither a claim nor a row is noted,
+/// changing nothing, so that the give-up of a refused merge is never itself
+/// refused.
+#[test]
+fn a_claim_whose_run_no_chain_names_goes_and_a_let_go_of_nothing_is_noted() {
+    let mut state = shared();
+    taken(claim(&mut state, "w1", &["a", "b"], "D.mab"));
+    state.delete::<Machines>(&String::from("m2"));
+    state.delete::<Volumes>(&String::from("C"));
+    noted_by(&mut state, "w2", Reported::LetGo(String::from("nothing")));
+    assert_eq!(claims(&state).len(), 1, "D still names the run");
+    state.delete::<Machines>(&String::from("m1"));
+    state.delete::<Volumes>(&String::from("D"));
+    noted_by(&mut state, "w2", Reported::LetGo(String::from("nothing")));
+    assert!(
+        claims(&state).is_empty(),
+        "the change after the last namer went takes the claim out"
+    );
+
+    let before = state.clone();
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let (mut said, mut twin) = (before.clone(), before);
+    assert!(matches!(
+        report_at(
+            &mut said,
+            "w1",
+            Some(Reported::LetGo(String::from("never-claimed"))),
+            sequence
+        ),
+        Outcome::Done(_)
+    ));
+    assert!(matches!(
+        report_at(&mut twin, "w1", None, sequence),
+        Outcome::Refused(_)
+    ));
+    assert_eq!(
+        said.encode(),
+        twin.encode(),
+        "a let-go of a merged layer with no claim and no row is noted, changing nothing but the report's number"
+    );
+}
+
+/// A claim whose worker no longer has any volume naming its run open or
+/// held (its disk moved to another worker, or closed) is taken out by the
+/// record at the change that left it so: its word that it merged would be
+/// refused for ever while the claim refused every other's. The run may then
+/// be claimed by the worker that has it.
+#[test]
+fn a_claim_whose_worker_has_no_namer_of_its_run_open_or_held_goes() {
+    let mut state = shared();
+    taken(claim(&mut state, "w1", &["a", "b"], "D.mab"));
+    state.update::<Volumes, _>(&String::from("D"), |volume| {
+        volume.open = Some(String::from("w2"));
+    });
+    noted_by(&mut state, "w2", Reported::LetGo(String::from("nothing")));
+    assert_eq!(claims(&state).len(), 1, "w1 still holds D");
+    state.update::<Volumes, _>(&String::from("D"), |volume| {
+        volume.held = Some(String::from("w2"));
+    });
+    noted_by(&mut state, "w2", Reported::LetGo(String::from("nothing")));
+    assert!(
+        claims(&state).is_empty(),
+        "the change that left w1 with no namer of the run open or held takes its claim out"
+    );
+    taken(claim(&mut state, "w2", &["a", "b"], "C.mab"));
+}
+
+/// A merge refused under its kept claim says the claim is kept until its
+/// worker gives it up.
+#[test]
+fn a_merge_refused_under_its_claim_says_the_claim_is_kept() {
+    let mut state = shared();
+    taken(claim(&mut state, "w1", &["a", "b"], "D.mab"));
+    let outcome = merged_in(&mut state, "w1", &["a", "b"], "D.mab", &[10, 11]);
+    let Outcome::Refused(refusal) = outcome else {
+        panic!("a merged layer in as many places as its run gives back is refused");
+    };
+    let words = proto::Malformed::decode(refusal.detail.as_slice())
+        .expect("the words")
+        .what;
+    assert!(
+        words.contains("the merge's claim is kept until its worker gives it up"),
+        "{words}"
+    );
+    assert_eq!(claims(&state).len(), 1, "the claim is kept");
+}
+
+/// `by`'s `reported`, at a number of its own, against the same state with a
+/// report of nothing at that number: the outcome, and whether the two states
+/// are the same.
+fn said_again(state: &State, by: &str, reported: Reported) -> (Outcome, bool) {
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let (mut said, mut twin) = (state.clone(), state.clone());
+    let outcome = report_at(&mut said, by, Some(reported), sequence);
+    let _ = report_at(&mut twin, by, None, sequence);
+    (outcome, said.encode() == twin.encode())
+}
+
+fn answered_taken(outcome: &Outcome, run: &[&str], into: &str) {
+    let Outcome::Done(answer) = outcome else {
+        panic!("a merge taken already is answered done: {outcome:?}");
+    };
+    assert_eq!(
+        answer.type_name, "virtax.cluster.Replaced",
+        "answered with its row"
+    );
+    let row = proto::Replaced::decode(answer.bytes.as_slice()).expect("the row");
+    assert_eq!(row.into, into);
+    assert_eq!(
+        row.run,
+        run.iter()
+            .map(|layer| String::from(*layer))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A claim or a word of a merge the record took already, said again by a
+/// worker whose view lags the record (as after a restart), is answered done,
+/// changing nothing but the report's number, with the row the record keeps
+/// for it; and after every reader let that row go, with the row as it then
+/// reads: the chains name the merged layer, whole, and none names the run.
+/// Its worker reads the answer's kind as the merge taken. Another run into
+/// the same name is refused as before.
+#[test]
+fn a_merge_taken_already_said_again_is_answered_with_its_row_changing_nothing() {
+    let mut state = shared();
+    taken(merge(&mut state, "w1", &["a", "b"], "ab", 10));
+    let merging = |run: &[&str], into: &str| {
+        Reported::Merging(proto::Merging {
+            run: run.iter().map(|layer| String::from(*layer)).collect(),
+            into: String::from(into),
+        })
+    };
+    let merged = |into: &str| {
+        Reported::Merged(proto::Merged {
+            run: vec![String::from("a"), String::from("b")],
+            into: String::from(into),
+            places: Some(proto::Places {
+                places: vec![proto::SegmentAt {
+                    on: String::from("pool-a"),
+                    at: 10,
+                }],
+            }),
+        })
+    };
+    for (by, reported) in [
+        ("w1", merging(&["a", "b"], "ab")),
+        ("w1", merged("ab")),
+        ("w2", merging(&["a", "b"], "ab")),
+    ] {
+        let (outcome, same) = said_again(&state, by, reported);
+        answered_taken(&outcome, &["a", "b"], "ab");
+        assert!(same, "said again, it changes nothing");
+    }
+    let (outcome, _) = said_again(&state, "w1", merging(&["b", "c"], "ab"));
+    assert!(
+        matches!(outcome, Outcome::Refused(_)),
+        "another run into the same name is refused"
+    );
+
+    noted_by(&mut state, "w1", Reported::LetGo(String::from("ab")));
+    noted_by(&mut state, "w2", Reported::LetGo(String::from("ab")));
+    assert_eq!(readers(&state, "ab"), None, "the row goes");
+    for reported in [merging(&["a", "b"], "ab"), merged("ab")] {
+        let (outcome, same) = said_again(&state, "w1", reported);
+        answered_taken(&outcome, &["a", "b"], "ab");
+        assert!(same, "said again after the row went, it changes nothing");
+    }
+}
+
+/// A worker found dead has its claims given up at that change: the run may
+/// then be claimed by another worker that has it open. The dead worker, only
+/// cut off and still merging, has its late word that it merged refused for
+/// want of a claim, changing nothing: the run's places stay sealed, the
+/// chains name the run, and the place it held for the merged layer stays
+/// its own until it gives it back.
+#[test]
+fn a_worker_found_dead_gives_its_claims_up_and_its_late_merge_is_refused() {
+    let mut state = shared();
+    grant(&mut state, "w1", 10, "D.mab");
+    taken(claim(&mut state, "w1", &["a", "b"], "D.mab"));
+    match apply_to(
+        &mut state,
+        change(Change::Health(proto::FoundHealth {
+            node: String::from("w1"),
+            found: proto::Found::Dead as i32,
+        })),
+    ) {
+        Outcome::Done(_) => {}
+        Outcome::Refused(refusal) => panic!("w1 is found dead: {refusal:?}"),
+    }
+    assert!(
+        claims(&state).is_empty(),
+        "the dead worker's claim is given up"
+    );
+    taken(claim(&mut state, "w2", &["a", "b"], "C.mab"));
+
+    let before = chain_of(&state, "D");
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut twin = state.clone();
+    assert!(matches!(
+        merged_at(&mut state, "w1", &["a", "b"], "D.mab", 10, sequence),
+        Outcome::Refused(_)
+    ));
+    assert!(matches!(
+        report_at(&mut twin, "w1", None, sequence),
+        Outcome::Refused(_)
+    ));
+    assert_eq!(
+        state.encode(),
+        twin.encode(),
+        "the cut-off worker's late merge is refused, changing nothing"
+    );
+    assert_eq!(chain_of(&state, "D"), before);
+    assert!(in_the_pool(&state, "a") && in_the_pool(&state, "b"));
+    assert!(matches!(
+        state.segments().at("pool-a", 10).and_then(|(_, segment)| segment.r#use.clone()),
+        Some(proto::segment::Use::Held(held)) if held.by == "w1"
+    ));
 }

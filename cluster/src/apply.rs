@@ -145,6 +145,7 @@ named! {
     proto::WaitingPairing => "virtax.cluster.WaitingPairing",
     proto::Noted => "virtax.cluster.Noted",
     proto::Repeated => "virtax.cluster.Repeated",
+    proto::Replaced => "virtax.cluster.Replaced",
     proto::ReportOutcomes => "virtax.cluster.ReportOutcomes",
     proto::RoomHanded => "virtax.cluster.RoomHanded",
     proto::PublicPort => "virtax.cluster.PublicPort",
@@ -620,7 +621,7 @@ type Pass = fn(&mut State);
 
 /// What follows every change that is applied, in order, each pass by its
 /// name.
-const SETTLE: [(&str, Pass); 10] = [
+const SETTLE: [(&str, Pass); 11] = [
     ("hosts", |state| public::settle_hosts(state)),
     ("copies", |state| settle_copies(state)),
     ("unplaced", |state| settle_unplaced(state)),
@@ -630,6 +631,9 @@ const SETTLE: [(&str, Pass); 10] = [
     ("asked on", |state| forget_asked_on(state)),
     ("called off", |state| forget_called_off(state)),
     ("disks waiting", |state| forget_disks_waiting(state)),
+    ("claims", |state| {
+        merged::forget_claims_none_can_merge(state)
+    }),
     ("pool", |state| {
         pool::collect(state);
     }),
@@ -1435,6 +1439,9 @@ fn health(state: &mut State, change: proto::FoundHealth) -> Applied {
         proto::Found::Dead => proto::Health::Dead,
     };
     in_place(state, &change.node, |member| member.set_health(health));
+    if health == proto::Health::Dead {
+        merged::worker_found_dead(state, &change.node);
+    }
     // From the fourteenth rules a draining worker found dead is drained once
     // no machine is on it, whatever disks it holds: the death may be what it
     // waited for.
@@ -5812,6 +5819,9 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         Some(Reported::Merged(merged)) if crate::rules::seventeenth(state) => {
             merged::said(state, merged, &by)
         }
+        Some(Reported::Merging(merging)) if crate::rules::seventeenth(state) => {
+            merged::claimed(state, merging, &by)
+        }
         Some(Reported::LetGo(into)) if crate::rules::seventeenth(state) => {
             merged::let_go(state, &into, &by)
         }
@@ -5821,7 +5831,8 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             | Reported::Lost(_)
             | Reported::Found(_)
             | Reported::Merged(_)
-            | Reported::LetGo(_),
+            | Reported::LetGo(_)
+            | Reported::Merging(_),
         )
         | None => Err(malformed("what was reported")),
     }

@@ -45,6 +45,13 @@ impl Layer {
     }
 }
 
+/// A merge a worker claimed in the record: its run, and the worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claim {
+    pub run: Vec<LayerName>,
+    pub by: NodeName,
+}
+
 /// The images this worker asked to be made anew and the record has not
 /// made again by this conversion yet, by digest, each with the old block it
 /// replaces and the places that took: what a remake asked still needs is
@@ -516,6 +523,10 @@ pub struct State {
     /// with the workers that may still read them.
     #[serde(default)]
     pub replaced: BTreeMap<LayerName, Replaced>,
+    /// From rules 17: the merges a worker claimed and has not said merged or
+    /// given up, by the merged layer.
+    #[serde(default)]
+    pub claims: BTreeMap<LayerName, Claim>,
     #[serde(default)]
     pub occupied: BTreeSet<(PoolVolumeName, u64)>,
     /// The pieces of the pool the cluster has handed each worker.
@@ -860,8 +871,18 @@ pub enum Change {
         by: NodeName,
     },
     /// From rules 17: `by` reads no more the layers the merge into `into`
-    /// replaced.
+    /// replaced; of a merge it claimed and never said merged, it gives the
+    /// claim up.
     LetGo {
+        into: LayerName,
+        by: NodeName,
+    },
+    /// From rules 17: `by` claims the merge of `run`, bottom to top, into
+    /// `into`, to be made by it alone. Taken, no other worker merges a layer
+    /// of the run until `by` says it merged or gives it up; only then does
+    /// `by` lend the merged layer any place.
+    Merging {
+        run: Vec<LayerName>,
         into: LayerName,
         by: NodeName,
     },
@@ -996,6 +1017,7 @@ impl State {
             counter: 0,
             volumes: BTreeMap::new(),
             replaced: BTreeMap::new(),
+            claims: BTreeMap::new(),
             layers: BTreeMap::new(),
             memory: BTreeMap::new(),
             points: BTreeMap::new(),
@@ -1824,6 +1846,81 @@ impl State {
     /// a layer of `run` names it all, frozen, in order and with nothing
     /// between, and each layer of it is whole; then `into` takes its place
     /// in each, sealed in `places`, and the run is kept for `by` to let go.
+    /// As the record has a merge into `into` taken already for that very
+    /// run: its kept row names that run; or, once every reader let it go, a
+    /// chain names `into`, whole, and none names a layer of the run.
+    pub fn taken_already(&self, run: &[LayerName], into: &LayerName) -> bool {
+        if let Some(row) = self.replaced.get(into) {
+            return row.run == run;
+        }
+        let names = |layer: &LayerName| {
+            self.volumes
+                .values()
+                .any(|volume| volume.frozen.contains(layer))
+        };
+        !run.is_empty()
+            && self.layers.get(into).is_some_and(Layer::is_whole)
+            && names(into)
+            && !run.iter().any(names)
+    }
+
+    /// As the record takes a claim: refused while another claim names a
+    /// layer of the run or `into`, or for a run of fewer than two whole
+    /// frozen layers; asked again by its worker for the same run, noted.
+    fn claimed(
+        &mut self,
+        run: &[LayerName],
+        into: &LayerName,
+        by: &NodeName,
+    ) -> Result<(), Refused> {
+        if let Some(kept) = self.claims.get(into) {
+            return match kept.by == *by && kept.run == run {
+                true => Ok(()),
+                false => Err(Refused::Wrong(String::from(
+                    "a merged layer no other claim names",
+                ))),
+            };
+        }
+        if self.claims.iter().any(|(kept_into, kept)| {
+            run.contains(kept_into)
+                || kept
+                    .run
+                    .iter()
+                    .any(|layer| run.contains(layer) || layer == into)
+        }) {
+            return Err(Refused::Wrong(String::from(
+                "a run no layer of which another claimed merge names",
+            )));
+        }
+        if self.replaced.contains_key(into)
+            || self
+                .volumes
+                .values()
+                .any(|volume| volume.frozen.contains(into))
+        {
+            return Err(Refused::Wrong(String::from(
+                "a merged layer that nothing names yet",
+            )));
+        }
+        if run.len() < 2
+            || !run
+                .iter()
+                .all(|layer| self.layers.get(layer).is_some_and(Layer::is_whole))
+        {
+            return Err(Refused::Wrong(String::from(
+                "a run of two or more whole frozen layers",
+            )));
+        }
+        self.claims.insert(
+            into.clone(),
+            Claim {
+                run: run.to_vec(),
+                by: by.clone(),
+            },
+        );
+        Ok(())
+    }
+
     fn merged(
         &mut self,
         run: &[LayerName],
@@ -1831,8 +1928,14 @@ impl State {
         places: &[(PoolVolumeName, u64)],
         by: &NodeName,
     ) -> Result<(), Refused> {
-        if self.replaced.contains_key(into) {
-            return Ok(());
+        if !self
+            .claims
+            .get(into)
+            .is_some_and(|claim| claim.by == *by && claim.run == run)
+        {
+            return Err(Refused::Wrong(String::from(
+                "a merge the reporter claimed first, of the same run",
+            )));
         }
         if run.len() < 2
             || !run
@@ -1897,6 +2000,7 @@ impl State {
                     .collect(),
             },
         );
+        self.claims.remove(into);
         self.replaced.insert(
             into.clone(),
             Replaced {
@@ -2107,7 +2211,13 @@ impl State {
                 places,
                 by,
             } => self.merged(run, into, places, by),
+            Change::Merging { run, into, by } => self.claimed(run, into, by),
             Change::LetGo { into, by } => {
+                if !self.replaced.contains_key(into)
+                    && self.claims.get(into).is_some_and(|claim| claim.by == *by)
+                {
+                    self.claims.remove(into);
+                }
                 if let Some(replaced) = self.replaced.get_mut(into) {
                     replaced.readers.remove(by);
                     if replaced.readers.is_empty() {

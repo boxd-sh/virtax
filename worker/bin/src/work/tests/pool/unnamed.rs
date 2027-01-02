@@ -529,3 +529,33 @@ async fn a_merged_told_after_its_merge_is_given_up_is_never_reported() {
     writer.hold_reports_back(false);
     pool.down().await;
 }
+
+/// A claim of a merge the record refuses (here of a run no chain names) is
+/// said refused once, as a refused Merged is: the worker gives it up and
+/// lends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_the_record_refuses_is_said_refused_once() {
+    let (pool, writer) = up(30).await;
+    let into = LayerName::from("dsk-u.mclaimed");
+    writer.register(Change::Merging {
+        run: vec![
+            LayerName::from("dsk-u.none-a"),
+            LayerName::from("dsk-u.none-b"),
+        ],
+        into: into.clone(),
+        by: "worker-1".into(),
+    });
+    let refused = tokio::time::timeout(Duration::from_secs(20), async {
+        while !writer.merge_refused(&into) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(refused.is_ok(), "the refused claim is said refused");
+    assert!(!writer.merge_refused(&into), "said once");
+    assert!(
+        writer.state().claims.is_empty(),
+        "the view shows no claim the record refused"
+    );
+    pool.down().await;
+}

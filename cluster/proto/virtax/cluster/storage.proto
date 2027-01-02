@@ -147,3 +147,18 @@ message Replaced {
   repeated string run = 2;
   repeated string readers = 3;
 }
+
+// From rules 17: a worker's claim of a merge of `run`, bottom to top, into
+// `into`, said before anything is lent for it.
+message Merging {
+  repeated string run = 1;
+  string into = 2;
+}
+
+// From rules 17: a merge the worker `by` claimed, kept until it says it
+// merged, gives it up or leaves.
+message Claimed {
+  string into = 1;
+  repeated string run = 2;
+  string by = 3;
+}

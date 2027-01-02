@@ -940,6 +940,7 @@ fn report_kind(change: &Change) -> Option<&'static str> {
         Some(Reported::Found(_)) => "Found",
         Some(Reported::Merged(_)) => "Merged",
         Some(Reported::LetGo(_)) => "LetGo",
+        Some(Reported::Merging(_)) => "Merging",
     })
 }
 

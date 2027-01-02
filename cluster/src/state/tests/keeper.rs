@@ -1219,7 +1219,8 @@ fn the_stores_names_and_forms_are_the_format() {
             "disks_taken",
             "pins_held",
             "waiting_said",
-            "replaced"
+            "replaced",
+            "mergings"
         ]
     );
     let dir = tempfile::tempdir().expect("a directory");
@@ -1278,6 +1279,7 @@ fn names_with(meta: &str) -> Vec<&str> {
         "ranges",
         "regions",
         "replaced",
+        "mergings",
         "reported",
         "segments",
         "sessions",
