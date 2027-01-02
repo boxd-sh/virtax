@@ -141,6 +141,10 @@ pub fn reporting(change: &Change) -> Reporting {
             }),
         }),
         Change::LetGo { into, .. } => R::LetGo(into.0.clone()),
+        Change::Merging { run, into, .. } => R::Merging(cluster::Merging {
+            run: run.iter().map(|layer| layer.0.clone()).collect(),
+            into: into.0.clone(),
+        }),
         Change::DiskFailed { disk, why } => R::Failed(cluster::reported::Failed {
             failed: disk.0.clone(),
             why: why.clone(),

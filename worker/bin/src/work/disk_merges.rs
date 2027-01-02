@@ -27,13 +27,14 @@ pub(super) const BOUND: usize = 4;
 /// The most merges under way on a worker at once.
 pub(super) const AT_ONCE: usize = 2;
 
-/// The name of the layer `run` of `volume` is merged into by worker `node`:
-/// derived from the run and the worker, so that the same run is asked under
-/// the same name after any restart of this worker or refusal, never one of a
+/// The name of the layer `run` is merged into by worker `node`, whatever
+/// volume names the run: derived from the run and the worker alone, so that
+/// the same run is asked and claimed under the same name after any restart
+/// of this worker or refusal, by a disk or any of its copies, never one of a
 /// layer frozen out of a live one, and never the name another worker's merge
 /// of the same run took (as before a move), whose places that worker still
-/// holds until it gives them back.
-pub(super) fn into_of(node: &NodeName, volume: &VolumeName, run: &[LayerName]) -> LayerName {
+/// holds until it gives them back. Its stem is the run's bottom layer's.
+pub(super) fn into_of(node: &NodeName, run: &[LayerName]) -> LayerName {
     use sha2::Digest as _;
     let mut hashed = sha2::Sha256::new();
     hashed.update((node.0.len() as u64).to_le_bytes());
@@ -47,7 +48,16 @@ pub(super) fn into_of(node: &NodeName, volume: &VolumeName, run: &[LayerName]) -
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    LayerName::from(format!("{}.m{hex}", volume.0).as_str())
+    let stem = run
+        .first()
+        .map(|bottom| {
+            bottom
+                .0
+                .rsplit_once('.')
+                .map_or(bottom.0.as_str(), |(stem, _)| stem)
+        })
+        .unwrap_or_default();
+    LayerName::from(format!("{stem}.m{hex}").as_str())
 }
 
 /// Which rule chose a merge.

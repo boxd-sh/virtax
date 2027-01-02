@@ -9,6 +9,15 @@ use crate::names::{ImageDigest, LayerName, MachineId, NodeName, PointId, VolumeN
 use crate::reported::{self, Reporting};
 use crate::state::{AnyLayer, Change, Placed, Refused, State, Stretch, Switch};
 
+/// The record's answers to this node's merges and their claims, each said
+/// once: refused, or taken already for that very run (answered with the kept
+/// row, changing nothing).
+#[derive(Debug, Default)]
+pub struct MergeAnswers {
+    pub refused: std::collections::BTreeSet<LayerName>,
+    pub taken: std::collections::BTreeSet<LayerName>,
+}
+
 /// What became of this node's own merge into a layer (see
 /// [`Cluster::merged_fate`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,8 +267,16 @@ pub trait Cluster: Send + Sync + 'static {
     }
 
     /// Whether the cluster refused this node's report that it merged into
-    /// `into` since it was last asked: said once.
+    /// `into`, or its claim of that merge, since it was last asked: said
+    /// once.
     fn merge_refused(&self, _into: &LayerName) -> bool {
+        false
+    }
+
+    /// Whether the record answered this node's merge into `into`, or its
+    /// claim, as one it took already for that very run, changing nothing,
+    /// since it was last asked: said once.
+    fn merge_taken_already(&self, _into: &LayerName) -> bool {
         false
     }
 
@@ -600,7 +617,7 @@ pub struct Local {
     before_fate: Mutex<Option<BeforeFate>>,
     /// The merged layers whose Merged this cluster turned down, not asked of
     /// yet.
-    merges_refused: Mutex<std::collections::BTreeSet<LayerName>>,
+    merges_refused: Mutex<MergeAnswers>,
     #[cfg(test)]
     held: Mutex<Option<String>>,
     /// Whether a test's cluster takes a machine's transition for one that
@@ -608,6 +625,15 @@ pub struct Local {
     /// `arriving` does.
     #[cfg(test)]
     dropping_transitions: std::sync::atomic::AtomicBool,
+    /// The claims of merges a test's cluster holds back, as a record that
+    /// has not taken them yet: none while it takes them at once.
+    #[cfg(test)]
+    held_claims: Mutex<Option<Vec<Change>>>,
+    /// Whether a test's worker, not held, does not follow its record yet,
+    /// as one started again whose view has not applied a report of this
+    /// program's own.
+    #[cfg(test)]
+    not_following: std::sync::atomic::AtomicBool,
     /// The rules a test's cluster is at: from the ninth a place is free
     /// again only once its holder gives it back, from the tenth a disk not
     /// written since it was last frozen is not frozen again.
@@ -655,6 +681,10 @@ impl Local {
             held: Mutex::default(),
             #[cfg(test)]
             dropping_transitions: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            held_claims: Mutex::default(),
+            #[cfg(test)]
+            not_following: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             rules: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
@@ -737,6 +767,75 @@ impl Local {
             .store(dropping, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Has this worker not follow its record yet, though not held, or
+    /// follow it again.
+    #[cfg(test)]
+    pub fn follows(&self, follows: bool) {
+        self.not_following
+            .store(!follows, std::sync::atomic::Ordering::SeqCst);
+        self.changed.send_modify(|generation| *generation += 1);
+    }
+
+    /// Holds back every claim of a merge registered from now on, or takes
+    /// those held back, in order, and the next at once again.
+    #[cfg(test)]
+    pub fn hold_claims(&self, holding: bool) {
+        let held = {
+            let mut held = self
+                .held_claims
+                .lock()
+                .expect("the claims are not poisoned");
+            match holding {
+                true => {
+                    held.get_or_insert_with(Vec::new);
+                    Vec::new()
+                }
+                false => held.take().unwrap_or_default(),
+            }
+        };
+        for change in held {
+            self.take(change);
+        }
+    }
+
+    /// Applies a change registered, as the record takes or refuses it.
+    fn take(&self, change: Change) {
+        // As the record answers a merge, or its claim, taken already for
+        // that very run: with the kept row, changing nothing.
+        if let Change::Merged { run, into, .. } | Change::Merging { run, into, .. } = &change
+            && self
+                .state
+                .lock()
+                .expect("the state is not poisoned")
+                .taken_already(run, into)
+        {
+            tracing::info!(
+                ?change,
+                "a merge taken already: answered with its row, changing nothing"
+            );
+            self.merges_refused
+                .lock()
+                .expect("the merges' answers are not poisoned")
+                .taken
+                .insert(into.clone());
+            return;
+        }
+        match self.change(|state| state.apply(&change)) {
+            Ok(Ok(())) => tracing::info!(?change, "registered"),
+            Ok(Err(refused)) => {
+                tracing::warn!(?change, %refused, "the cluster turned a change down");
+                if let Change::Merged { into, .. } | Change::Merging { into, .. } = &change {
+                    self.merges_refused
+                        .lock()
+                        .expect("the merges' answers are not poisoned")
+                        .refused
+                        .insert(into.clone());
+                }
+            }
+            Err(error) => tracing::error!(?change, "cannot keep the state: {error:#}"),
+        }
+    }
+
     /// Holds this worker up for `why`, or lets it follow again.
     #[cfg(test)]
     pub fn hold(&self, why: Option<&str>) {
@@ -813,6 +912,10 @@ impl Local {
             held: Mutex::default(),
             #[cfg(test)]
             dropping_transitions: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            held_claims: Mutex::default(),
+            #[cfg(test)]
+            not_following: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             rules: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
@@ -922,6 +1025,11 @@ impl Local {
 }
 
 impl Cluster for Local {
+    #[cfg(test)]
+    fn follows_now(&self) -> bool {
+        self.held().is_none() && !self.not_following.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     #[cfg(test)]
     fn merged_fate(&self, into: &LayerName) -> MergedFate {
         let before = self
@@ -1099,6 +1207,18 @@ impl Cluster for Local {
             tracing::info!(?change, "dropped as a change of nothing");
             return;
         }
+        #[cfg(test)]
+        if matches!(change, Change::Merging { .. })
+            && let Some(held) = self
+                .held_claims
+                .lock()
+                .expect("the claims are not poisoned")
+                .as_mut()
+        {
+            tracing::info!(?change, "held back");
+            held.push(change);
+            return;
+        }
         if let Some(why) = self.not_its_worker(&change) {
             tracing::warn!(?change, %why, "the cluster turned a change down");
             return;
@@ -1120,25 +1240,22 @@ impl Cluster for Local {
             );
             return;
         }
-        match self.change(|state| state.apply(&change)) {
-            Ok(Ok(())) => tracing::info!(?change, "registered"),
-            Ok(Err(refused)) => {
-                tracing::warn!(?change, %refused, "the cluster turned a change down");
-                if let Change::Merged { into, .. } = &change {
-                    self.merges_refused
-                        .lock()
-                        .expect("the refused merges are not poisoned")
-                        .insert(into.clone());
-                }
-            }
-            Err(error) => tracing::error!(?change, "cannot keep the state: {error:#}"),
-        }
+        self.take(change);
     }
 
     fn merge_refused(&self, into: &LayerName) -> bool {
         self.merges_refused
             .lock()
-            .expect("the refused merges are not poisoned")
+            .expect("the merges' answers are not poisoned")
+            .refused
+            .remove(into)
+    }
+
+    fn merge_taken_already(&self, into: &LayerName) -> bool {
+        self.merges_refused
+            .lock()
+            .expect("the merges' answers are not poisoned")
+            .taken
             .remove(into)
     }
 
