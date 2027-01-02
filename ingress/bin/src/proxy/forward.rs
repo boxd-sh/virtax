@@ -92,9 +92,6 @@ pub struct Forwarding {
 struct Connector {
     preface: Preface,
     controls: Option<Controls>,
-    /// For a machine's host: what its connects are raced against, as a pass
-    /// or tls host's dial is.
-    standing: Option<Standing>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,17 +109,13 @@ impl Forwarding {
         name: DnsName,
         admitted: super::bounds::Admitted,
     ) -> Self {
-        let (controls, standing) = match &to {
-            Upstream::Machine { standing, .. } => (None, Some(standing.clone())),
-            Upstream::Console(controls, _) => (Some(controls.clone()), None),
+        let controls = match &to {
+            Upstream::Machine { .. } => None,
+            Upstream::Console(controls, _) => Some(controls.clone()),
         };
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
-            .build(Connector {
-                preface,
-                controls,
-                standing,
-            });
+            .build(Connector { preface, controls });
         Self {
             learned,
             to,
@@ -280,18 +273,28 @@ impl Forwarding {
         }
         parts.uri = upstream(&at, &parts.uri);
         parts.version = Version::HTTP_11;
-        let mut response = match self.client.request(Request::from_parts(parts, body)).await {
+        let mut request = Request::from_parts(parts, body);
+        let connected = hyper_util::client::legacy::connect::capture_connection(&mut request);
+        let asking = self.client.request(request);
+        let answered = match (&self.to, &held) {
+            (Upstream::Machine { .. }, Some(Watch::Host(holding, holds))) => {
+                match until_connected(asking, connected, holding, holds).await {
+                    Ok(answered) => answered,
+                    Err(lost) => {
+                        tracing::debug!(reason = %lost, %at, "a request's host went while its machine was dialed");
+                        return unanswered(Gone::Nowhere);
+                    }
+                }
+            }
+            (Upstream::Machine { .. } | Upstream::Console(..), _) => asking.await,
+        };
+        let mut response = match answered {
             Ok(response) => response,
             Err(error) => {
                 tracing::debug!(error = ?anyhow::Error::from(error), %at, "a request was not answered");
-                return unanswered(match (&self.to, &held) {
-                    (Upstream::Machine { .. }, Some(Watch::Host(holding, holds)))
-                        if holding.still(holds).is_err() =>
-                    {
-                        Gone::Nowhere
-                    }
-                    (Upstream::Machine { .. }, _) => Gone::Silent,
-                    (Upstream::Console(..), _) => Gone::NoConsole,
+                return unanswered(match self.to {
+                    Upstream::Machine { .. } => Gone::Silent,
+                    Upstream::Console(..) => Gone::NoConsole,
                 });
             }
         };
@@ -421,6 +424,35 @@ fn asked(headers: &HeaderMap, uri: &Uri) -> Asked {
         }
         (None, None) => Asked::Name(None),
     }
+}
+
+/// A request to a machine, given up if what it holds to goes before its
+/// connection to the machine is made: its host gone, pointed elsewhere than
+/// its check found or closed to its caller, the view read afresh each time
+/// this is polled, as the connect may end in the same poll that a change is
+/// learned. Once connected it is answered by its machine, whatever changes.
+async fn until_connected<F, T>(
+    asking: F,
+    mut connected: hyper_util::client::legacy::connect::CaptureConnection,
+    holding: &Standing,
+    holds: &Holds,
+) -> Result<T, super::standing::Lost>
+where
+    F: Future<Output = T>,
+{
+    let mut asking = std::pin::pin!(asking);
+    let mut going = std::pin::pin!(holding.lost(holds.clone()));
+    let lost = std::future::poll_fn(|context| match holding.still(holds) {
+        Err(lost) => Poll::Ready(lost),
+        Ok(()) => going.as_mut().poll(context),
+    });
+    tokio::select! {
+        biased;
+        lost = lost => return Err(lost),
+        answered = &mut asking => return Ok(answered),
+        _ = connected.wait_for_connection_metadata() => {}
+    }
+    Ok(asking.await)
 }
 
 pub async fn serve<S>(outside: S, forwarding: Forwarding)
@@ -759,7 +791,6 @@ impl tower::Service<Uri> for Connector {
 
     fn call(&mut self, uri: Uri) -> Self::Future {
         let preface = self.preface;
-        let standing = self.standing.clone();
         if let Some(controls) = self.controls.clone() {
             return Box::pin(
                 async move { controls.dial(control::CONSOLE).await.map(TokioIo::new) },
@@ -775,22 +806,7 @@ impl tower::Service<Uri> for Connector {
                         "no address to dial",
                     ))
                 })?;
-            let dialing = machine::dial(at, preface);
-            let Some(standing) = standing else {
-                return dialing.await.map(TokioIo::new);
-            };
-            // Raced against the host going, or pointing elsewhere than where
-            // it pointed when the connect began: a request whose host holds no
-            // longer by the time its machine answers has nothing sent to it.
-            let holds = match standing.now() {
-                Ok(current) => Holds::Target(current.host().to.clone()),
-                Err(lost) => return Err(Unanswered::Refused(io::Error::other(lost))),
-            };
-            tokio::select! {
-                biased;
-                lost = standing.lost(holds) => Err(Unanswered::Refused(io::Error::other(lost))),
-                dialed = dialing => dialed.map(TokioIo::new),
-            }
+            machine::dial(at, preface).await.map(TokioIo::new)
         })
     }
 }

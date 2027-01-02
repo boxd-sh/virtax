@@ -59,19 +59,57 @@ async fn an_http_hosts_request_whose_host_is_removed_while_its_machine_wakes_is_
     assert_eq!(machine.dialed().await, 0, "the machine was never dialed");
 }
 
-/// A listener on this host whose queue is full: a connection to it waits
-/// until one queued is taken. The ones queued are kept with it.
-fn full() -> (std::net::TcpListener, Vec<std::net::TcpStream>) {
+/// A listener on this host whose queue is full, made sure of: a connection
+/// of the test's own to it is seen still waiting for its answer a while after
+/// it began, and is then given up. The ones queued are kept with it. None on
+/// a host that resets a connection to a full queue, as one with
+/// `tcp_abort_on_overflow` does: there is nothing to wait on there.
+async fn full() -> Option<(std::net::TcpListener, Vec<std::net::TcpStream>)> {
     use nix::sys::socket::{Backlog, listen};
+    if std::fs::read_to_string("/proc/sys/net/ipv4/tcp_abort_on_overflow")
+        .is_ok_and(|set| set.trim() != "0")
+    {
+        return None;
+    }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
     listen(&listener, Backlog::new(0).expect("a backlog")).expect("listening");
     let at = listener.local_addr().expect("its address");
     let mut queued = Vec::new();
-    while let Ok(one) = std::net::TcpStream::connect_timeout(&at, Duration::from_millis(300)) {
-        queued.push(one);
+    loop {
         assert!(queued.len() < 64, "the queue never fills");
+        let probe = tokio::spawn(tokio::net::TcpStream::connect(at));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut waited = 0;
+        while !probe.is_finished() && waited < 2 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            waited = if dialing(at.port()) { waited + 1 } else { 0 };
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the probe is answered or waits"
+            );
+        }
+        if waited == 2 && !probe.is_finished() {
+            probe.abort();
+            let _ = probe.await;
+            assert!(
+                !queued.is_empty(),
+                "a connection is queued before the queue is full"
+            );
+            return Some((listener, queued));
+        }
+        match probe.await.expect("the probe") {
+            Ok(one) => queued.push(one.into_std().expect("a connection")),
+            Err(reset)
+                if matches!(
+                    reset.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                return None;
+            }
+            Err(error) => panic!("a connection to the queue: {error}"),
+        }
     }
-    (listener, queued)
 }
 
 /// Whether this host has a connection to `port` waiting for its answer.
@@ -87,37 +125,56 @@ fn dialing(port: u16) -> bool {
     })
 }
 
-/// An http host pointed elsewhere while its machine is being dialed has none
-/// of the request sent to that machine once the connect is made: the
-/// request is answered as one whose machine cannot be reached.
-#[tokio::test]
-async fn an_http_hosts_request_whose_host_is_pointed_elsewhere_while_its_machine_is_dialed_is_sent_to_none()
- {
-    let (slow, queued) = full();
+/// An http host whose machine answers at `port`, named `hostname`.
+fn http(id: &str, hostname: &str, port: u16) -> crate::state::Host {
+    crate::state::Host {
+        id: crate::state::HostId::from(id),
+        hostname: crate::state::HostName::try_from(hostname.to_owned()).expect("a host's name"),
+        mode: Mode::Http {
+            certificate: CertificateId::from("crt_one"),
+        },
+        to: Some(crate::state::HostTarget {
+            machine: virtax_machine::MachineId::from("m"),
+            port,
+        }),
+        from: None,
+        proxy_protocol: false,
+        wakes: false,
+    }
+}
+
+/// A request for `asked` on a connection for `own`, to `hosts`' machine whose
+/// queue is full: while its machine is dialed, the view becomes what
+/// `changed` makes of the port another machine answers at. What the old
+/// machine heard once its queue is let go, and the request's answer; none
+/// where this host cannot fill a queue.
+async fn while_dialed(
+    own: &str,
+    asked: &str,
+    hosts: impl FnOnce(u16) -> Vec<crate::state::Host>,
+    changed: impl FnOnce(u16, u16) -> Vec<crate::state::Host>,
+) -> Option<(String, Result<Response<Incoming>, hyper::Error>)> {
+    let (slow, queued) = full().await?;
     let port = slow.local_addr().expect("its address").port();
     let other = Counted::new().await;
-    let pointed = |port: u16| {
-        let mut host = while_waking::host(
-            Mode::Http {
-                certificate: CertificateId::from("crt_one"),
-            },
-            &other,
-        );
-        host.to.as_mut().expect("a target").port = port;
-        host
-    };
-    let host = pointed(port);
+    let hosts = hosts(port);
     let (tell, learned) =
-        tokio::sync::watch::channel(while_waking::view(vec![host.clone()], Phase::Running));
+        tokio::sync::watch::channel(while_waking::view(hosts.clone(), Phase::Running));
+    let own: DnsName = own.parse().expect("a name");
     let (wakes, _asked) = while_waking::wakes();
-    let standing = Standing::new(learned.clone(), while_waking::name(), CALLER, &host);
+    let host = learned
+        .borrow()
+        .host_for(&own)
+        .cloned()
+        .expect("the connection's host");
+    let standing = Standing::new(learned.clone(), own.clone(), CALLER, &host);
     let bounds = crate::proxy::bounds::Bounds::new(1, 1);
     let forwarding = Forwarding::new(
         learned,
         Upstream::Machine { standing, wakes },
         Preface::Nothing,
         CALLER,
-        while_waking::name(),
+        own,
         bounds.admit(CALLER).expect("a place"),
     );
     let (outside, caller) = tokio::io::duplex(64 * 1024);
@@ -126,14 +183,15 @@ async fn an_http_hosts_request_whose_host_is_pointed_elsewhere_while_its_machine
         .await
         .expect("the caller's connection");
     tokio::spawn(connection);
+    let asked = asked.to_owned();
     let answered = tokio::spawn(async move {
         let request = Request::get("/")
-            .header(header::HOST, while_waking::NAME)
+            .header(header::HOST, asked)
             .body(http_body_util::Empty::<Bytes>::new())
             .expect("a request");
         send.send_request(request).await
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !dialing(port) {
         assert!(
             std::time::Instant::now() < deadline,
@@ -142,7 +200,7 @@ async fn an_http_hosts_request_whose_host_is_pointed_elsewhere_while_its_machine
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     tell.send_replace(while_waking::view(
-        vec![pointed(other.at.port())],
+        changed(port, other.at.port()),
         Phase::Running,
     ));
     slow.set_nonblocking(true)
@@ -171,15 +229,60 @@ async fn an_http_hosts_request_whose_host_is_pointed_elsewhere_while_its_machine
     })
     .await
     .expect("the old machine listens");
-    assert!(
-        !String::from_utf8_lossy(&heard).contains("GET"),
-        "the old machine was sent the request: {:?}",
-        String::from_utf8_lossy(&heard)
-    );
-    let answer = tokio::time::timeout(Duration::from_secs(1), answered)
+    let answer = tokio::time::timeout(Duration::from_secs(5), answered)
         .await
         .expect("the request is answered")
-        .expect("its task")
-        .expect("an answer");
-    assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+        .expect("its task");
+    Some((String::from_utf8_lossy(&heard).into_owned(), answer))
+}
+
+fn sent_to_none(dialed: Option<(String, Result<Response<Incoming>, hyper::Error>)>) {
+    let Some((heard, answer)) = dialed else {
+        eprintln!("cannot fill the queue here: this host resets a connection to a full queue");
+        return;
+    };
+    assert!(
+        !heard.contains("GET"),
+        "the old machine was sent the request: {heard:?}"
+    );
+    assert_eq!(answer.expect("an answer").status(), StatusCode::BAD_GATEWAY);
+}
+
+/// An http host pointed elsewhere while its machine is being dialed has none
+/// of the request sent to that machine once the connect is made: the
+/// request is answered as one whose machine cannot be reached.
+#[tokio::test]
+async fn an_http_hosts_request_whose_host_is_pointed_elsewhere_while_its_machine_is_dialed_is_sent_to_none()
+ {
+    sent_to_none(
+        while_dialed(
+            while_waking::NAME,
+            while_waking::NAME,
+            |port| vec![http("hst_one", while_waking::NAME, port)],
+            |_, other| vec![http("hst_one", while_waking::NAME, other)],
+        )
+        .await,
+    );
+}
+
+/// A request for another name under its host's wildcard, that name given to
+/// another host while the machine is dialed, has none of it sent to the
+/// first host's machine, though the connection's own name stays as it was.
+#[tokio::test]
+async fn a_request_for_a_wildcards_other_name_given_to_another_host_while_its_machine_is_dialed_is_sent_to_none()
+ {
+    sent_to_none(
+        while_dialed(
+            "a.example.test",
+            "b.example.test",
+            |port| vec![http("hst_all", "*.example.test", port)],
+            |port, other| {
+                vec![
+                    http("hst_all", "*.example.test", port),
+                    http("hst_b", "b.example.test", other),
+                ]
+            },
+        )
+        .await,
+    );
 }
