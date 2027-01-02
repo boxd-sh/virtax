@@ -226,6 +226,121 @@ fn a_start_whose_thread_cannot_be_made_ends_the_threads_it_had_made() {
     assert_eq!(gate.wanted(), Wanted::Stop);
 }
 
+/// A start whose processors cannot all be started, after a replug was set
+/// going beside the machine (a carried machine's stale net): the replug,
+/// which takes the machine to run as soon as a run is wanted, is ended and
+/// waited for, and the start's error comes back.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_start_that_fails_after_a_replug_was_set_going_ends_it_and_says_why() {
+    use crate::vm::{Hotplug, Running, started_or_ended};
+    let kvm = kvm_ioctls::Kvm::new().expect("KVM");
+    let vm = Arc::new(kvm.create_vm().expect("a VM"));
+    let vcpus: Vec<_> = (0..2)
+        .map(|id| vm.create_vcpu(id).expect("a processor"))
+        .collect();
+    let gate = Arc::new(Gate::new(Wanted::Run, vec![true; 2]));
+    let buses = Buses {
+        ports: Bus::default(),
+        memory: Bus::default(),
+        psci: super::super::arch::Psci,
+        readonly: Vec::new(),
+        hypervisor: super::Hypervisor::default(),
+    };
+    let (endings, _ended) = tokio::sync::mpsc::unbounded_channel();
+    let root = Arc::new(Mutex::new(crate::vm::pci::Root::new()));
+    let hotplug = Hotplug::new(root, vm.clone(), crate::vm::arch::EVENT_INTERRUPT);
+    let running = Arc::new(Running::new(true));
+    let ended = Arc::new(AtomicBool::new(false));
+    let replug = {
+        let (running, ended) = (running.clone(), ended.clone());
+        std::thread::spawn(move || {
+            // As replace_stale and keep_asking: on once a run is wanted, and
+            // asking for as long as the machine runs.
+            if running.runs_after(Duration::ZERO) {
+                while running.runs() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            ended.store(true, Ordering::SeqCst);
+        })
+    };
+    let (done, answered) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // The start's own thread: the failure it is given is its own.
+            SPAWNED.with(|spawned| spawned.set(0));
+            SPAWN_FAILS_AT.with(|at| at.set(Some(1)));
+            let started = started_or_ended(
+                || Processors::start(gate.clone(), vcpus, Arc::new(buses), endings),
+                &running,
+                &hotplug,
+                vec![replug],
+            );
+            let _ = done.send(started.err().map(|error| format!("{error:#}")));
+        });
+        let answered = answered.recv_timeout(Duration::from_secs(5));
+        if answered.is_err() {
+            running.end();
+        }
+        let error = answered.expect("the start answers, its replug ended and waited for");
+        assert!(error.is_some(), "the start's error comes back");
+    });
+    assert!(ended.load(Ordering::SeqCst), "the replug is ended");
+}
+
+/// A carried machine's second replug that cannot be made (a host out of
+/// threads), its first already going: the first is ended and waited for,
+/// and the spawn's error comes back.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_replug_that_cannot_be_made_ends_the_ones_made_before_it() {
+    use crate::vm::{Hotplug, Running, spawned_beside};
+    let kvm = kvm_ioctls::Kvm::new().expect("KVM");
+    let vm = Arc::new(kvm.create_vm().expect("a VM"));
+    let root = Arc::new(Mutex::new(crate::vm::pci::Root::new()));
+    let hotplug = Hotplug::new(root, vm, crate::vm::arch::EVENT_INTERRUPT);
+    let running = Arc::new(Running::new(true));
+    let ended = Arc::new(AtomicBool::new(false));
+    let mut replugs = Vec::new();
+    let first = {
+        let (running, ended) = (running.clone(), ended.clone());
+        move || {
+            std::thread::Builder::new().spawn(move || {
+                if running.runs_after(Duration::ZERO) {
+                    while running.runs() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                ended.store(true, Ordering::SeqCst);
+            })
+        }
+    };
+    spawned_beside(&mut replugs, first, &running, &hotplug).expect("the first is made");
+    let (done, answered) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let second = spawned_beside(
+                &mut replugs,
+                || Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory)),
+                &running,
+                &hotplug,
+            );
+            let _ = done.send(second.is_err());
+        });
+        let answered = answered.recv_timeout(Duration::from_secs(5));
+        if answered.is_err() {
+            running.end();
+        }
+        assert_eq!(
+            answered,
+            Ok(true),
+            "the spawn's error comes back, the first waited for"
+        );
+    });
+    assert!(ended.load(Ordering::SeqCst), "the first replug is ended");
+}
+
 /// A machine whose processor, as it runs, runs a hypervisor of the
 /// machine's own is seen to by the processor's own thread at an exit it
 /// handles, and kept so: SVM on with nothing nested (an SVM hypervisor

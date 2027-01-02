@@ -751,6 +751,11 @@ class AsyncMachines:
         instant, in which its memory and every one of its disks are marked together, and then runs on; nothing is
         copied. A hibernated machine is not woken for it: its point is ready at once.
 
+        That instant is the one at which the machine's worker marks it, a moment after the call and before the point is
+        ready: everything the machine had done before the call is in the point, nothing it does once the point is ready
+        is, and what it does in the moment between may be in it or not. A caller who must know what a point holds keeps
+        the machine from changing until the point is ready: `wait=True`, or client.point.ready.
+
         It answers at once with a point that is not ready yet; given `wait=True` it answers once the point is ready, or
         could not be kept (its `failed` says why), through client.point.ready: two calls. With `wait=True`, a `timeout`
         gives the wait up with TimeoutError once that time has passed since the call was made; the point goes on being

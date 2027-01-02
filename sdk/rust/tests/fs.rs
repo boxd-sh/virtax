@@ -656,3 +656,52 @@ async fn a_write_whose_input_does_not_fail_answers_as_write_does() {
         "{refused:?}"
     );
 }
+
+/// A byte-order mark (EF BB BF) at the start of a file's contents and of a name is kept as it came: the bytes are the
+/// file's, and a name that begins with one is another name than the same without it.
+#[tokio::test]
+async fn a_byte_order_mark_at_the_start_of_a_files_contents_and_of_a_name_is_kept() {
+    const MARK: &[u8] = b"\xef\xbb\xbf";
+    let marked = [b"/d/".as_slice(), MARK, b"a.txt"].concat();
+    let (fake, client) = Fake::start().await;
+    fake.stream(
+        "Fs.Read",
+        &[
+            api::Read {
+                read: Some(api::read::Read::Entry(entry(&marked))),
+            },
+            api::Read {
+                read: Some(api::read::Read::Bytes([MARK, b"a,b\n"].concat())),
+            },
+            api::Read {
+                read: Some(api::read::Read::End(api::End { sent: 7 })),
+            },
+        ],
+    );
+    let read: Vec<Read> = client
+        .machine("mch_1")
+        .fs()
+        .read(marked.clone(), None, None)
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    let [Read::Entry(first), Read::Chunk(contents), Read::End { .. }] = read.as_slice() else {
+        panic!("{read:?}")
+    };
+    assert_eq!(first.name, [MARK, b"a.txt"].concat());
+    assert_eq!(&contents[..], &[MARK, b"a,b\n"].concat()[..]);
+
+    fake.stream("Fs.List", &[entry(b"/d/a.txt"), entry(&marked)]);
+    let names: Vec<Vec<u8>> = client
+        .machine("mch_1")
+        .fs()
+        .list("/d")
+        .await
+        .unwrap()
+        .map(|one| one.unwrap().name)
+        .collect()
+        .await;
+    assert_eq!(names, [b"a.txt".to_vec(), [MARK, b"a.txt"].concat()]);
+}

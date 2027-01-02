@@ -16,9 +16,17 @@ function sequence(bytes: Uint8Array, at: number): number {
   return 0;
 }
 
-const decoder = new TextDecoder();
+// Each character as its bytes say it, a byte-order mark among them wherever it stands.
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 const encoder = new TextEncoder();
 
+const backslash = 0x5c;
+const isHex = (byte: number | undefined) =>
+  byte !== undefined && ((byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x46) || (byte >= 0x61 && byte <= 0x66));
+
+// A path as text: a byte that is not valid UTF-8 as \xNN, and a byte-order mark the same way, as \xef\xbb\xbf, since it
+// could not be seen otherwise. A backslash the name has before an x and two hexadecimal digits is written \x5c, so that
+// `bytes` never takes the name's own four characters for one byte: each name is read back as itself.
 export function shown(path: Path | Uint8Array): string {
   let out = "";
   let at = 0;
@@ -27,12 +35,25 @@ export function shown(path: Path | Uint8Array): string {
     if (length === 0) {
       out += hex(path[at]);
       at += 1;
+    } else if (path[at] === backslash && path[at + 1] === 0x78 && isHex(path[at + 2]) && isHex(path[at + 3])) {
+      out += hex(backslash);
+      at += 1;
     } else {
-      out += decoder.decode(path.subarray(at, at + length));
+      const character = decoder.decode(path.subarray(at, at + length));
+      out += character === "\ufeff" ? hex(0xef) + hex(0xbb) + hex(0xbf) : character;
       at += length;
     }
   }
   return out;
+}
+
+// The name a download is saved under on the person's own disk: the entry's name as text, as a person would write it, with
+// a byte that is not valid UTF-8 as U+FFFD and a byte-order mark left out; never \xNN, which nothing there reads back.
+const lenient = new TextDecoder("utf-8", { ignoreBOM: true });
+
+export function savedName(name: Uint8Array): string {
+  // A name made of marks alone would be no name, and the browser would pick its own: it is saved as it is shown.
+  return lenient.decode(name).replaceAll("\ufeff", "") || shown(name);
 }
 
 export function bytes(path: string): Path {

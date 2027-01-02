@@ -572,3 +572,207 @@ async fn an_efi_machine_running_a_guest_of_its_own_carries_it_on() {
     );
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
 }
+
+/// The guest address of the firmware's work area, which it reads before it
+/// writes there: its first byte says which kind of guest it runs in.
+const WORK_AREA: u64 = 0x80_b000;
+
+/// A machine that restarts itself boots again over memory that reads as
+/// zeros wherever it is not given something at its start, as a machine
+/// started anew does: the firmware reads its work area before it writes
+/// there, and a 2 a program left there (the kind of guest that never reaches
+/// Linux here) is not read again. The restart is made as the vmm makes it,
+/// over the same memory: `old` puts the old bytes in place between the two.
+/// VIRTAX_TRY_BYTE (2 unless given) is the byte left.
+async fn restarted_over(backing: Backing, old: impl FnOnce(u8)) {
+    let size: u64 = optional("VIRTAX_TRY_MEMORY_MIB").map_or(2048, |mib| {
+        mib.parse().expect("VIRTAX_TRY_MEMORY_MIB is a number")
+    }) << 20;
+    let byte: u8 = optional("VIRTAX_TRY_BYTE")
+        .map_or(2, |byte| byte.parse().expect("VIRTAX_TRY_BYTE is a byte"));
+    let seed = optional("VIRTAX_TRY_SEED");
+    let user = optional("VIRTAX_TRY_USER").unwrap_or_else(|| "debian".to_owned());
+    let password = optional("VIRTAX_TRY_PASSWORD").unwrap_or_else(|| "virtax".to_owned());
+    let mut files = BTreeMap::from([(
+        BlockName::from("root"),
+        HostFile::from(wanted("VIRTAX_TRY_DISK")),
+    )]);
+    if let Some(seed) = &seed {
+        files.insert(BlockName::from("seed"), HostFile::from(seed.clone()));
+    }
+    let fittings = Fittings {
+        interrupt_controller: fitting::InterruptController::GicV3,
+        seen: None,
+        boot: fitting::Boot::Firmware {
+            firmware: HostFile::from(wanted("VIRTAX_TRY_FIRMWARE")),
+        },
+        taps: BTreeMap::new(),
+        memory: None,
+        files,
+        state: None,
+        assets: None,
+    };
+    let machine = machine(2, size, seed.is_some(), None);
+
+    let (mut console, out) = Console::open();
+    let (vm, mut ended) = {
+        let (machine, fittings, backing) = (machine.clone(), fittings.clone(), backing.clone());
+        tokio::task::spawn_blocking(move || start(&machine, &fittings, &backing, out, None))
+            .await
+            .expect("the start does not panic")
+    };
+    console.prompt(LOGIN, BOOT).await;
+    type_line(&vm, &user).await;
+    console.prompt("assword:", ANSWER).await;
+    type_line(&vm, &password).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    type_line(&vm, "sudo reboot -f").await;
+    let ending = tokio::time::timeout(Duration::from_secs(60), ended.recv())
+        .await
+        .expect("the machine restarts itself within a minute");
+    assert_eq!(ending, Some(Ending::Reset));
+    tokio::task::spawn_blocking(move || drop(vm))
+        .await
+        .expect("the machine is let go");
+
+    old(byte);
+    let mut restarts = 0_u32;
+    let booted = loop {
+        let (mut console, out) = Console::open();
+        let (vm, mut ended) = {
+            let (machine, fittings, backing) = (machine.clone(), fittings.clone(), backing.clone());
+            tokio::task::spawn_blocking(move || start(&machine, &fittings, &backing, out, None))
+                .await
+                .expect("the start does not panic")
+        };
+        let login = tokio::select! {
+            login = console.prompt(LOGIN, BOOT) => Some(login),
+            ending = ended.recv() => {
+                assert_eq!(ending, Some(Ending::Reset), "the machine only restarts itself");
+                None
+            }
+        };
+        tokio::task::spawn_blocking(move || drop(vm))
+            .await
+            .expect("the machine is let go");
+        if let Some(login) = login {
+            break login;
+        }
+        restarts += 1;
+        assert!(
+            restarts < 20,
+            "the machine restarted itself {restarts} times over what its memory held and never reached Linux"
+        );
+    };
+    println!(
+        "\nvirtax-try: with {byte} left at {WORK_AREA:#x}, booted again to {booted:?} after {restarts} restarts of its own"
+    );
+    assert_eq!(restarts, 0, "a restart boots as a machine started anew");
+}
+
+/// [`restarted_over`] plain memory kept across the restart, as a file: the
+/// byte is left in it between the two boots.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a cloud image by firmware: needs root, KVM and the files that VIRTAX_TRY_* name"]
+async fn a_machine_that_restarts_itself_boots_again_whatever_its_memory_held() {
+    use std::os::unix::fs::FileExt;
+    virtax_program::logs();
+    let size: u64 =
+        optional("VIRTAX_TRY_MEMORY_MIB").map_or(2048, |mib| mib.parse().unwrap()) << 20;
+    let file = Arc::new(memory::plain(size).unwrap());
+    let kept = file.clone();
+    restarted_over(Backing::File(file), move |byte| {
+        kept.write_all_at(&[byte], WORK_AREA).unwrap();
+    })
+    .await;
+}
+
+/// A file of `size` bytes, each `byte`, under TMPDIR: a layer's worth of
+/// old memory for the host module to import.
+pub fn filled(size: u64, byte: u8, name: &str) -> std::path::PathBuf {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(name);
+    let mut file = std::fs::File::create(&path).expect("the old memory's file is made");
+    let chunk = vec![byte; 64 << 20];
+    let mut left = size;
+    while left > 0 {
+        let length = left.min(chunk.len() as u64);
+        file.write_all(&chunk[..usize::try_from(length).expect("a chunk fits")])
+            .expect("the old memory is written");
+        left -= length;
+    }
+    path
+}
+
+/// [`restarted_over`] the host module's memory over a layer below that holds
+/// the whole of an old memory, every byte VIRTAX_TRY_UNDER (2 unless given),
+/// as a machine carried on from a state holds what it had: each boot gives
+/// back the machine's own layer, and what reads through from below is the
+/// state's, the byte the firmware takes for a guest it cannot boot at its
+/// work area among it. Needs the host module loaded (VIRTAX_TRY_MODULE).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a cloud image by firmware over the host module's memory: needs root, KVM, the module and the files that VIRTAX_TRY_* name"]
+async fn a_machine_carried_on_from_a_state_that_restarts_itself_boots_again_whatever_the_state_held()
+ {
+    use virtax_host_module::{Control, MemoryLayerName, MemoryName};
+    virtax_program::logs();
+    if optional("VIRTAX_TRY_MODULE").is_none() {
+        eprintln!("LACKING: VIRTAX_TRY_MODULE is not given: the host module's memory is not tried");
+        return;
+    }
+    let size: u64 =
+        optional("VIRTAX_TRY_MEMORY_MIB").map_or(2048, |mib| mib.parse().unwrap()) << 20;
+    let byte: u8 = optional("VIRTAX_TRY_UNDER").map_or(2, |byte| byte.parse().unwrap());
+    let run = std::process::id();
+    let layer =
+        |what: &str| MemoryLayerName::try_from(format!("virtax-try-restart-{what}-{run}")).unwrap();
+    // What the test makes goes on every way out, a failure's too.
+    let mut made = Made {
+        control: Control::open().expect("the host module is loaded"),
+        file: filled(size, byte, &format!("virtax-try-restart-{run}.old")),
+        layers: vec![layer("old"), layer("own")],
+        region: None,
+    };
+    made.control
+        .import(&layer("old"), &HostFile::from(made.file.clone()))
+        .unwrap()
+        .unwrap();
+    let region = made
+        .control
+        .create(Bytes(size), &[layer("old")], &layer("own"))
+        .unwrap()
+        .unwrap();
+    made.region = Some(region.name.clone());
+    let name = MemoryName::try_from(format!("virtax-try-restart-{run}")).unwrap();
+    made.control
+        .map(&region.name, &name, Bytes(0))
+        .unwrap()
+        .unwrap();
+    println!(
+        "\nvirtax-try: the machine's memory is over a layer of {} MiB, every byte {byte:#04x}",
+        size >> 20
+    );
+    restarted_over(Backing::Module(name), |_| {}).await;
+    drop(made);
+}
+
+/// What a test made in the host module and on disk, taken away when it is
+/// dropped, on every way out: its region, its layers, the file of old memory.
+struct Made {
+    control: virtax_host_module::Control,
+    file: std::path::PathBuf,
+    layers: Vec<virtax_host_module::MemoryLayerName>,
+    region: Option<virtax_host_module::RegionName>,
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        if let Some(region) = &self.region {
+            let _ = self.control.remove(region);
+        }
+        for layer in &self.layers {
+            let _ = self.control.forget(layer);
+        }
+        let _ = std::fs::remove_file(&self.file);
+    }
+}

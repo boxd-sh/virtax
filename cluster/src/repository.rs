@@ -151,6 +151,12 @@ fn applied(
 }
 
 impl Repository {
+    /// The node's shared state, for the tests that reach its machine.
+    #[cfg(test)]
+    pub(crate) fn shared(&self) -> Option<&Arc<Shared>> {
+        self.shared.as_ref()
+    }
+
     pub(crate) fn new(shared: Option<Arc<Shared>>, node: &str) -> Self {
         Self {
             shared,

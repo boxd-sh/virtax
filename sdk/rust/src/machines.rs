@@ -479,6 +479,11 @@ impl MachineHandle {
 
     /// Takes a point of a running, paused or hibernated machine: its memory and every disk at one instant, which
     /// machines can then be made from.
+    ///
+    /// That instant is the one at which the machine's worker marks it, a moment after the call and before the point is
+    /// ready: everything the machine had done before the call is in the point, nothing it does once the point is ready
+    /// is, and what it does in the moment between may be in it or not. A caller who must know what a point holds keeps
+    /// the machine from changing until the point is ready: [`Capture::wait`].
     pub fn capture(&self) -> Capture {
         Capture {
             client: self.client.clone(),

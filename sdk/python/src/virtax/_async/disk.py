@@ -175,7 +175,13 @@ class AsyncDisks:
         timeout: timedelta | None = None,
     ) -> Disk:
         """A copy of DISK, which shares what the disk holds and writes to a layer of its own; it answers at once with
-        a copy that is not ready yet."""
+        a copy that is not ready yet.
+
+        For a disk that a running machine has open, the copy's instant is the one at which that machine's worker marks
+        the disk, a moment after the call and before the copy is ready: everything the machine had written before the
+        call is in the copy, nothing it writes once the copy is ready is, and what it writes in the moment between may
+        be in it or not. A caller who must know what a copy holds keeps the machine from writing to the disk until the
+        copy is ready: `wait=True`, or client.disk.ready."""
         return await self._copy(disk, name=name, labels=labels, tags=tags, wait=wait, bound=Bound.waited(timeout, wait))
 
     async def _copy(
