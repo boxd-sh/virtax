@@ -6637,95 +6637,13 @@ fn a_place_taken_ahead_past_a_frozen_layer_s_end_is_given_back() {
     let _ = engine.stop();
 }
 
-/// A place taken ahead at a pool that lends nothing, past what the log
-/// reaches, when the layer goes quiet: given back, and not taken again until
-/// the log grows. Written on through that segment again, the segment is
-/// given back as any of its log is once a checkpoint passes it: the places
-/// the layer holds stay bounded.
-#[test]
-fn a_place_taken_ahead_by_a_layer_that_goes_quiet_is_given_back() {
-    let segment = virtax_storage::engine::SEGMENT;
-    let place = Place::new(64 * segment, segment, virtax_storage::engine::CHUNK);
-    keeps_nothing(&place);
-    let size = 16 * segment;
-    let (engine, disk, done, stop, writer) = written_over(&place, size, 47);
-    let name = LayerName::from("v-0");
-    let past = |engine: &Engine| -> Vec<u32> {
-        let end = stats(engine, "v-0").end;
-        engine
-            .log_places(&name)
-            .into_iter()
-            .map(|(ordinal, _, _)| ordinal)
-            .filter(|ordinal| u64::from(*ordinal) * segment >= end)
-            .collect()
-    };
-    let since = Instant::now();
-    while past(&engine).is_empty() {
-        assert!(
-            since.elapsed() < Duration::from_secs(60),
-            "a place taken ahead past the log's end"
-        );
-        thread::sleep(Duration::from_millis(1));
-    }
-    stop.store(true, Ordering::Release);
-    let model = writer.join().expect("the writer");
-    assert!(done.load(Ordering::Acquire) > 0);
-    let ahead = past(&engine);
-    // Quiet: what it took ahead goes back.
-    let since = Instant::now();
-    while !past(&engine).is_empty() {
-        assert!(
-            since.elapsed() < Duration::from_secs(60),
-            "the place taken ahead is given back once the layer is quiet: {:?}",
-            past(&engine)
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
-    thread::sleep(Duration::from_secs(1));
-    assert!(past(&engine).is_empty(), "and not taken again while quiet");
-    model.check(&disk);
-    // Written on through the segment given back, and on until checkpoints
-    // pass it: given back as any segment of the log is.
-    let given = *ahead.iter().max().expect("a place taken ahead");
-    let piece = pattern(48, MIB as usize);
-    let (mut at, since) = (0u64, Instant::now());
-    let mut most = 0usize;
-    loop {
-        disk.write((at * MIB) % size, &piece).expect("a write on");
-        at += 1;
-        let places = engine.log_places(&name);
-        most = most.max(places.len());
-        let end = stats(&engine, "v-0").end;
-        let passed = end >= (u64::from(given) + 4) * segment;
-        if passed && !places.iter().any(|(ordinal, _, _)| *ordinal == given) {
-            break;
-        }
-        assert!(
-            since.elapsed() < Duration::from_secs(120),
-            "segment {given}, given back quiet and written again, is given back once checkpoints pass it: {:?}",
-            places
-                .iter()
-                .map(|(ordinal, _, _)| *ordinal)
-                .collect::<Vec<_>>()
-        );
-    }
-    assert!(
-        most as u64 <= size / segment + 8,
-        "the places the layer holds stay bounded: at most {most}"
-    );
-    disk.flush().expect("a flush");
-    let mut back = vec![0u8; MIB as usize];
-    disk.read(((at - 1) * MIB) % size, &mut back)
-        .expect("a read");
-    assert!(back == piece, "it reads as written");
-    drop(disk);
-    let _ = engine.stop();
-}
-
 /// A place taken ahead at a pool that lends nothing, with nothing written
-/// into it, when the storage server stops: started again, the layer holds
-/// it (its header is the layer's) or gives it back, and the record holds no
-/// place for the layer that the layer does not.
+/// into it, when the storage server stops: started again, the layer takes
+/// it by its header as a segment of its log and carries on past it, and its
+/// checkpoints give it back as any segment passed; the record holds no place
+/// for the layer that the layer does not. Frozen then, the place is the
+/// frozen layer's own (kept, or granted to it again after it went back) or
+/// given back: nothing held for no one, nothing freed twice.
 #[test]
 fn a_place_taken_ahead_and_never_written_is_not_held_for_good_after_a_restart() {
     let segment = virtax_storage::engine::SEGMENT;
@@ -6751,6 +6669,15 @@ fn a_place_taken_ahead_and_never_written_is_not_held_for_good_after_a_restart() 
     stop.store(true, Ordering::Release);
     let model = writer.join().expect("the writer");
     assert!(done.load(Ordering::Acquire) > 0);
+    let layer = LayerName::from("v-0");
+    let end = stats(&engine, "v-0").end;
+    let ahead: Vec<(PoolName, u64)> = engine
+        .log_places(&layer)
+        .into_iter()
+        .filter(|(ordinal, _, _)| u64::from(*ordinal) * segment >= end)
+        .map(|(_, pool, at)| (pool, at))
+        .collect();
+    assert!(!ahead.is_empty(), "a place past the log's end at the stop");
     drop(disk);
     let _ = engine.stop();
     drop(engine);
@@ -6784,6 +6711,57 @@ fn a_place_taken_ahead_and_never_written_is_not_held_for_good_after_a_restart() 
         );
         thread::sleep(Duration::from_millis(20));
     }
+    let held: Vec<(PoolName, u64)> = engine
+        .log_places(&layer)
+        .into_iter()
+        .map(|(_, pool, at)| (pool, at))
+        .collect();
+    // The reopened layer takes the place by its header as a segment of its
+    // log, and carries on past it (a live log opened again goes on at the
+    // next segment): it holds it, or its checkpoints have given it back, as
+    // any segment the log has passed, once.
+    let given_once = |at: &(PoolName, u64)| {
+        place
+            .record
+            .told()
+            .iter()
+            .filter(|told| matches!(told, Told::GivenBack { layer: AnyLayer::Disk(of), segments } if *of == layer && segments.contains(at)))
+            .count()
+    };
+    for at in &ahead {
+        assert!(
+            held.contains(at) || given_once(at) == 1,
+            "the reopened layer holds the place taken ahead, {at:?}, or gave it back once: {held:?}, given {}",
+            given_once(at)
+        );
+    }
+    // Frozen: each such place is the frozen layer's own, or given back once.
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("a freeze");
+    settle(&engine);
+    model.check(&disk);
+    let told = place.record.told();
+    let state = place.record.state.lock().expect("record");
+    for at in &ahead {
+        let given = told
+            .iter()
+            .filter(|told| matches!(told, Told::GivenBack { layer: AnyLayer::Disk(of), segments } if *of == layer && segments.contains(at)))
+            .count();
+        let usage = state
+            .segments
+            .iter()
+            .find(|segment| (segment.on.clone(), segment.at) == *at)
+            .map(|segment| segment.usage.clone());
+        let own = matches!(&usage, Some(Use::Sealed { layer: of } | Use::Held { layer: of, .. }) if *of == name);
+        // Given back at most once; and the frozen layer's own (kept, or
+        // granted to it again after it went back) or given back.
+        assert!(
+            given <= 1 && (own || given == 1),
+            "the place {at:?} is the frozen layer's own ({own}, {usage:?}) or given back, never twice ({given} times)"
+        );
+    }
+    drop(state);
     drop(disk);
     let _ = engine.stop();
 }

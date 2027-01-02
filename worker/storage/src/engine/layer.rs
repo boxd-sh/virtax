@@ -115,10 +115,6 @@ pub struct Layer {
     cleaner_begun_while_short: std::sync::atomic::AtomicU64,
     /// The segment whose place was last asked ahead and refused, and when.
     ahead_refused: Mutex<Option<(u32, Instant)>>,
-    /// The log's end when the layer, gone quiet at a pool that lends
-    /// nothing, gave back the place it took ahead: none is taken ahead again
-    /// until the log grows past it. u64::MAX while none was.
-    ahead_given_at: std::sync::atomic::AtomicU64,
     /// Whether the pool can lend this layer a place (see `pool_lends`).
     pub(super) pool_lends: std::sync::atomic::AtomicBool,
     /// The bytes the cleaner has copied, since the layer was opened here.
@@ -844,7 +840,6 @@ impl Layer {
             guest_begun_while_short: std::sync::atomic::AtomicU64::new(0),
             cleaner_begun_while_short: std::sync::atomic::AtomicU64::new(0),
             ahead_refused: Mutex::new(None),
-            ahead_given_at: std::sync::atomic::AtomicU64::new(u64::MAX),
             pool_lends: std::sync::atomic::AtomicBool::new(true),
             copied: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "testing")]
@@ -4142,10 +4137,6 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
     }
     let mut told_at = Instant::now();
     let mut rooms_seen = shared.rooms_back();
-    // Where the log stood, and since when, while the push is quiet at a pool
-    // that lends nothing: what it took ahead goes back once it stood so for
-    // AHEAD_KEPT_QUIET.
-    let mut quiet_at: Option<(u64, Instant)> = None;
     let mut wait = Duration::from_millis(50);
     loop {
         let mut crossed = false;
@@ -4291,44 +4282,6 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 if !log.quiet {
                     log.quiet = true;
                     layer.changed.notify_all();
-                }
-                // Quiet at a pool that lends nothing, the log standing still
-                // for AHEAD_KEPT_QUIET: the place it took ahead goes back,
-                // taken under the log so that no write begins into it
-                // meanwhile; a write after waits for its place as any write
-                // there does. None while a write waits.
-                let mut idle = idle;
-                if !layer.pool_lends()
-                    && log.phase == Phase::Live
-                    && !log.dropped
-                    && layer.oldest_wait() == 0
-                    && layer
-                        .ahead_given_at
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        != log.end
-                {
-                    match quiet_at {
-                        Some((end, since)) if end == log.end => {
-                            if since.elapsed() >= AHEAD_KEPT_QUIET {
-                                let segments = taken_back_past(layer, end, Marked::Unmarked);
-                                layer
-                                    .ahead_given_at
-                                    .store(end, std::sync::atomic::Ordering::Release);
-                                if !segments.is_empty() {
-                                    drop(log);
-                                    tell_given_back_past(shared, layer, segments);
-                                    log = layer.log();
-                                    continue;
-                                }
-                            } else {
-                                idle = idle.min(AHEAD_KEPT_QUIET);
-                            }
-                        }
-                        _ => {
-                            quiet_at = Some((log.end, Instant::now()));
-                            idle = idle.min(AHEAD_KEPT_QUIET);
-                        }
-                    }
                 }
                 log = match layer.changed.wait_timeout(log, idle) {
                     Ok((log, _)) => log,
@@ -5074,11 +5027,15 @@ fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
             continue;
         }
         match layer.store.give_back(ordinal) {
-            Ok(place) => {
+            // Marked given back only when a place was: a segment with none
+            // (or whose file could not be looked at) placed again later is
+            // given back as any is.
+            Ok(Some(place)) => {
                 layer.given_back().insert(ordinal);
                 given.push(ordinal);
-                segments.extend(place.map(|place| ((place.name, place.at), ordinal)));
+                segments.push(((place.name, place.at), ordinal));
             }
+            Ok(None) => {}
             Err(error) => {
                 tracing::warn!(layer = %layer.name, ordinal, %error, "a segment of the log was not given back");
             }
@@ -5125,58 +5082,32 @@ fn repaid(layer: &Layer, given: usize) {
 
 /// The places a layer made whole holds past its log's end, taken ahead for
 /// a segment it never began (see [`place_ahead`]): given back before its
-/// whole map is written, so that no place of it is named its own that holds
-/// nothing of it, nor held for as long as it lives. A freeze and a drop come
-/// here, as every layer made whole does.
+/// whole map is written, marked, so that no place of it is named its own
+/// that holds nothing of it, nor held for as long as it lives. A freeze and
+/// a drop come here, as every layer made whole does; a live layer gives back
+/// none (see [`place_ahead`] for why).
 fn give_back_past_end(shared: &Shared, layer: &Layer) {
-    let end = layer.log().end;
-    let segments = taken_back_past(layer, end, Marked::GivenBack);
-    tell_given_back_past(shared, layer, segments);
-}
-
-/// Whether a place taken back past the log's end is marked given back, as
-/// the checkpoints' give-backs mark theirs so that none is given back twice.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Marked {
-    /// A layer made whole, which writes no more.
-    GivenBack,
-    /// A live layer gone quiet, which may write on into the same segment:
-    /// placed again then, it is given back as any segment of its log is, once
-    /// a checkpoint passes it. Its store forgets the place and deletes the
-    /// file, so no give-back finds it meanwhile.
-    Unmarked,
-}
-
-/// Takes back, from the layer's store, the places of segments of its log
-/// that begin at or past `end`: the caller holds the log, or the log writes
-/// no more, so that no write begins into one meanwhile.
-fn taken_back_past(layer: &Layer, end: u64, marked: Marked) -> Vec<((PoolName, u64), u32)> {
-    let reached = end.div_ceil(layer.store.segment_size());
+    let reached = layer.log().end.div_ceil(layer.store.segment_size());
     let mut segments = Vec::new();
     for ordinal in layer.store.placed() {
         if u64::from(ordinal) < reached {
             continue;
         }
         match layer.store.give_back(ordinal) {
-            Ok(place) => {
-                if marked == Marked::GivenBack {
-                    layer.given_back().insert(ordinal);
-                }
-                segments.extend(place.map(|place| ((place.name, place.at), ordinal)));
+            Ok(Some(place)) => {
+                layer.given_back().insert(ordinal);
+                segments.push(((place.name, place.at), ordinal));
             }
+            Ok(None) => {}
             Err(error) => {
                 tracing::warn!(layer = %layer.name, ordinal, %error, "a place taken ahead past the log's end was not given back");
             }
         }
     }
-    segments
-}
-
-fn tell_given_back_past(shared: &Shared, layer: &Layer, segments: Vec<((PoolName, u64), u32)>) {
     if segments.is_empty() {
         return;
     }
-    tracing::info!(layer = %layer.name, segments = segments.len(), "a layer gives back the places it took ahead past its log's end");
+    tracing::info!(layer = %layer.name, segments = segments.len(), "a layer made whole gives back the places it took ahead past its log's end");
     layer.trace(|| {
         format!(
             "{} place(s) taken ahead past the end given back",
@@ -5213,10 +5144,11 @@ fn give_back_unreached(shared: &Shared, layer: &Layer) {
             continue;
         }
         match layer.store.give_back(ordinal) {
-            Ok(place) => {
+            Ok(Some(place)) => {
                 layer.given_back().insert(ordinal);
-                segments.extend(place.map(|place| ((place.name, place.at), ordinal)));
+                segments.push(((place.name, place.at), ordinal));
             }
+            Ok(None) => {}
             Err(error) => {
                 tracing::warn!(layer = %layer.name, ordinal, %error, "a segment of the log was not given back");
             }
@@ -5861,6 +5793,16 @@ fn room_for_waiting(shared: &Shared, layer: &Arc<Layer>) {
 /// short pool nothing is taken ahead: the room is a waiting write's, asked
 /// for as it waits (`room_for_waiting`). A refusal is asked again no sooner
 /// than a second later.
+///
+/// What it costs: at a pool that lends nothing, a live layer holds at most
+/// one segment more than it has written, for as long as it is live (a
+/// segment is 64 MiB: 1,000 live disks there hold 62.5 GiB ahead). It goes
+/// back only once the layer is made whole, at its freeze or its drop
+/// (`give_back_past_end`). A live layer gives back no place it may write:
+/// a give-back of a quiet layer's place, told before a restart and applied
+/// by the record after it, could free a place the reopened layer holds by
+/// its header and writes on into (a live log opened again carries on at the
+/// segment after the one it ended in, the one taken ahead).
 fn place_ahead(shared: &Shared, layer: &Arc<Layer>) {
     if layer.pool_lends() || layer.is_short() {
         return;
@@ -5868,13 +5810,6 @@ fn place_ahead(shared: &Shared, layer: &Arc<Layer>) {
     let ordinal = {
         let log = layer.log();
         if log.phase != Phase::Live || log.released || log.dropped {
-            return;
-        }
-        if layer
-            .ahead_given_at
-            .load(std::sync::atomic::Ordering::Acquire)
-            == log.end
-        {
             return;
         }
         let segment = layer.store.segment_size();
@@ -5918,13 +5853,6 @@ fn place_ahead(shared: &Shared, layer: &Arc<Layer>) {
     layer.trace(|| format!("the place of segment {ordinal} is taken ahead"));
     layer.changed.notify_all();
 }
-
-/// How long the log of a layer at a pool that lends nothing stands still,
-/// its push quiet, before the place it took ahead goes back: ten seconds, so
-/// that a disk that writes a little every few seconds takes and gives back
-/// no place between its writes; a quiet layer holds one segment more than
-/// it writes for that long at most.
-const AHEAD_KEPT_QUIET: Duration = Duration::from_secs(10);
 
 /// Counts a push thread of the layer ended, whatever way it returns.
 struct PushEnded<'a>(&'a Layer);
