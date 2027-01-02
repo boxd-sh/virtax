@@ -1360,6 +1360,10 @@ struct StartsOf {
     old: std::sync::atomic::AtomicBool,
     /// A vmm built ahead refuses the state it is given as one of a machine
     /// built otherwise.
+    /// Every vmm built ahead refuses the machine as one whose processors
+    /// were shown this, which this host's cannot show (CannotShow), as the
+    /// vmm's own compare at the prepare does.
+    cannot_show_ahead: Mutex<Option<Vec<String>>>,
     unfit: std::sync::atomic::AtomicBool,
     gate: overtaken::Gate,
     /// How many of the next calls asking a vmm that holds a machine what it
@@ -1627,6 +1631,18 @@ impl Vmm for FakeVmm {
     ) -> Result<Response<vmm::Busy>, Status> {
         if self.6.old.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(Status::unimplemented("this vmm builds no machine ahead"));
+        }
+        let lacks = self.6.cannot_show_ahead.lock().unwrap().clone();
+        if let Some(lacks) = lacks {
+            return Err(virtax_program::failure(
+                tonic::Code::Unavailable,
+                format!(
+                    "this host's processors lack what the machine's processors show it: {}",
+                    lacks.join(", ")
+                ),
+                "virtax.vmm.CannotShow",
+                &vmm::CannotShow { lacks },
+            ));
         }
         let request = request.into_inner();
         {

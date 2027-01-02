@@ -710,6 +710,12 @@ fn stalled(status: &tonic::Status) -> bool {
     false
 }
 
+/// The other worker refused a round as of a machine it can never run, in its
+/// words: the move is called off before the machine is held still.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NeverThere(pub String);
+
 /// Sends one round: `units` read out of `memory` and taken in turn by
 /// [`STREAMS`] calls of `peer.pages`; the round is held when every call has
 /// answered. The first chunk of each call names the machine and the round,
@@ -780,6 +786,9 @@ pub async fn send_round(
                         "a call of a round is answered"
                     );
                     Ok(())
+                }
+                Err(status) if let Some(why) = crate::work::cannot_run_there(&status) => {
+                    Err(anyhow::Error::new(NeverThere(why)))
                 }
                 Err(status) if stalled(&status) => Err(anyhow::Error::new(Stalled(format!(
                     "call {call} stalled on the other worker or its connection: {}",

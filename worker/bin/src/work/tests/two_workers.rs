@@ -1773,6 +1773,120 @@ async fn a_move_undone_is_followed_at_once_by_a_move_to_the_same_worker_that_is_
     bench.down().await;
 }
 
+/// How many times the vmm of `processes` holding `machine` was ordered to
+/// pause it: held still.
+fn pauses_of(processes: &FakeProcesses, machine: &str) -> usize {
+    processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .filter_map(|(_, vmm)| {
+            let held = vmm.0.lock().unwrap();
+            held.holding
+                .as_ref()
+                .filter(|(holding, _)| holding.id == machine)
+                .map(|_| held.pauses)
+        })
+        .sum()
+}
+
+/// The machine as the record has it once a move of it is called off, with
+/// what was said of that: one called off at another time than `after`.
+async fn called_off_after(
+    bench: &Bench,
+    machine: &str,
+    after: Option<prost_types::Timestamp>,
+) -> Result<(cluster::Placed, cluster::LastCalledOff), tokio::time::error::Elapsed> {
+    bench
+        .patient(async {
+            loop {
+                if let Some(placed) = bench.placed(machine)
+                    && placed.moving.is_none()
+                    && let Some(off) = placed.called_off.clone()
+                    && off.at != after
+                {
+                    return (placed, off);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+}
+
+/// A running machine moved toward a worker whose vmm, built ahead, refuses
+/// it as one that worker can never run (its processors cannot show what the
+/// machine's were shown), a finer compare than the worker's own at the
+/// expect: the move is called off before the machine is held still, in the
+/// words of the worker it was to go to, and the machine runs on where it is.
+/// A move to that worker again is called off at once, in that run of it.
+/// Before, the move switched through a point and the machine ended stopped
+/// there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_toward_a_worker_whose_vmm_refuses_the_machine_ahead_is_called_off_before_it_is_held()
+ {
+    const LACKS: &str = "leaf 0x7.0 Ecx 0x40 (bit 6)";
+    let bench = Bench::up(8, None).await;
+    let moved = String::from("mch-never");
+    bench.machine(&moved, "worker-0").await;
+    *bench.sides[1]
+        .processes
+        .starts
+        .cannot_show_ahead
+        .lock()
+        .unwrap() = Some(vec![String::from(LACKS)]);
+    let paused = pauses_of(&bench.sides[0].processes, &moved);
+    if let Err(why) = bench.move_to(&moved, "worker-1", Hold::Generous).await {
+        bench.fail(&format!("the move is refused: {why}"));
+    }
+    let Ok((placed, off)) = called_off_after(&bench, &moved, None).await else {
+        bench.fail(&format!(
+            "the move is not called off: {:?}",
+            bench.placed(&moved)
+        ));
+    };
+    assert_eq!(
+        off.why,
+        format!(
+            "worker-1 can never run the machine: its processors lack what the machine's processors were shown: {LACKS}"
+        )
+    );
+    assert_eq!(
+        (placed.on.as_deref(), placed.phase(), placed.wanted()),
+        (
+            Some("worker-0"),
+            model::Phase::Running,
+            model::Phase::Running
+        ),
+        "it runs on where it is"
+    );
+    assert_eq!(
+        pauses_of(&bench.sides[0].processes, &moved),
+        paused,
+        "never held still for the move"
+    );
+    assert!(runs_it(&bench.sides[0].processes, &moved));
+    let first = off.at;
+    if let Err(why) = bench.move_to(&moved, "worker-1", Hold::Generous).await {
+        bench.fail(&format!("the second move is refused: {why}"));
+    }
+    let Ok((_, again)) = called_off_after(&bench, &moved, first).await else {
+        bench.fail(&format!(
+            "the second move is not called off: {:?}",
+            bench.placed(&moved)
+        ));
+    };
+    assert!(
+        again.why.starts_with(
+            "worker-1 can never run the machine, as it said before in this run of it: "
+        ),
+        "{}",
+        again.why
+    );
+    assert_eq!(pauses_of(&bench.sides[0].processes, &moved), paused);
+    bench.down().await;
+}
+
 /// Whether a stand-in vmm of `processes` runs `machine`.
 fn runs_it(processes: &FakeProcesses, machine: &str) -> bool {
     processes.running.lock().unwrap().values().any(|(_, vmm)| {
