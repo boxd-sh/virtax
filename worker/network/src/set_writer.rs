@@ -28,7 +28,7 @@ pub(crate) enum Stage {
 }
 
 #[cfg(test)]
-type Hook = std::sync::Arc<dyn Fn(Stage, &BTreeSet<Ipv4Addr>) + Send + Sync>;
+pub(crate) type Hook = std::sync::Arc<dyn Fn(Stage, &BTreeSet<Ipv4Addr>) + Send + Sync>;
 
 #[derive(Default)]
 pub struct OutsideSetWriter {
@@ -81,7 +81,10 @@ impl OutsideSetWriter {
                 Ok(writing) => break writing,
                 Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) if began.elapsed() >= STOP_WAITS => {
-                    if let Some(pid) = *held(&self.running) {
+                    // Held across the kill, so that the write cannot wait for
+                    // its nft (and its pid be given to another) meanwhile.
+                    let running = held(&self.running);
+                    if let Some(pid) = *running {
                         tracing::warn!(
                             pid,
                             waited_ms = STOP_WAITS.as_millis(),
@@ -93,6 +96,7 @@ impl OutsideSetWriter {
                             libc::kill(i32::try_from(pid).unwrap_or(i32::MAX), libc::SIGKILL)
                         };
                     }
+                    drop(running);
                     break held(&self.writing);
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {

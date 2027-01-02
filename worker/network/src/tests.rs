@@ -8208,9 +8208,7 @@ fn two_writes_of_the_set_never_leave_an_older_set_last() {
         let (older_at_nft, older_go, newer_at_record, newer_go) =
             (barrier(), barrier(), barrier(), barrier());
         let newer_reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let hook: std::sync::Arc<
-            dyn Fn(crate::set_writer::Stage, &BTreeSet<Ipv4Addr>) + Send + Sync,
-        > = {
+        let hook: crate::set_writer::Hook = {
             let (older_at_nft, older_go) = (older_at_nft.clone(), older_go.clone());
             let (newer_at_record, newer_go) = (newer_at_record.clone(), newer_go.clone());
             let reached = newer_reached.clone();
