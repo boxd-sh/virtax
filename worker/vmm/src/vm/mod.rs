@@ -88,7 +88,11 @@ impl Drop for SaidAgain {
 
 /// For the vmm's tests: the boot of this number in this vmm
 /// (VIRTAX_VMM_TEST_FAIL_BOOT, counted from 1) fails in its finish once its
-/// devices are made, as a start that cannot be had does.
+/// devices are made, as a start that cannot be had does. Only in a build of
+/// the vmm's own tests (its `testing` feature): never in one that runs
+/// machines, where a stray word in a worker's environment would fail every
+/// spare's boot of that number.
+#[cfg(feature = "testing")]
 fn planted_failure(how: How) -> anyhow::Result<()> {
     static BOOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if how != How::Booted {
@@ -1639,7 +1643,13 @@ impl Built {
             presence_written,
         } = self;
         // After every local taken out of the machine: dropped before them
-        // on every return, made or failed.
+        // on every return, made or failed. What would break it, silently: a
+        // device moved into a local declared below this one before a later
+        // `?` would be dropped before the guard, said at debug while the flag
+        // is still true. Below it today: `refills`, `still`, `refill` and
+        // `processors`, none of which holds a net or a block; the helper
+        // threads' clones of the root and the maker outlive this function,
+        // and let go once the guard has stored false.
         let _said = SaidAgain(maker.quiet.clone());
         giver.seal()?;
         if !presence_written {
@@ -1706,6 +1716,7 @@ impl Built {
             )
             .context("cannot tell the machine it was carried on")?;
         }
+        #[cfg(feature = "testing")]
         planted_failure(how)?;
         let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
         steps.mark("started");
@@ -1932,7 +1943,12 @@ impl Vm {
                     .maker
                     .quiet
                     .store(quiet, std::sync::atomic::Ordering::Relaxed);
-                // After `built`, so dropped before it on any `?` here.
+                // After `built`, so dropped before it on any `?` here. What
+                // would break it, silently: a device moved out of `built` into
+                // a local declared below this one before a later `?` would be
+                // dropped before the guard, said at debug while the flag is
+                // still true. Below it today: `entry` alone, which holds no
+                // device.
                 let _said = SaidAgain(built.maker.quiet.clone());
                 comeback::booted(&built.guest)?;
                 let entry = arch::boot(
