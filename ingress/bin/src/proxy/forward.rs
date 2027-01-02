@@ -288,10 +288,25 @@ impl Forwarding {
         parts.uri = upstream(&at, &parts.uri);
         parts.version = Version::HTTP_11;
         let mut request = Request::from_parts(parts, body);
-        let connected = hyper_util::client::legacy::connect::capture_connection(&mut request);
+        // A request for the connection's own name is held to by the
+        // connector's race alone, which watches that name's host and the
+        // address dialed; one for another name under the host's wildcard is
+        // held to that name too until it has its connection.
+        let another = match (&self.to, &held, &sent) {
+            (
+                Upstream::Machine { .. },
+                Some(Watch::Host(holding, holds)),
+                Sent::Machine(Some(asking)),
+            ) if asking.name != self.name => Some((
+                hyper_util::client::legacy::connect::capture_connection(&mut request),
+                holding,
+                holds,
+            )),
+            _ => None,
+        };
         let asking = self.client.request(request);
-        let answered = match (&self.to, &held) {
-            (Upstream::Machine { .. }, Some(Watch::Host(holding, holds))) => {
+        let answered = match another {
+            Some((connected, holding, holds)) => {
                 match until_connected(asking, connected, holding, holds).await {
                     Ok(answered) => answered,
                     Err(lost) => {
@@ -300,7 +315,7 @@ impl Forwarding {
                     }
                 }
             }
-            (Upstream::Machine { .. } | Upstream::Console(..), _) => asking.await,
+            None => asking.await,
         };
         let mut response = match answered {
             Ok(response) => response,
