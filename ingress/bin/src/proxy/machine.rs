@@ -126,7 +126,29 @@ pub async fn dial_from_within(
     preface: Preface,
     patience: Duration,
 ) -> Result<TcpStream, Unanswered> {
+    dial_checked_from_within(at, from, preface, patience, || Ok(())).await
+}
+
+/// As [`dial`], `check` asked between the connect and its first byte: a
+/// connection it refuses is closed empty, with no word of the caller, not
+/// even the PROXY header.
+pub async fn dial_checked(
+    at: impl ToSocketAddrs,
+    preface: Preface,
+    check: impl FnOnce() -> Result<(), Unanswered>,
+) -> Result<TcpStream, Unanswered> {
+    dial_checked_from_within(at, None, preface, PATIENCE, check).await
+}
+
+async fn dial_checked_from_within(
+    at: impl ToSocketAddrs,
+    from: Option<std::net::IpAddr>,
+    preface: Preface,
+    patience: Duration,
+    check: impl FnOnce() -> Result<(), Unanswered>,
+) -> Result<TcpStream, Unanswered> {
     let mut stream = connect(at, from, patience).await?;
+    check()?;
     stream.set_nodelay(true).map_err(Unanswered::Refused)?;
     if let Preface::Proxy(ends) = preface {
         stream

@@ -63,7 +63,9 @@ async fn an_http_hosts_request_whose_host_is_removed_while_its_machine_wakes_is_
 /// of the test's own to it is seen still waiting for its answer a while after
 /// it began, and is then given up. The ones queued are kept with it. None on
 /// a host that resets a connection to a full queue, as one with
-/// `tcp_abort_on_overflow` does: there is nothing to wait on there.
+/// `tcp_abort_on_overflow` does: there is nothing to wait on there. A test
+/// then says "cannot fill the queue here" and passes without having run, so
+/// a runner whose host resets a full queue never runs it.
 async fn full() -> Option<(std::net::TcpListener, Vec<std::net::TcpStream>)> {
     use nix::sys::socket::{Backlog, listen};
     if std::fs::read_to_string("/proc/sys/net/ipv4/tcp_abort_on_overflow")
@@ -284,5 +286,185 @@ async fn a_request_for_a_wildcards_other_name_given_to_another_host_while_its_ma
             },
         )
         .await,
+    );
+}
+
+/// The ends of a caller's connection, named to a machine in a PROXY header.
+fn ends() -> crate::proxy::preface::Ends {
+    crate::proxy::preface::Ends {
+        caller: std::net::SocketAddr::new(CALLER, 40000),
+        local: "192.0.2.1:443".parse().expect("the node's end"),
+    }
+}
+
+/// A connector for the connection of `host`'s name, as the view `learned`
+/// has it, that opens with a PROXY header.
+fn connector(learned: &crate::state::Learned, host: &crate::state::Host) -> Connector {
+    Connector {
+        preface: Preface::Proxy(ends()),
+        controls: None,
+        standing: Some(Standing::new(
+            learned.clone(),
+            while_waking::name(),
+            CALLER,
+            host,
+        )),
+        learned: learned.clone(),
+    }
+}
+
+/// What reaches `listener` for 3 s from anything but `fillers`: the bytes,
+/// and how many connections brought them.
+fn heard_by(
+    listener: std::net::TcpListener,
+    fillers: Vec<std::net::SocketAddr>,
+) -> tokio::task::JoinHandle<(usize, Vec<u8>)> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        listener
+            .set_nonblocking(true)
+            .expect("a listener that does not wait");
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        let mut taken = Vec::new();
+        let mut heard = Vec::new();
+        while std::time::Instant::now() < until {
+            if let Ok((one, from)) = listener.accept()
+                && !fillers.contains(&from)
+            {
+                one.set_read_timeout(Some(Duration::from_millis(50)))
+                    .expect("a read that ends");
+                taken.push(one);
+            }
+            for one in &mut taken {
+                let mut chunk = [0; 512];
+                if let Ok(read) = one.read(&mut chunk) {
+                    heard.extend_from_slice(&chunk[..read]);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (taken.len(), heard)
+    })
+}
+
+/// Every connect a caller connection makes to its host's machine, not only a
+/// request's first (one a request is sent again over after a kept connection
+/// was closed under it, one made in the background), is given up once the
+/// host points elsewhere while it waits: nothing of the caller reaches the old
+/// machine, not even the PROXY header.
+///
+/// This and the test after it stand in for a request sent again end to end:
+/// hyper-util sends a request again only when its pool has not yet seen a
+/// kept connection closed under a request it gave it, a race inside hyper
+/// that no test can force from outside. What is sent again goes through this
+/// connector, and these drive it as a retry would.
+#[tokio::test]
+async fn a_connect_to_the_machine_is_given_up_once_its_host_points_elsewhere() {
+    use tower::Service as _;
+    let Some((slow, queued)) = full().await else {
+        eprintln!("cannot fill the queue here: this host resets a connection to a full queue");
+        return;
+    };
+    let port = slow.local_addr().expect("its address").port();
+    let other = Counted::new().await;
+    let (tell, learned) = tokio::sync::watch::channel(while_waking::view(
+        vec![http("hst_one", while_waking::NAME, port)],
+        Phase::Running,
+    ));
+    let host = learned
+        .borrow()
+        .host_for(&while_waking::name())
+        .cloned()
+        .expect("the host");
+    let mut connector = connector(&learned, &host);
+    let dialed = tokio::spawn(
+        connector.call(
+            format!("http://127.0.0.1:{port}/")
+                .parse()
+                .expect("the machine's address"),
+        ),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !dialing(port) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the machine is dialed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tell.send_replace(while_waking::view(
+        vec![http("hst_one", while_waking::NAME, other.at.port())],
+        Phase::Running,
+    ));
+    let fillers: Vec<_> = queued
+        .iter()
+        .map(|one| one.local_addr().expect("a filler's address"))
+        .collect();
+    drop(queued);
+    let heard = heard_by(slow, fillers);
+    let given_up = tokio::time::timeout(Duration::from_secs(5), dialed)
+        .await
+        .expect("the connect ends")
+        .expect("its task");
+    assert!(
+        given_up.is_err(),
+        "the connect was given up: {:?}",
+        given_up.as_ref().map(|_| "connected")
+    );
+    let (_, heard) = heard.await.expect("the old machine listens");
+    assert!(
+        heard.is_empty(),
+        "nothing of the caller reached the old machine: {:?}",
+        String::from_utf8_lossy(&heard)
+    );
+}
+
+/// A request sent again over a new connection, after a kept one was closed
+/// under it, dials the address its check found: once the host points
+/// elsewhere, that dial is refused, though the host's own target is read
+/// afresh, and the old machine is sent nothing.
+#[tokio::test]
+async fn a_connect_to_where_its_host_no_longer_points_is_refused() {
+    use tower::Service as _;
+    let old = std::net::TcpListener::bind("127.0.0.1:0").expect("the old machine");
+    let port = old.local_addr().expect("its address").port();
+    let other = Counted::new().await;
+    let (tell, learned) = tokio::sync::watch::channel(while_waking::view(
+        vec![http("hst_one", while_waking::NAME, port)],
+        Phase::Running,
+    ));
+    let host = learned
+        .borrow()
+        .host_for(&while_waking::name())
+        .cloned()
+        .expect("the host");
+    let mut connector = connector(&learned, &host);
+    tell.send_replace(while_waking::view(
+        vec![http("hst_one", while_waking::NAME, other.at.port())],
+        Phase::Running,
+    ));
+    let heard = heard_by(old, Vec::new());
+    let dialed = tokio::time::timeout(
+        Duration::from_secs(5),
+        connector.call(
+            format!("http://127.0.0.1:{port}/")
+                .parse()
+                .expect("the old machine's address"),
+        ),
+    )
+    .await
+    .expect("the connect ends");
+    assert!(
+        dialed.is_err(),
+        "the old address was dialed: {:?}",
+        dialed.as_ref().map(|_| "connected")
+    );
+    let (reached, heard) = heard.await.expect("the old machine listens");
+    assert_eq!(reached, 0, "no connection reached the old machine");
+    assert!(heard.is_empty(), "{:?}", String::from_utf8_lossy(&heard));
+    assert_eq!(
+        other.dialed().await,
+        0,
+        "the new machine was not dialed for it"
     );
 }

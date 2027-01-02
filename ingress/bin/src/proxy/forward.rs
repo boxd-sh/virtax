@@ -92,6 +92,15 @@ pub struct Forwarding {
 struct Connector {
     preface: Preface,
     controls: Option<Controls>,
+    /// For a machine's host: what each of its connects is raced against,
+    /// retried and background ones among them: the connection's host, and
+    /// the address dialed against where that host points. Not the name a
+    /// request asked for under the host's wildcard: the connector is given an
+    /// address alone, and connections are kept per address, not per name, so
+    /// a request's own name is held to by `until_connected` on its first
+    /// connect only, not on one it is sent again over.
+    standing: Option<Standing>,
+    learned: Learned,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,13 +118,18 @@ impl Forwarding {
         name: DnsName,
         admitted: super::bounds::Admitted,
     ) -> Self {
-        let controls = match &to {
-            Upstream::Machine { .. } => None,
-            Upstream::Console(controls, _) => Some(controls.clone()),
+        let (controls, standing) = match &to {
+            Upstream::Machine { standing, .. } => (None, Some(standing.clone())),
+            Upstream::Console(controls, _) => (Some(controls.clone()), None),
         };
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
-            .build(Connector { preface, controls });
+            .build(Connector {
+                preface,
+                controls,
+                standing,
+                learned: learned.clone(),
+            });
         Self {
             learned,
             to,
@@ -292,9 +306,14 @@ impl Forwarding {
             Ok(response) => response,
             Err(error) => {
                 tracing::debug!(error = ?anyhow::Error::from(error), %at, "a request was not answered");
-                return unanswered(match self.to {
-                    Upstream::Machine { .. } => Gone::Silent,
-                    Upstream::Console(..) => Gone::NoConsole,
+                return unanswered(match (&self.to, &held) {
+                    (Upstream::Machine { .. }, Some(Watch::Host(holding, holds)))
+                        if holding.still(holds).is_err() =>
+                    {
+                        Gone::Nowhere
+                    }
+                    (Upstream::Machine { .. }, _) => Gone::Silent,
+                    (Upstream::Console(..), _) => Gone::NoConsole,
                 });
             }
         };
@@ -441,6 +460,16 @@ where
     F: Future<Output = T>,
 {
     let mut asking = std::pin::pin!(asking);
+    // A kept connection is checked out in the request's first poll: once it
+    // has one, nothing more is watched.
+    if let Poll::Ready(answered) =
+        std::future::poll_fn(|context| Poll::Ready(asking.as_mut().poll(context))).await
+    {
+        return Ok(answered);
+    }
+    if connected.connection_metadata().is_some() {
+        return Ok(asking.await);
+    }
     let mut going = std::pin::pin!(holding.lost(holds.clone()));
     let lost = std::future::poll_fn(|context| match holding.still(holds) {
         Err(lost) => Poll::Ready(lost),
@@ -791,6 +820,8 @@ impl tower::Service<Uri> for Connector {
 
     fn call(&mut self, uri: Uri) -> Self::Future {
         let preface = self.preface;
+        let standing = self.standing.clone();
+        let learned = self.learned.clone();
         if let Some(controls) = self.controls.clone() {
             return Box::pin(
                 async move { controls.dial(control::CONSOLE).await.map(TokioIo::new) },
@@ -806,8 +837,46 @@ impl tower::Service<Uri> for Connector {
                         "no address to dial",
                     ))
                 })?;
-            machine::dial(at, preface).await.map(TokioIo::new)
+            let Some(standing) = standing else {
+                return machine::dial(at, preface).await.map(TokioIo::new);
+            };
+            aimed(&standing, &at)?;
+            // Every connect to a machine, a request's first, one it is sent
+            // again over and one made in the background alike, holds to where
+            // its host pointed when it began: it is given up, and closed empty
+            // if already made, once the host goes or points elsewhere.
+            let mut learned = learned;
+            learned.borrow_and_update();
+            let mut dialing = std::pin::pin!(machine::dial_checked(at.as_str(), preface, || {
+                aimed(&standing, &at)
+            }));
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = learned.changed() => {
+                        aimed(&standing, &at)?;
+                        if changed.is_err() {
+                            return dialing.await.map(TokioIo::new);
+                        }
+                    }
+                    dialed = &mut dialing => return dialed.map(TokioIo::new),
+                }
+            }
         })
+    }
+}
+
+/// Whether `at` is still where the connection's host sends its machine's
+/// connections, as the view has it now.
+fn aimed(standing: &Standing, at: &str) -> Result<(), Unanswered> {
+    let elsewhere = |why: String| Unanswered::Refused(io::Error::other(why));
+    let current = standing.now().map_err(|lost| elsewhere(lost.to_string()))?;
+    match machine::reach(current.view(), current.host().to.as_ref()) {
+        Ok(to) if to.to_string() == at => Ok(()),
+        Ok(to) => Err(elsewhere(format!(
+            "the host's machine is now at {to}, not {at}"
+        ))),
+        Err(unreachable) => Err(elsewhere(unreachable.to_string())),
     }
 }
 
