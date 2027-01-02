@@ -337,7 +337,22 @@ async fn dialed(
 ) -> Result<TcpStream, Refused> {
     let at = reached(wakes, learned, host, stream).await?;
     standing.still(holds)?;
-    Ok(machine::dial(at, preface).await?)
+    // Asked again once connected, before the PROXY header or any byte: a
+    // change learned meanwhile closes the connection empty.
+    let mut went = None;
+    let dialed = machine::dial_checked(at, preface, || {
+        standing.still(holds).map_err(|lost| {
+            went = Some(lost);
+            Unanswered::Refused(io::Error::other(
+                "the host went while its machine was dialed",
+            ))
+        })
+    })
+    .await;
+    match went {
+        Some(lost) => Err(Refused::Lost(lost)),
+        None => Ok(dialed?),
+    }
 }
 
 /// Where the host's machine is reached, unless the caller leaves while it is

@@ -92,6 +92,15 @@ pub struct Forwarding {
 struct Connector {
     preface: Preface,
     controls: Option<Controls>,
+    /// For a machine's host: what each of its connects is raced against,
+    /// retried and background ones among them: the connection's host, and
+    /// the address dialed against where that host points. Not the name a
+    /// request asked for under the host's wildcard: the connector is given an
+    /// address alone, and connections are kept per address, not per name, so
+    /// a request's own name is held to by `until_connected` on its first
+    /// connect only, not on one it is sent again over.
+    standing: Option<Standing>,
+    learned: Learned,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,13 +118,18 @@ impl Forwarding {
         name: DnsName,
         admitted: super::bounds::Admitted,
     ) -> Self {
-        let controls = match &to {
-            Upstream::Machine { .. } => None,
-            Upstream::Console(controls, _) => Some(controls.clone()),
+        let (controls, standing) = match &to {
+            Upstream::Machine { standing, .. } => (None, Some(standing.clone())),
+            Upstream::Console(controls, _) => (Some(controls.clone()), None),
         };
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
-            .build(Connector { preface, controls });
+            .build(Connector {
+                preface,
+                controls,
+                standing,
+                learned: learned.clone(),
+            });
         Self {
             learned,
             to,
@@ -273,13 +287,48 @@ impl Forwarding {
         }
         parts.uri = upstream(&at, &parts.uri);
         parts.version = Version::HTTP_11;
-        let mut response = match self.client.request(Request::from_parts(parts, body)).await {
+        let mut request = Request::from_parts(parts, body);
+        // A request for the connection's own name is held to by the
+        // connector's race alone, which watches that name's host and the
+        // address dialed; one for another name under the host's wildcard is
+        // held to that name too until it has its connection.
+        let another = match (&self.to, &held, &sent) {
+            (
+                Upstream::Machine { .. },
+                Some(Watch::Host(holding, holds)),
+                Sent::Machine(Some(asking)),
+            ) if asking.name != self.name => Some((
+                hyper_util::client::legacy::connect::capture_connection(&mut request),
+                holding,
+                holds,
+            )),
+            _ => None,
+        };
+        let asking = self.client.request(request);
+        let answered = match another {
+            Some((connected, holding, holds)) => {
+                match until_connected(asking, connected, holding, holds).await {
+                    Ok(answered) => answered,
+                    Err(lost) => {
+                        tracing::debug!(reason = %lost, %at, "a request's host went while its machine was dialed");
+                        return unanswered(Gone::Nowhere);
+                    }
+                }
+            }
+            None => asking.await,
+        };
+        let mut response = match answered {
             Ok(response) => response,
             Err(error) => {
                 tracing::debug!(error = ?anyhow::Error::from(error), %at, "a request was not answered");
-                return unanswered(match self.to {
-                    Upstream::Machine { .. } => Gone::Silent,
-                    Upstream::Console(..) => Gone::NoConsole,
+                return unanswered(match (&self.to, &held) {
+                    (Upstream::Machine { .. }, Some(Watch::Host(holding, holds)))
+                        if holding.still(holds).is_err() =>
+                    {
+                        Gone::Nowhere
+                    }
+                    (Upstream::Machine { .. }, _) => Gone::Silent,
+                    (Upstream::Console(..), _) => Gone::NoConsole,
                 });
             }
         };
@@ -409,6 +458,45 @@ fn asked(headers: &HeaderMap, uri: &Uri) -> Asked {
         }
         (None, None) => Asked::Name(None),
     }
+}
+
+/// A request to a machine, given up if what it holds to goes before its
+/// connection to the machine is made: its host gone, pointed elsewhere than
+/// its check found or closed to its caller, the view read afresh each time
+/// this is polled, as the connect may end in the same poll that a change is
+/// learned. Once connected it is answered by its machine, whatever changes.
+async fn until_connected<F, T>(
+    asking: F,
+    mut connected: hyper_util::client::legacy::connect::CaptureConnection,
+    holding: &Standing,
+    holds: &Holds,
+) -> Result<T, super::standing::Lost>
+where
+    F: Future<Output = T>,
+{
+    let mut asking = std::pin::pin!(asking);
+    // A kept connection is checked out in the request's first poll: once it
+    // has one, nothing more is watched.
+    if let Poll::Ready(answered) =
+        std::future::poll_fn(|context| Poll::Ready(asking.as_mut().poll(context))).await
+    {
+        return Ok(answered);
+    }
+    if connected.connection_metadata().is_some() {
+        return Ok(asking.await);
+    }
+    let mut going = std::pin::pin!(holding.lost(holds.clone()));
+    let lost = std::future::poll_fn(|context| match holding.still(holds) {
+        Err(lost) => Poll::Ready(lost),
+        Ok(()) => going.as_mut().poll(context),
+    });
+    tokio::select! {
+        biased;
+        lost = lost => return Err(lost),
+        answered = &mut asking => return Ok(answered),
+        _ = connected.wait_for_connection_metadata() => {}
+    }
+    Ok(asking.await)
 }
 
 pub async fn serve<S>(outside: S, forwarding: Forwarding)
@@ -747,6 +835,8 @@ impl tower::Service<Uri> for Connector {
 
     fn call(&mut self, uri: Uri) -> Self::Future {
         let preface = self.preface;
+        let standing = self.standing.clone();
+        let learned = self.learned.clone();
         if let Some(controls) = self.controls.clone() {
             return Box::pin(
                 async move { controls.dial(control::CONSOLE).await.map(TokioIo::new) },
@@ -762,8 +852,46 @@ impl tower::Service<Uri> for Connector {
                         "no address to dial",
                     ))
                 })?;
-            machine::dial(at, preface).await.map(TokioIo::new)
+            let Some(standing) = standing else {
+                return machine::dial(at, preface).await.map(TokioIo::new);
+            };
+            aimed(&standing, &at)?;
+            // Every connect to a machine, a request's first, one it is sent
+            // again over and one made in the background alike, holds to where
+            // its host pointed when it began: it is given up, and closed empty
+            // if already made, once the host goes or points elsewhere.
+            let mut learned = learned;
+            learned.borrow_and_update();
+            let mut dialing = std::pin::pin!(machine::dial_checked(at.as_str(), preface, || {
+                aimed(&standing, &at)
+            }));
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = learned.changed() => {
+                        aimed(&standing, &at)?;
+                        if changed.is_err() {
+                            return dialing.await.map(TokioIo::new);
+                        }
+                    }
+                    dialed = &mut dialing => return dialed.map(TokioIo::new),
+                }
+            }
         })
+    }
+}
+
+/// Whether `at` is still where the connection's host sends its machine's
+/// connections, as the view has it now.
+fn aimed(standing: &Standing, at: &str) -> Result<(), Unanswered> {
+    let elsewhere = |why: String| Unanswered::Refused(io::Error::other(why));
+    let current = standing.now().map_err(|lost| elsewhere(lost.to_string()))?;
+    match machine::reach(current.view(), current.host().to.as_ref()) {
+        Ok(to) if to.to_string() == at => Ok(()),
+        Ok(to) => Err(elsewhere(format!(
+            "the host's machine is now at {to}, not {at}"
+        ))),
+        Err(unreachable) => Err(elsewhere(unreachable.to_string())),
     }
 }
 
