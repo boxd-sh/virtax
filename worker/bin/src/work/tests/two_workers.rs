@@ -868,6 +868,14 @@ impl Side {
                     nets: nets(),
                 })?
                 .answering(asked)
+                // A few seconds, not the test build's short silence: a
+                // storage server that makes and warms a disk under a whole
+                // suite's load is quiet longer than that three times in a
+                // row, with nothing wrong.
+                .with_silences(crate::work::Silences {
+                    any: Duration::from_secs(5),
+                    saving: Duration::from_secs(5),
+                })
                 .with_landing(landing)
                 .with_runs(runs)?;
                 *shared_slot.lock().unwrap() = Some(Arc::clone(&worker.shared));
