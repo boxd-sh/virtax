@@ -137,21 +137,12 @@ impl Bounded {
         }
         // The log as it was, kept so that a descriptor already set on the new
         // file is set back on it where a later one cannot be.
-        // SAFETY: fd is open for as long as the process; dup makes a new one.
-        let before = unsafe { libc::dup(self.fd) };
+        // SAFETY: fd is open for as long as the process; F_DUPFD_CLOEXEC makes
+        // a new one that no child spawned meanwhile inherits.
+        let before = unsafe { libc::fcntl(self.fd, libc::F_DUPFD_CLOEXEC, 0) };
         if before < 0 {
             let error = io::Error::last_os_error();
-            // SAFETY: as below.
-            unsafe {
-                libc::renameat2(
-                    libc::AT_FDCWD,
-                    log.as_ptr(),
-                    libc::AT_FDCWD,
-                    kept.as_ptr(),
-                    libc::RENAME_EXCHANGE,
-                );
-            }
-            let _ = std::fs::remove_file(&aside);
+            swapped_back(&log, &kept, &aside);
             return Err(error);
         }
         // SAFETY: before is a descriptor of this process's own, closed once.
@@ -165,18 +156,7 @@ impl Bounded {
                     // SAFETY: as above.
                     unsafe { libc::dup2(before.as_raw_fd(), *back) };
                 }
-                // The names back as they were: the log is the file written.
-                // SAFETY: as above.
-                unsafe {
-                    libc::renameat2(
-                        libc::AT_FDCWD,
-                        log.as_ptr(),
-                        libc::AT_FDCWD,
-                        kept.as_ptr(),
-                        libc::RENAME_EXCHANGE,
-                    );
-                }
-                let _ = std::fs::remove_file(&aside);
+                swapped_back(&log, &kept, &aside);
                 return Err(error);
             }
         }
@@ -237,6 +217,28 @@ impl Bounded {
     fn borrowed(&self) -> BorrowedFd<'_> {
         // SAFETY: fd is open for as long as the process, and only borrowed here.
         unsafe { BorrowedFd::borrow_raw(self.fd) }
+    }
+}
+
+/// Swaps the log's name and the name aside back, a turn having swapped them
+/// and then failed: the log's name is then the file its descriptors write,
+/// and the empty file aside is taken away. Where the swap back fails too,
+/// both are left: the file written is then the one at the name aside, which
+/// the cut truncates where it is, and nothing the descriptors write is
+/// unlinked from under them.
+fn swapped_back(log: &std::ffi::CStr, kept: &std::ffi::CStr, aside: &Path) {
+    // SAFETY: two NUL-ended paths, both alive for the call.
+    let back = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            log.as_ptr(),
+            libc::AT_FDCWD,
+            kept.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if back == 0 {
+        let _ = std::fs::remove_file(aside);
     }
 }
 

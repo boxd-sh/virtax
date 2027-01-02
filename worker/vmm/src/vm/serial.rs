@@ -126,6 +126,11 @@ impl Missed {
     }
 
     fn say(&mut self) {
+        self.say_as(false);
+    }
+
+    /// Says what was missed; by the rule unless `ending`.
+    fn say_as(&mut self, ending: bool) {
         if self.missed == 0 {
             return;
         }
@@ -134,7 +139,7 @@ impl Missed {
         // with the next line that is.
         self.said = Some(Instant::now());
         let said = lock(&self.output.shared.missed_said).seen(Instant::now(), 1);
-        if said == virtax_program::restarts::Said::Nothing {
+        if said == virtax_program::restarts::Said::Nothing && !ending {
             return;
         }
         let (missed, machine) = (self.missed, self.output.machine());
@@ -147,8 +152,10 @@ impl Missed {
 }
 
 impl Drop for Missed {
+    /// What is left is said as the reader ends, whatever the rule: a
+    /// reader's end is its owner's own act, and rare.
     fn drop(&mut self) {
-        self.say();
+        self.say_as(true);
     }
 }
 
@@ -398,6 +405,11 @@ mod tests {
         }
         assert_eq!(said, 10, "ten said, the rest kept within the minute");
         assert_eq!(missed.missed, 990, "what was not said is kept");
+        missed.say_as(true);
+        assert_eq!(
+            missed.missed, 0,
+            "and said whatever the rule as the reader ends"
+        );
     }
 
     /// What was dropped, said again and again, is said by the same rule and
