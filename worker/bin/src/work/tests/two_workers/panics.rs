@@ -122,3 +122,45 @@ impl Drop for Panics {
             .retain(|whose, _| !self.whose.contains(whose));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// In the runtime a bench came up on, a panic of the tests' own code (a
+    /// stand-in's) is not the bench's, and one from elsewhere is, by that
+    /// runtime's id; in a thread named for one of its nodes, any panic is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_panic_is_a_bench_s_by_its_runtime_outside_the_tests_code_or_by_its_node_s_thread() {
+        let at = std::net::Ipv4Addr::new(127, 254, 254, 1);
+        let panics = Panics::watch(&[at]);
+        let _ = tokio::spawn(async { panic!("a stand-in's own") }).await;
+        assert_eq!(
+            panics.first(),
+            None,
+            "a panic of the tests' own code is not the bench's"
+        );
+        // A panic raised inside the allocator, not at its caller: no code of
+        // the tests is where it is.
+        let _ = tokio::spawn(async {
+            let _: Vec<u8> = Vec::with_capacity(usize::MAX);
+        })
+        .await;
+        let first = panics
+            .first()
+            .expect("a panic from elsewhere in the bench's runtime is the bench's");
+        assert!(first.contains("capacity overflow"), "{first}");
+
+        let other = std::net::Ipv4Addr::new(127, 254, 254, 2);
+        let named = Panics::watch(&[other]);
+        let _ = std::thread::Builder::new()
+            .name(thread_name(other))
+            .spawn(|| panic!("a node's own"))
+            .expect("a thread")
+            .join();
+        let said = named
+            .first()
+            .expect("a panic in a node's thread is the bench's");
+        assert!(said.contains("a node's own"), "{said}");
+    }
+}

@@ -455,10 +455,20 @@ impl Bench {
         &self,
         waited: impl std::future::Future<Output = T>,
     ) -> Result<T, tokio::time::error::Elapsed> {
+        self.patient_for(PATIENCE, waited).await
+    }
+
+    /// [`Self::patient`], with `patience` in place of the bench's own.
+    async fn patient_for<T>(
+        &self,
+        patience: Duration,
+        waited: impl std::future::Future<Output = T>,
+    ) -> Result<T, tokio::time::error::Elapsed> {
         tokio::select! {
             biased;
-            panic = self.panics.any() => self.fail(&format!("a panic in the bench: {panic}")),
-            done = tokio::time::timeout(PATIENCE, waited) => done,
+            // The panic's words come first in what `fail` says.
+            _ = self.panics.any() => self.fail("a wait of the bench is ended by the panic"),
+            done = tokio::time::timeout(patience, waited) => done,
         }
     }
 
@@ -566,38 +576,39 @@ impl Bench {
     /// switch on, while it still arrives there, so that alone is not moved.
     async fn until_moved_asking_again(&self, machine: &str, to: &str, hold: Hold) {
         let mut asked = std::time::Instant::now();
-        let moved = tokio::time::timeout(PATIENCE * 3, async {
-            loop {
-                let Some(placed) = self.placed(machine) else {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    continue;
-                };
-                let settled = placed.moving.is_none() && placed.arriving.is_none();
-                if settled
-                    && placed.on.as_deref() == Some(to)
-                    && placed.phase() == model::Phase::Running
-                {
-                    return;
-                }
-                if settled
-                    && placed.on.as_deref() != Some(to)
-                    && asked.elapsed() > Duration::from_secs(1)
-                {
-                    tracing::info!(
-                        machine,
-                        to,
-                        why = placed.called_off.map(|off| off.why),
-                        "a move is called off: it is asked again"
-                    );
-                    asked = std::time::Instant::now();
-                    if let Err(why) = self.move_to(machine, to, hold).await {
-                        tracing::info!(machine, to, %why, "the move is not asked again yet");
+        let moved = self
+            .patient_for(PATIENCE * 3, async {
+                loop {
+                    let Some(placed) = self.placed(machine) else {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    };
+                    let settled = placed.moving.is_none() && placed.arriving.is_none();
+                    if settled
+                        && placed.on.as_deref() == Some(to)
+                        && placed.phase() == model::Phase::Running
+                    {
+                        return;
                     }
+                    if settled
+                        && placed.on.as_deref() != Some(to)
+                        && asked.elapsed() > Duration::from_secs(1)
+                    {
+                        tracing::info!(
+                            machine,
+                            to,
+                            why = placed.called_off.map(|off| off.why),
+                            "a move is called off: it is asked again"
+                        );
+                        asked = std::time::Instant::now();
+                        if let Err(why) = self.move_to(machine, to, hold).await {
+                            tracing::info!(machine, to, %why, "the move is not asked again yet");
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await;
+            })
+            .await;
         if moved.is_err() {
             self.fail(&format!(
                 "{machine} is not moved to {to}, asked again each time it was called off: {:?}",
