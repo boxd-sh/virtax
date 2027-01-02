@@ -11,6 +11,11 @@ use virtax_storage::engine::merge_held;
 
 use super::*;
 
+/// How much slower than a wake with no merge a wake with a merge held may
+/// be: one round of the record for its `asked_on` to end the held let-go,
+/// measured 45 to 70 ms, with room for a loaded host.
+const WAKE_SLACK: Duration = Duration::from_millis(200);
+
 impl Bench {
     async fn hibernate(&self, machine: &str) {
         self.propose(cluster::change::Change::HibernateMachine(
@@ -247,8 +252,8 @@ async fn a_wake_elsewhere_while_a_merge_is_held(place: u8, end: End) {
         "a wake on worker-1 took {without:?} with no merge, {with:?} with a merge held on worker-0"
     );
     assert!(
-        with < crate::link::MERGE_HOLDS_LET_GO && with <= without * 2 + Duration::from_secs(1),
-        "the wake waits for no merge: {with:?}, against {without:?} with none and the hold's bound of {:?}",
+        with <= without + WAKE_SLACK,
+        "the wake waits for no merge: {with:?}, against {without:?} with none: at most {WAKE_SLACK:?} more, the record's round for asked_on to end the held let-go (45 to 70 ms measured), far under the hold's bound of {:?}",
         crate::link::MERGE_HOLDS_LET_GO
     );
     match end {
