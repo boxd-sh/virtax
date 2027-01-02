@@ -4403,9 +4403,6 @@ enum Holding {
     ),
 }
 
-/// Shows the blocks of machine `id` its vmm cannot get back from the storage
-/// server as the machine's trouble: an error when they change, and its
-/// waiting reason for as long as they are lost.
 /// What is said, by the rule for lines a machine can cause at will, of
 /// machine `id`'s `line` now: the count is kept per machine and per line,
 /// for as long as the worker runs.
@@ -4420,6 +4417,9 @@ fn said_of(id: &MachineId, line: &'static str) -> virtax_program::restarts::Said
         .seen(std::time::Instant::now(), 1)
 }
 
+/// Shows the blocks of machine `id` its vmm cannot get back from the storage
+/// server as the machine's trouble: an error when they change, and its
+/// waiting reason for as long as they are lost.
 fn say_lost(id: &MachineId, lost: &[String]) {
     if lost.is_empty() {
         waiting::over(id, waiting::Source::Lost);

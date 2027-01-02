@@ -135,10 +135,36 @@ impl Bounded {
         if self.fd != 1 && this.is_some() && same(1) == this {
             onto.push(1);
         }
-        for fd in onto {
+        // The log as it was, kept so that a descriptor already set on the new
+        // file is set back on it where a later one cannot be.
+        // SAFETY: fd is open for as long as the process; dup makes a new one.
+        let before = unsafe { libc::dup(self.fd) };
+        if before < 0 {
+            let error = io::Error::last_os_error();
+            // SAFETY: as below.
+            unsafe {
+                libc::renameat2(
+                    libc::AT_FDCWD,
+                    log.as_ptr(),
+                    libc::AT_FDCWD,
+                    kept.as_ptr(),
+                    libc::RENAME_EXCHANGE,
+                );
+            }
+            let _ = std::fs::remove_file(&aside);
+            return Err(error);
+        }
+        // SAFETY: before is a descriptor of this process's own, closed once.
+        let before = unsafe { std::os::fd::OwnedFd::from_raw_fd(before) };
+        for (done, fd) in onto.iter().enumerate() {
             // SAFETY: both descriptors are open; dup2 replaces fd in one step.
-            if unsafe { libc::dup2(new.as_raw_fd(), fd) } < 0 {
+            if unsafe { libc::dup2(new.as_raw_fd(), *fd) } < 0 {
                 let error = io::Error::last_os_error();
+                // Each descriptor already set goes back on the log as it was.
+                for back in &onto[..done] {
+                    // SAFETY: as above.
+                    unsafe { libc::dup2(before.as_raw_fd(), *back) };
+                }
                 // The names back as they were: the log is the file written.
                 // SAFETY: as above.
                 unsafe {
