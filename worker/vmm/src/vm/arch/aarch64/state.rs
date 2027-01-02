@@ -61,6 +61,21 @@ pub fn msrs_carried() -> Vec<u32> {
     Vec::new()
 }
 
+/// Nothing to learn on arm64: a state carries every register KVM lists.
+pub fn carried_words() -> String {
+    "nothing".into()
+}
+
+/// Nothing to be told on arm64 ([`carried_words`]).
+pub fn given_carried(_words: &str) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// None is ever made on arm64 to learn what the host carries.
+pub fn scratch_machines() -> u32 {
+    0
+}
+
 /// None on arm64: no VMX, and no nested state to check against them.
 /// No arm64 machine is given VMX capabilities: there is nothing to try.
 pub fn vmx_taken(_given: &[saved::Msr]) -> Result<(), String> {

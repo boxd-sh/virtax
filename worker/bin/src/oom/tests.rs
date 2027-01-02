@@ -39,6 +39,7 @@ async fn a_vmm_the_worker_starts_is_ended_before_anything_else() {
         program,
         blocks: directory.path().join("blocks.sock"),
         assets: None,
+        carried: None,
     }
     .spawn(&socket)
     .expect("the vmm starts");

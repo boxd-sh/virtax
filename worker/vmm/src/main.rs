@@ -13,8 +13,17 @@ use virtax_vmm::{CLOSING, ENDING, SHUTTING};
 
 #[derive(Parser)]
 struct Flags {
+    #[arg(long, required_unless_present = "carried_here")]
+    orders: Option<PathBuf>,
+    /// What this host's KVM carries of a machine's state, as the worker
+    /// learned it once (`--carried-here`): no start of this vmm learns it
+    /// again. Learned at the first start when not given.
     #[arg(long)]
-    orders: PathBuf,
+    carried: Option<String>,
+    /// Says what this host's KVM carries of a machine's state, in the words
+    /// `--carried` takes, and ends.
+    #[arg(long)]
+    carried_here: bool,
     #[arg(long, default_value = virtax_storage::BLOCKS)]
     storage: PathBuf,
     #[arg(long, default_value = virtax_vmm::assets::CACHE)]
@@ -42,9 +51,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let flags = Flags::parse();
+    if flags.carried_here {
+        println!("{}", virtax_vmm::vm::arch::carried_words());
+        return ExitCode::SUCCESS;
+    }
     let code = runtime.block_on(async {
         let telemetry = virtax_program::telemetry::init_vmm();
-        let (ran, closing) = run(Flags::parse(), telemetry.clone()).await;
+        let (ran, closing) = run(flags, telemetry.clone()).await;
         let code = match ran {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -80,6 +94,19 @@ async fn run(
         Ok(stop) => stop,
         Err(error) => return (Err(error.into()), Closing::Closed),
     };
+    if let Some(words) = &flags.carried
+        && let Err(error) = virtax_vmm::vm::arch::given_carried(words)
+    {
+        tracing::warn!(
+            "what the worker says the host carries is not taken, and it is learned at the first start: {error:#}"
+        );
+    }
+    let Some(orders_at) = flags.orders.clone() else {
+        return (
+            Err(anyhow::anyhow!("the vmm is given no --orders")),
+            Closing::Closed,
+        );
+    };
     let storage = Storage::new(&flags.storage, tokio::runtime::Handle::current());
     let orders =
         Orders::with_telemetry(storage, flags.assets, stop.clone(), Some(telemetry.sink()));
@@ -108,7 +135,7 @@ async fn run(
         Server::builder().add_service(layer.layer(virtax_program::passed::CutIsFailure(
             VmmServer::new(orders.clone()),
         ))),
-        &flags.orders,
+        &orders_at,
         stop.clone(),
     )
     .await;

@@ -407,11 +407,74 @@ impl Carried {
     }
 }
 
+static CARRIED: std::sync::OnceLock<Carried> = std::sync::OnceLock::new();
+
+/// How many machines of its own this vmm made to learn what its host
+/// carries: none once it was told ([`given_carried`]).
+static SCRATCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn scratch_machines() -> u32 {
+    SCRATCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Carried {
+    /// In the words a worker hands each vmm it starts (`--carried`):
+    /// `nothing`, or what is carried, a comma between two.
+    pub fn words(self) -> String {
+        let mut words = Vec::new();
+        if self.shadow_stacks {
+            words.push("shadow-stacks");
+        }
+        if self.indirect_branches {
+            words.push("indirect-branches");
+        }
+        if words.is_empty() {
+            "nothing".into()
+        } else {
+            words.join(",")
+        }
+    }
+
+    pub fn of_words(words: &str) -> anyhow::Result<Self> {
+        let mut carried = Self {
+            shadow_stacks: false,
+            indirect_branches: false,
+        };
+        if words == "nothing" {
+            return Ok(carried);
+        }
+        for word in words.split(',') {
+            match word {
+                "shadow-stacks" => carried.shadow_stacks = true,
+                "indirect-branches" => carried.indirect_branches = true,
+                other => {
+                    anyhow::bail!("{other:?} is not a thing a host carries of a machine's state")
+                }
+            }
+        }
+        Ok(carried)
+    }
+}
+
+/// What this host carries, in words ([`Carried::words`]), learned here.
+pub fn carried_words() -> String {
+    carried().words()
+}
+
+/// Takes what this host carries as `words`, learned once by the worker that
+/// starts this vmm, so that no start here makes a machine of its own to
+/// learn it. Refused when the words are not such.
+pub fn given_carried(words: &str) -> anyhow::Result<()> {
+    let given = Carried::of_words(words)?;
+    let _ = CARRIED.set(given);
+    Ok(())
+}
+
 /// What this host carries, read once, as the MSRs a state carries are
 /// ([`msrs_carried`]): on a processor of a machine of its own shown all this
-/// host has. Nothing when that fails, and then no such feature is shown.
+/// host has, unless the vmm was told it ([`given_carried`]). Nothing when
+/// that fails, and then no such feature is shown.
 pub fn carried() -> Carried {
-    static CARRIED: std::sync::OnceLock<Carried> = std::sync::OnceLock::new();
     *CARRIED.get_or_init(|| match registers_carried() {
         Ok(registers) => Carried::of(&msrs_carried(), &registers),
         Err(error) => {
@@ -422,6 +485,7 @@ pub fn carried() -> Carried {
 }
 
 fn registers_carried() -> anyhow::Result<Vec<u64>> {
+    SCRATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let kvm = Kvm::new()?;
     let host = Host::new(&kvm)?;
     let vm = kvm.create_vm()?;
@@ -1176,6 +1240,31 @@ pub fn restore_chips(
     clock.flags = 0;
     vm.set_clock(&clock)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod carried_words_tests {
+    use super::Carried;
+
+    /// What a worker hands a vmm is read back as what it learned.
+    #[test]
+    fn what_a_host_carries_goes_through_its_words() {
+        for (shadow_stacks, indirect_branches) in
+            [(false, false), (false, true), (true, true), (true, false)]
+        {
+            let carried = Carried {
+                shadow_stacks,
+                indirect_branches,
+            };
+            let back = Carried::of_words(&carried.words()).expect("its own words");
+            assert_eq!(
+                (back.shadow_stacks, back.indirect_branches),
+                (shadow_stacks, indirect_branches)
+            );
+        }
+        assert!(Carried::of_words("nothing,shadow-stacks").is_err());
+        assert!(Carried::of_words("").is_err());
+    }
 }
 
 #[cfg(test)]
