@@ -608,6 +608,77 @@ async fn from_the_eleventh_rules_a_start_that_ends_five_times_in_a_row_is_called
     ending.end().await;
 }
 
+/// From the eleventh rules, a start the vmm refuses because this worker's
+/// processors lack what the machine's processors were shown (a machine
+/// started from a point, or woken from a state, taken elsewhere) is given up
+/// at its first end: called off once, in words that say this worker can
+/// never start it and what it lacks, and the machine is wanted stopped; it is
+/// not started a second time. Below them it is an end at the start, tried
+/// again, as before.
+#[tokio::test]
+async fn from_the_eleventh_rules_a_start_this_worker_can_never_make_is_given_up_at_its_first_end() {
+    const LACKS: &str = "leaf 0x7.0 Ecx 0x40 (bit 6)";
+    let ending = Ending::with("never-here", |starts| {
+        *starts.cannot_show.lock().unwrap() = Some(vec![String::from(LACKS)]);
+    })
+    .await;
+    ending.local.at_the_eleventh_rules();
+    let given_up = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let off = called_off(&ending.local, &ending.id);
+            if !off.is_empty() {
+                return off;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the start is called off");
+    assert_eq!(
+        given_up,
+        [(
+            crate::state::Doing::Start,
+            format!(
+                "worker-0 can never start the machine: its processors lack what the machine's processors were shown: {LACKS}"
+            )
+        )]
+    );
+    assert_eq!(ending.starts(), 1, "given up at its first end");
+    assert_eq!(
+        ending.local.state().machines[&ending.id].wanted,
+        Phase::Stopped,
+        "the machine is wanted stopped"
+    );
+    assert_eq!(waiting::reason(&ending.id, waiting::Source::Ended), None);
+    assert_eq!(waiting::reason(&ending.id, waiting::Source::Worker), None);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(ending.starts(), 1, "nothing starts it again by itself");
+    assert_eq!(
+        called_off(&ending.local, &ending.id).len(),
+        1,
+        "called off once"
+    );
+    ending.end().await;
+}
+
+/// Below the eleventh rules, a start this worker can never make is an end at
+/// the start as any is: said, and tried again.
+#[tokio::test]
+async fn before_the_eleventh_rules_a_start_this_worker_can_never_make_is_tried_again() {
+    let ending = Ending::with("never-here-before", |starts| {
+        *starts.cannot_show.lock().unwrap() =
+            Some(vec![String::from("leaf 0x7.0 Ecx 0x40 (bit 6)")]);
+    })
+    .await;
+    let (twice, _) = ending.words("2 times").await;
+    assert!(
+        twice.contains("its processors lack what the machine's processors were shown"),
+        "{twice}"
+    );
+    assert!(called_off(&ending.local, &ending.id).is_empty());
+    ending.end().await;
+}
+
 /// Has the vmm of the machine that runs end it by a fault, as a vmm does
 /// when a processor cannot run.
 fn crash(ending: &Ending) {

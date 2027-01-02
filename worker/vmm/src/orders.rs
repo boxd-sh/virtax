@@ -391,9 +391,13 @@ fn not_saved(error: &anyhow::Error) -> Status {
 }
 
 /// A start or a restore that failed: one for a register this host does not
-/// take says so (NotTaken), as no state of the machine runs here; any other
-/// cannot start, in the error's words.
+/// take says so (NotTaken), and one for what the machine was shown that this
+/// host cannot show (CannotShow, each named), as no state of the machine
+/// runs here; any other cannot start, in the error's words.
 fn not_started(error: &anyhow::Error) -> Status {
+    if let Some(cannot) = error.downcast_ref::<crate::vm::CannotShow>() {
+        return cannot_show(cannot.0.clone());
+    }
     match error.downcast_ref::<crate::vm::NotTaken>() {
         Some(not) => failure(
             Code::FailedPrecondition,
