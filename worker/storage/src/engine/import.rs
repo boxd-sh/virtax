@@ -11,6 +11,15 @@ use super::format::BLOCK;
 use super::layer::{Phase, Write, push};
 use super::{EngineError, SECTOR};
 
+/// Where an import is, as it asks for room: the offset in the file, the
+/// file's length, and the bytes of data written into the layer so far.
+#[derive(Debug, Clone, Copy)]
+pub struct ImportAt {
+    pub at: u64,
+    pub size: u64,
+    pub written: u64,
+}
+
 pub struct Imported {
     pub layer: LayerName,
     pub size: u64,
@@ -64,6 +73,18 @@ pub fn look_for_data_fails(from: Option<(u64, i32)>) {
 
 impl Engine {
     pub fn import(&self, layer: &LayerName, path: &Path) -> Result<Imported, EngineError> {
+        self.import_within(layer, path, &mut |_| Ok(()))
+    }
+
+    /// As [`Engine::import`], asking `room` before each step whether what is
+    /// still to be written may be written now, told where the import is: it
+    /// answers once it may, or with why the import ends.
+    pub fn import_within(
+        &self,
+        layer: &LayerName,
+        path: &Path,
+        room: &mut dyn FnMut(ImportAt) -> Result<(), EngineError>,
+    ) -> Result<Imported, EngineError> {
         let started = Instant::now();
         let file = File::open(path).map_err(|source| EngineError::Io {
             what: format!("opening {}", path.display()),
@@ -98,6 +119,11 @@ impl Engine {
             if at >= size {
                 break;
             }
+            room(ImportAt {
+                at,
+                size,
+                written: data,
+            })?;
             let len = (size - at).min(STEP as u64) as usize;
             file.read_exact_at(&mut buffer[..len], at)
                 .map_err(|source| EngineError::Io {

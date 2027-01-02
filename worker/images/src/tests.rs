@@ -43,6 +43,32 @@ pub(crate) fn here() -> Public {
     Public::default().treating_as_public(std::net::Ipv4Addr::LOCALHOST.into())
 }
 
+/// Serves `body` on 127.0.0.1 to every request, counting them: the URL and
+/// the count.
+fn serve_counting(body: Vec<u8>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = listener.local_addr().expect("an address");
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&served);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream
+                .write_all(head.as_bytes())
+                .and_then(|()| stream.write_all(&body));
+        }
+    });
+    (format!("http://{address}/disk.raw"), served)
+}
+
 #[test]
 fn the_go_library_is_linked_in_and_answers() {
     assert!(go_version().starts_with("go"));
@@ -291,8 +317,11 @@ fn serve_each(answers: Vec<(&'static str, Vec<u8>)>) -> String {
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            stream.write_all(head.as_bytes()).expect("a head");
-            stream.write_all(&body).expect("a body");
+            // A client that stops reading (a make whose scratch was taken
+            // away half way) ends its answer: the next one is served.
+            let _ = stream
+                .write_all(head.as_bytes())
+                .and_then(|()| stream.write_all(&body));
         }
     });
     format!("http://{address}/disk.raw")
@@ -1100,7 +1129,11 @@ mod made {
                 .filter_map(Result::ok)
                 .map(|entry| match entry.file_type() {
                     Ok(kind) if kind.is_dir() => used(&entry.path()),
-                    _ => entry.metadata().map_or(0, |metadata| metadata.len()),
+                    // What a file takes on the disk, as the file system's
+                    // free figure counts it: a sparse file only what it holds.
+                    _ => entry.metadata().map_or(0, |metadata| {
+                        std::os::unix::fs::MetadataExt::blocks(&metadata) * 512
+                    }),
                 })
                 .sum()
         })
@@ -1151,8 +1184,8 @@ mod made {
                     let waits = cluster.waits.lock().expect("not poisoned").clone();
                     assert!(
                         matches!(&waits[..], [Some(why), None] if why.starts_with(
-                            "its disk waits for room on the worker worker-1's own disk, which has 20.0 GiB free, under the 20 GiB it keeps for itself; asked "
-                        )),
+                            "its disk waits for room on the worker worker-1's own disk: it needs "
+                        ) && why.contains("is free above the 20 GiB it keeps for itself; asked ")),
                         "{waits:?}"
                     );
                 }
@@ -1269,7 +1302,12 @@ mod made {
         );
     }
 
-    const SHORT_SAID: &str = "its disk waits for room on the worker worker-1's own disk, which has 1 GiB free, under the 20 GiB it keeps for itself; asked ";
+    /// Whether `why` is what a make says that waits for room on a worker's
+    /// own disk of 1 GiB free, under the 20 GiB it keeps: nothing above it.
+    fn short_said(why: &str) -> bool {
+        why.starts_with("its disk waits for room on the worker worker-1's own disk: it needs ")
+            && why.contains(", and 0 MiB is free above the 20 GiB it keeps for itself; asked ")
+    }
 
     fn file_pool(directory: &Path) -> Pools {
         open_pools(
@@ -1317,7 +1355,7 @@ mod made {
         let waits = cluster.waits.lock().expect("not poisoned").clone();
         assert!(
             matches!(&waits[..], [Some(first), Some(second), None]
-                if first.starts_with(SHORT_SAID) && second.starts_with(SHORT_SAID)),
+                if short_said(first) && short_said(second)),
             "{waits:?}"
         );
         assert_eq!(
@@ -1325,6 +1363,198 @@ mod made {
             0,
             "nothing is left in scratch"
         );
+    }
+
+    /// A scratch file system with plenty free until what a make writes to
+    /// scratch is whole, when another writer on the same disk takes all but
+    /// 1 GiB of it for `short` looks, and gives it back after.
+    struct TakenOnceWritten {
+        scratch: std::path::PathBuf,
+        whole: u64,
+        short: u64,
+        looks: AtomicU64,
+    }
+
+    impl virtax_storage::vhost::Room for TakenOnceWritten {
+        fn free(&self) -> io::Result<virtax_storage::vhost::Free> {
+            let taken = used(&self.scratch) >= self.whole
+                && self.looks.fetch_add(1, Ordering::Relaxed) < self.short;
+            Ok(virtax_storage::vhost::Free {
+                free: if taken { GIB } else { 100 * GIB },
+                total: 100 * GIB,
+            })
+        }
+    }
+
+    /// The import of what a make wrote to scratch, into the engine's log on
+    /// the same file system, writes only while that file system keeps the
+    /// room the worker keeps for itself: room taken by another writer once
+    /// scratch is whole makes the make wait, say so, and go on once there is.
+    #[test]
+    fn a_make_whose_import_finds_the_workers_own_disk_short_waits_says_so_and_goes_on() {
+        let body = vec![7u8; 8 * MIB as usize];
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let scratch = directory.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("a scratch directory");
+        let pools = file_pool(directory.path());
+        let cluster = Arc::new(Cluster::default());
+        let room = TakenOnceWritten {
+            scratch: scratch.clone(),
+            whole: body.len() as u64,
+            short: 2,
+            looks: AtomicU64::new(0),
+        };
+        let made = make(
+            &Source::Url {
+                url: serve("200 OK", body.clone()),
+            },
+            &LayerName::from("base"),
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: &scratch,
+                public: &here(),
+                room: &room,
+            },
+            cluster.clone(),
+        )
+        .expect("made once there is room");
+        assert_eq!(made.size, 8 * MIB);
+        let waits = cluster.waits.lock().expect("not poisoned").clone();
+        assert!(
+            matches!(&waits[..], [.., Some(why), None] if short_said(why)),
+            "the import waits for room and says so: {waits:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&scratch).expect("scratch reads").count(),
+            0,
+            "nothing is left in scratch"
+        );
+    }
+
+    /// An import that never finds room ends at once when its disk is
+    /// removed, and leaves nothing in scratch.
+    #[test]
+    fn a_make_whose_import_never_finds_room_ends_at_once_when_its_disk_is_removed() {
+        let body = vec![7u8; 8 * MIB as usize];
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let scratch = directory.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("a scratch directory");
+        let pools = file_pool(directory.path());
+        let cluster = Arc::new(RemovedWhileWaiting::default());
+        let room = TakenOnceWritten {
+            scratch: scratch.clone(),
+            whole: body.len() as u64,
+            short: u64::MAX,
+            looks: AtomicU64::new(0),
+        };
+        let began = std::time::Instant::now();
+        let ended = make(
+            &Source::Url {
+                url: serve("200 OK", body),
+            },
+            &LayerName::from("base"),
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: &scratch,
+                public: &here(),
+                room: &room,
+            },
+            cluster.clone(),
+        );
+        assert!(
+            matches!(ended, Err(MakeError::NotWanted { .. })),
+            "{ended:?}"
+        );
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(2),
+            "ended in {:?}",
+            began.elapsed()
+        );
+        let waits = cluster.waits.lock().expect("not poisoned").clone();
+        assert!(
+            matches!(&waits[..], [Some(why), None] if short_said(why)),
+            "{waits:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&scratch).expect("scratch reads").count(),
+            0
+        );
+    }
+
+    /// Two makes at once whose imports fit the worker's own disk one at a
+    /// time and not together, round after round: both are made, one after
+    /// the other, and neither waits on the other for good (the rule itself,
+    /// that an import begins only with room beside what the others promised,
+    /// is disk.rs's `an_import_begins_only_with_room_beside_what_the_others_promised`).
+    #[test]
+    fn two_makes_whose_imports_do_not_fit_together_are_made_one_after_the_other() {
+        let body = vec![7u8; 8 * MIB as usize];
+        for round in 0..5 {
+            let directory = tempfile::tempdir().expect("a temporary directory");
+            let scratch = directory.path().join("scratch");
+            std::fs::create_dir(&scratch).expect("a scratch directory");
+            let pools = file_pool(directory.path());
+            // Room for both scratch files and one import of them at a time,
+            // with its slack: not for two imports.
+            let room = Arc::new(Measured {
+                scratch: scratch.clone(),
+                over: 26 * MIB,
+            });
+            let cluster = Arc::new(Cluster::default());
+            let makes: Vec<_> = ["base", "other"]
+                .into_iter()
+                .map(|layer| {
+                    let (body, pools, scratch, room, cluster) = (
+                        body.clone(),
+                        pools.clone(),
+                        scratch.clone(),
+                        Arc::clone(&room),
+                        Arc::clone(&cluster),
+                    );
+                    std::thread::spawn(move || {
+                        make(
+                            // Asked again, each time the make's scratch is
+                            // taken away while the other imports.
+                            &Source::Url {
+                                url: serve_each(vec![("200 OK", body); 16]),
+                            },
+                            &LayerName::from(layer),
+                            &Making {
+                                node: NodeName::from(NODE),
+                                pools: &pools,
+                                scratch: &scratch,
+                                public: &here(),
+                                room: room.as_ref(),
+                            },
+                            cluster,
+                        )
+                    })
+                })
+                .collect();
+            let began = std::time::Instant::now();
+            while !makes.iter().all(std::thread::JoinHandle::is_finished) {
+                assert!(
+                    began.elapsed() < std::time::Duration::from_secs(30),
+                    "round {round}: the two makes wait on each other: {:?}",
+                    cluster.waits.lock().expect("not poisoned")
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            for make in makes {
+                let made = make.join().expect("a make");
+                assert!(
+                    matches!(&made, Ok(made) if made.size == 8 * MIB),
+                    "round {round}: each is made: {made:?}"
+                );
+            }
+            assert_eq!(
+                std::fs::read_dir(&scratch).expect("scratch reads").count(),
+                0,
+                "nothing is left in scratch"
+            );
+        }
     }
 
     /// A make that can never have room, as an image larger than the worker's
@@ -1364,13 +1594,574 @@ mod made {
         );
         let waits = cluster.waits.lock().expect("not poisoned").clone();
         assert!(
-            matches!(&waits[..], [Some(why), None] if why.starts_with(SHORT_SAID)),
+            matches!(&waits[..], [Some(why), None] if short_said(why)),
             "{waits:?}"
         );
         assert_eq!(
             std::fs::read_dir(&scratch).expect("scratch reads").count(),
             0
         );
+    }
+
+    /// A disk's scratch file far longer than the room the worker's own disk
+    /// has, holding far less: an empty disk of 4 GiB, with 512 MiB to spare
+    /// above what is kept, is made at once, with no wait: what it imports is
+    /// what it holds, not its length.
+    #[test]
+    fn a_disk_far_longer_than_the_room_holding_less_is_made_at_once() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let scratch = directory.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("a scratch directory");
+        let pools = file_pool(directory.path());
+        let cluster = Arc::new(Cluster::default());
+        let making = {
+            let (scratch, cluster) = (scratch.clone(), Arc::clone(&cluster));
+            std::thread::spawn(move || {
+                let room = Measured {
+                    scratch: scratch.clone(),
+                    over: 512 * MIB,
+                };
+                make(
+                    &Source::Empty { size: 4 * GIB },
+                    &LayerName::from("base"),
+                    &Making {
+                        node: NodeName::from(NODE),
+                        pools: &pools,
+                        scratch: &scratch,
+                        public: &here(),
+                        room: &room,
+                    },
+                    cluster,
+                )
+            })
+        };
+        let began = std::time::Instant::now();
+        while !making.is_finished() {
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(30),
+                "made at once, not waited for: {:?}",
+                cluster.waits.lock().expect("not poisoned")
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let made = making.join().expect("the make").expect("made");
+        assert_eq!(made.size, 4 * GIB);
+        assert!(
+            made.data < 512 * MIB,
+            "it holds less than the room: {} bytes",
+            made.data
+        );
+        assert!(
+            cluster.waits.lock().expect("not poisoned").is_empty(),
+            "no wait"
+        );
+    }
+
+    /// The figure of a make far longer than the room the worker's own disk
+    /// has above what it keeps (VIRTAX_FIGURE_GIB, 64 by default), made on
+    /// the real file system of TMPDIR: how long it takes, what it holds,
+    /// whether it waited. Run by hand, at main and at a head, to compare.
+    #[test]
+    #[ignore = "a figure, run by hand"]
+    fn figure_an_empty_disk_longer_than_the_room_on_the_real_disk() {
+        let size = std::env::var("VIRTAX_FIGURE_GIB")
+            .ok()
+            .and_then(|gib| gib.parse().ok())
+            .unwrap_or(64u64)
+            * GIB;
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let scratch = directory.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("a scratch directory");
+        let pools = open_pools(
+            &[(
+                POOL.to_owned(),
+                virtax_storage::config::PoolSource::File {
+                    path: directory.path().join(POOL),
+                    size: 8 * GIB,
+                },
+            )]
+            .into(),
+        )
+        .expect("the pool volume opens");
+        let room = virtax_storage::vhost::FileSystem(scratch.clone());
+        let free = virtax_storage::vhost::Room::free(&room).expect("the room");
+        let keep = virtax_storage::vhost::reserve(free.total);
+        let cluster = Arc::new(Cluster::default());
+        let began = std::time::Instant::now();
+        let made = make(
+            &Source::Empty { size },
+            &LayerName::from("base"),
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: &scratch,
+                public: &here(),
+                room: &room,
+            },
+            cluster.clone(),
+        )
+        .expect("made");
+        eprintln!(
+            "FIGURE an empty disk of {} GiB, the disk {:.1} GiB free of {:.1} GiB, keeping {:.1} GiB: made in {:.2} s, holding {:.1} MiB, waits {:?}",
+            size / GIB,
+            free.free as f64 / GIB as f64,
+            free.total as f64 / GIB as f64,
+            keep as f64 / GIB as f64,
+            began.elapsed().as_secs_f64(),
+            made.data as f64 / MIB as f64,
+            cluster.waits.lock().expect("not poisoned")
+        );
+    }
+
+    /// What an empty disk's scratch file holds after `finish`, as the make is
+    /// built (the host's e2fsprogs): its allocated bytes at each size of
+    /// VIRTAX_FINISH_GIB (a comma list). Run by hand.
+    #[test]
+    #[ignore = "a figure, run by hand"]
+    fn figure_what_finish_leaves_in_an_empty_disk_s_file() {
+        let sizes =
+            std::env::var("VIRTAX_FINISH_GIB").unwrap_or_else(|_| String::from("2,64,100,1024"));
+        for gib in sizes
+            .split(',')
+            .filter_map(|gib| gib.trim().parse::<u64>().ok())
+        {
+            let directory = tempfile::tempdir().expect("a temporary directory");
+            let pools = file_pool(directory.path());
+            let path = directory.path().join("disk");
+            let began = std::time::Instant::now();
+            crate::disk::write(
+                &Source::Empty { size: gib * GIB },
+                &Making {
+                    node: NodeName::from(NODE),
+                    pools: &pools,
+                    scratch: directory.path(),
+                    public: &here(),
+                    room: &Plenty,
+                },
+                &path,
+                &crate::disk::Promise::new(directory.path()),
+                crate::disk::LEAST_IMAGE_DISK,
+            )
+            .expect("written");
+            let found = std::fs::metadata(&path).expect("the file");
+            eprintln!(
+                "FINISH an empty disk of {gib} GiB: length {} GiB, allocated {:.1} MiB, in {:.1} s",
+                found.len() / GIB,
+                (std::os::unix::fs::MetadataExt::blocks(&found) * 512) as f64 / MIB as f64,
+                began.elapsed().as_secs_f64()
+            );
+        }
+    }
+
+    /// A cluster that grants as [`Cluster`] does, whose disk is removed once
+    /// the make has said `after` times that it waits, and that notes at each
+    /// of those what the scratch dir holds.
+    struct Watched {
+        inner: Cluster,
+        scratch: std::path::PathBuf,
+        after: usize,
+        waits: Mutex<Vec<(Option<String>, u64)>>,
+    }
+
+    impl ClusterHooks for Watched {
+        fn grant(&self, layer: &LayerName) -> Result<Granted, NotGranted> {
+            self.inner.grant(layer)
+        }
+
+        fn whole(&self, layer: &LayerName) {
+            self.inner.whole(layer);
+        }
+
+        fn wanted(&self) -> bool {
+            self.waits
+                .lock()
+                .expect("not poisoned")
+                .iter()
+                .filter(|(why, _)| why.is_some())
+                .count()
+                < self.after
+        }
+
+        fn waiting(&self, why: Option<&str>) {
+            let held = used(&self.scratch);
+            self.waits
+                .lock()
+                .expect("not poisoned")
+                .push((why.map(str::to_owned), held));
+        }
+
+        fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+            self.inner.place(on, at)
+        }
+    }
+
+    /// What `finish` will write to a disk's file outside the scratch's count
+    /// (for an empty disk of 2 GiB, a journal of 64 MiB and grown metadata)
+    /// is promised before it runs, with the import of it all: short of room
+    /// for that beside what is kept, the scratch is taken away and the make
+    /// waits holding nothing, and `finish` never runs into the room. Decided
+    /// from the disk's size, not from what the file system allocates, so the
+    /// same on any file system the test runs on (tmpfs too).
+    #[test]
+    fn what_finish_will_write_is_promised_before_it_runs() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let scratch = directory.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("a scratch directory");
+        let pools = file_pool(directory.path());
+        // Room for the small file system written through the scratch, not
+        // for what finish adds and the import of it all beside.
+        let room = Measured {
+            scratch: scratch.clone(),
+            over: 100 * MIB,
+        };
+        let cluster = Arc::new(Watched {
+            inner: Cluster::default(),
+            scratch: scratch.clone(),
+            after: 2,
+            waits: Mutex::default(),
+        });
+        let ended = make(
+            &Source::Empty { size: 2 * GIB },
+            &LayerName::from("base"),
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: &scratch,
+                public: &here(),
+                room: &room,
+            },
+            cluster.clone(),
+        );
+        assert!(
+            matches!(ended, Err(MakeError::NotWanted { .. })),
+            "it waited until its disk was removed: {ended:?}"
+        );
+        let waits = cluster.waits.lock().expect("not poisoned").clone();
+        let said: Vec<&(Option<String>, u64)> =
+            waits.iter().filter(|(why, _)| why.is_some()).collect();
+        assert_eq!(said.len(), 2, "{waits:?}");
+        for (why, held) in said {
+            eprintln!("{why:?} with {held} bytes in scratch");
+            // Refused before finish ran, for what it will add (a journal of
+            // 64 MiB and metadata) and the import of it all: not the 73 MiB
+            // a look after finish would ask, where finish allocates.
+            assert!(
+                why.as_deref().is_some_and(|why| why.starts_with(
+                    "its disk waits for room on the worker worker-1's own disk: it needs 169 MiB, "
+                )),
+                "{why:?}"
+            );
+            assert_eq!(*held, 0, "it waits with its scratch taken away: {why:?}");
+        }
+    }
+
+    /// [`Tiny`] while a make writes its scratch; once its scratch is taken
+    /// away (the make refused as never fitting), a room that cannot be
+    /// looked at.
+    struct TinyThenUnread {
+        scratch: std::path::PathBuf,
+        written: std::sync::atomic::AtomicBool,
+    }
+
+    impl virtax_storage::vhost::Room for TinyThenUnread {
+        fn free(&self) -> io::Result<virtax_storage::vhost::Free> {
+            let holds = used(&self.scratch) > 0;
+            if holds {
+                self.written.store(true, Ordering::Release);
+            }
+            match holds || !self.written.load(Ordering::Acquire) {
+                true => Tiny.free(),
+                false => Err(io::Error::other("statvfs refused, for a test")),
+            }
+        }
+    }
+
+    /// A make that cannot fit, whose worker's disk can then not be looked at:
+    /// it goes on waiting, saying why, as every other path does, and does
+    /// not fail; it ends once its disk is removed.
+    #[test]
+    fn a_make_that_cannot_fit_waits_on_when_the_room_cannot_be_looked_at() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let scratch = directory.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("a scratch directory");
+        let pools = file_pool(directory.path());
+        let cluster = Arc::new(RemovedAfter {
+            inner: Cluster::default(),
+            after: 3,
+            waits: Mutex::default(),
+        });
+        let (url, _) = serve_counting(vec![7u8; 8 * MIB as usize]);
+        let room = TinyThenUnread {
+            scratch: scratch.clone(),
+            written: std::sync::atomic::AtomicBool::new(false),
+        };
+        let ended = make(
+            &Source::Url { url },
+            &LayerName::from("base"),
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: &scratch,
+                public: &here(),
+                room: &room,
+            },
+            cluster.clone(),
+        );
+        assert!(
+            matches!(ended, Err(MakeError::NotWanted { .. })),
+            "it waited until its disk was removed: {ended:?}"
+        );
+        let waits = cluster.waits.lock().expect("not poisoned").clone();
+        let said: Vec<&String> = waits.iter().flatten().collect();
+        assert!(said[0].starts_with("its disk needs "), "{said:?}");
+        assert!(
+            said[1..].iter().all(|why| why.starts_with(
+                "its disk waits for room on the worker worker-1's own disk, whose room cannot be looked at: statvfs refused, for a test; asked "
+            )),
+            "{said:?}"
+        );
+    }
+
+    /// A URL's file the worker's disk could never hold is fetched again only
+    /// once in a long while (two seconds in a test), for a file the URL may
+    /// serve smaller now: not at every ask, and not never.
+    #[test]
+    fn a_url_that_could_never_fit_is_asked_again_once_in_a_long_while() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let scratch = directory.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("a scratch directory");
+        let pools = file_pool(directory.path());
+        let cluster = Arc::new(RemovedAfter {
+            inner: Cluster::default(),
+            after: 7,
+            waits: Mutex::default(),
+        });
+        let (url, fetched) = serve_counting(vec![7u8; 8 * MIB as usize]);
+        let began = std::time::Instant::now();
+        let ended = make(
+            &Source::Url { url },
+            &LayerName::from("base"),
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: &scratch,
+                public: &here(),
+                room: &Tiny,
+            },
+            cluster.clone(),
+        );
+        assert!(
+            matches!(ended, Err(MakeError::NotWanted { .. })),
+            "{ended:?}"
+        );
+        let fetched = fetched.load(std::sync::atomic::Ordering::SeqCst);
+        let asked = cluster
+            .waits
+            .lock()
+            .expect("not poisoned")
+            .iter()
+            .flatten()
+            .count();
+        assert!(
+            began.elapsed() >= std::time::Duration::from_secs(2) && (2..asked).contains(&fetched),
+            "fetched {fetched} times over {asked} asks in {:?}",
+            began.elapsed()
+        );
+    }
+
+    /// A worker's own disk of the room it keeps and 12 MiB more.
+    struct Tiny;
+
+    impl virtax_storage::vhost::Room for Tiny {
+        fn free(&self) -> io::Result<virtax_storage::vhost::Free> {
+            let total = (20 << 30) + 12 * MIB;
+            Ok(virtax_storage::vhost::Free { free: total, total })
+        }
+    }
+
+    /// A make whose data the worker's own disk cannot hold above what it
+    /// keeps as the worker stands, with its import's copy: it waits, saying
+    /// so in those words (not that room may come), each time it asks, until
+    /// its disk is removed, fetched and written once: after that only the
+    /// room is looked at. Then it ends at once, nothing left in scratch.
+    #[test]
+    fn a_make_whose_data_the_worker_can_never_hold_waits_saying_so_until_its_disk_is_removed() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let scratch = directory.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("a scratch directory");
+        let pools = file_pool(directory.path());
+        let cluster = Arc::new(RemovedAfter {
+            inner: Cluster::default(),
+            after: 3,
+            waits: Mutex::default(),
+        });
+        let (url, fetched) = serve_counting(vec![7u8; 8 * MIB as usize]);
+        let began = std::time::Instant::now();
+        let ended = make(
+            &Source::Url { url },
+            &LayerName::from("base"),
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: &scratch,
+                public: &here(),
+                room: &Tiny,
+            },
+            cluster.clone(),
+        );
+        assert!(
+            matches!(ended, Err(MakeError::NotWanted { .. })),
+            "it waited until its disk was removed: {ended:?}"
+        );
+        let waits = cluster.waits.lock().expect("not poisoned").clone();
+        for why in waits.iter().flatten() {
+            eprintln!("{why}");
+        }
+        let said: Vec<&String> = waits.iter().flatten().collect();
+        assert_eq!(said.len(), 3, "said each time it asked: {waits:?}");
+        assert_eq!(
+            fetched.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "fetched once, however long it waits: only its room is looked at again"
+        );
+        for why in &said {
+            assert!(
+                why.starts_with("its disk needs ")
+                    && why.contains(", more than the worker worker-1's own disk can ever keep free (20.0 GiB in all, 20 GiB kept for itself); asked "),
+                "{why}"
+            );
+        }
+        assert_eq!(waits.last(), Some(&None), "its reason taken away");
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(10),
+            "ended at once once removed: {:?}",
+            began.elapsed()
+        );
+        assert_eq!(
+            std::fs::read_dir(&scratch).expect("scratch reads").count(),
+            0,
+            "nothing left in scratch"
+        );
+    }
+
+    /// A cluster that grants as [`Cluster`] does, and whose disk is removed
+    /// once the make has said `after` times that it waits.
+    struct RemovedAfter {
+        inner: Cluster,
+        after: usize,
+        waits: Mutex<Vec<Option<String>>>,
+    }
+
+    impl RemovedAfter {
+        fn said(&self) -> usize {
+            self.waits
+                .lock()
+                .expect("not poisoned")
+                .iter()
+                .filter(|why| why.is_some())
+                .count()
+        }
+    }
+
+    impl ClusterHooks for RemovedAfter {
+        fn grant(&self, layer: &LayerName) -> Result<Granted, NotGranted> {
+            self.inner.grant(layer)
+        }
+
+        fn whole(&self, layer: &LayerName) {
+            self.inner.whole(layer);
+        }
+
+        fn wanted(&self) -> bool {
+            self.said() < self.after
+        }
+
+        fn waiting(&self, why: Option<&str>) {
+            self.waits
+                .lock()
+                .expect("not poisoned")
+                .push(why.map(str::to_owned));
+        }
+
+        fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+            self.inner.place(on, at)
+        }
+    }
+
+    /// A make that can never fit the worker's own disk, in its scratch or in
+    /// its import: it waits, its disk saying so with the figures each time it
+    /// asks again, the pause growing, for as long as its disk is wanted; then
+    /// it ends at once, its reason taken away, nothing left in scratch.
+    #[test]
+    fn a_make_that_can_never_fit_says_so_each_time_it_asks_until_its_disk_is_removed() {
+        for phase in ["scratch", "import"] {
+            let directory = tempfile::tempdir().expect("a temporary directory");
+            let scratch = directory.path().join("scratch");
+            std::fs::create_dir(&scratch).expect("a scratch directory");
+            let pools = file_pool(directory.path());
+            let body = vec![7u8; 8 * MIB as usize];
+            let cluster = Arc::new(RemovedAfter {
+                inner: Cluster::default(),
+                after: 3,
+                waits: Mutex::default(),
+            });
+            let short = ShortAtFirst {
+                short: u64::MAX,
+                looks: AtomicU64::new(0),
+            };
+            let taken = TakenOnceWritten {
+                scratch: scratch.clone(),
+                whole: body.len() as u64,
+                short: u64::MAX,
+                looks: AtomicU64::new(0),
+            };
+            let room: &dyn virtax_storage::vhost::Room = match phase {
+                "scratch" => &short,
+                _ => &taken,
+            };
+            let began = std::time::Instant::now();
+            let ended = make(
+                &Source::Url {
+                    url: serve_each(vec![("200 OK", body); 8]),
+                },
+                &LayerName::from("base"),
+                &Making {
+                    node: NodeName::from(NODE),
+                    pools: &pools,
+                    scratch: &scratch,
+                    public: &here(),
+                    room,
+                },
+                cluster.clone(),
+            );
+            let waits = cluster.waits.lock().expect("not poisoned").clone();
+            for why in waits.iter().flatten() {
+                eprintln!("{phase}: {why}");
+            }
+            assert!(
+                matches!(ended, Err(MakeError::NotWanted { .. })),
+                "{phase}: {ended:?}"
+            );
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(10),
+                "{phase}: ended in {:?}",
+                began.elapsed()
+            );
+            let said: Vec<&String> = waits.iter().flatten().collect();
+            assert_eq!(said.len(), 3, "{phase}: said each time it asked: {waits:?}");
+            for (times, why) in ["once", "2 times", "3 times"].iter().zip(&said) {
+                assert!(
+                    short_said(why) && why.contains(&format!("asked {times} since")),
+                    "{phase}: {why}"
+                );
+            }
+            assert_eq!(waits.last(), Some(&None), "{phase}: its reason taken away");
+            assert_eq!(
+                std::fs::read_dir(&scratch).expect("scratch reads").count(),
+                0,
+                "{phase}: nothing left in scratch"
+            );
+        }
     }
 
     /// A cluster whose disk is removed once the make says it waits.
@@ -1602,6 +2393,7 @@ mod made {
                 room: &Plenty,
             },
             &directory.path().join("disk"),
+            &crate::disk::Promise::new(directory.path()),
             least,
         );
         assert!(
