@@ -407,6 +407,88 @@ fn a_reader_that_left_the_cluster_is_waited_for_no_more() {
     assert_eq!(readers(&state, "ab"), None);
 }
 
+/// A give-back frees only places still held, never one sealed: a merge
+/// told merged and then forgotten by its storage server, which asked for
+/// the merged layer's places while they were held and gave them back, leaves
+/// the layer whole in its places whatever order the words come in, the
+/// chains naming it; and so does any layer told whole.
+#[test]
+fn a_give_back_after_a_merge_or_a_whole_frees_nothing_of_the_layer() {
+    let mut state = cluster();
+    taken(merge(&mut state, "w1", &["a", "b"], "ab", 10));
+    let place = |state: &State, at: u64| {
+        state
+            .segments()
+            .at("pool-a", at)
+            .and_then(|(_, segment)| segment.r#use.clone())
+    };
+    let give_back = |state: &mut State, layer: &str, at: u64| {
+        noted_by(
+            state,
+            "w1",
+            Reported::GivenBack(proto::reported::GivenBack {
+                layer: named(layer),
+                segments: vec![proto::SegmentAt {
+                    on: String::from("pool-a"),
+                    at,
+                }],
+                node: String::from("w1"),
+                runs: Vec::new(),
+            }),
+        );
+    };
+    let sealed_for_ab = place(&state, 10);
+    assert!(matches!(
+        sealed_for_ab,
+        Some(proto::segment::Use::Sealed(_))
+    ));
+    give_back(&mut state, "ab", 10);
+    assert_eq!(
+        place(&state, 10),
+        sealed_for_ab,
+        "the merged layer's place stays sealed"
+    );
+    assert_eq!(chain_of(&state, "D"), ["ab", "c", "d", "D-live"]);
+    assert!(whole_layer(&state, &disk_layer("ab")));
+    assert!(in_the_pool(&state, "ab"));
+
+    // The other order: a give-back of the merged layer's place before the
+    // word that it merged came, and the merge is refused, as its place is
+    // held by its reporter for it no more.
+    let mut first = cluster();
+    grant(&mut first, "w1", 11, "cd");
+    give_back(&mut first, "cd", 11);
+    assert!(matches!(
+        place(&first, 11),
+        None | Some(proto::segment::Use::Free(_))
+    ));
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut twin = first.clone();
+    assert!(matches!(
+        merged_at(&mut first, "w1", &["c", "d"], "cd", 11, sequence),
+        Outcome::Refused(_)
+    ));
+    assert!(matches!(
+        report_at(&mut twin, "w1", None, sequence),
+        Outcome::Refused(_)
+    ));
+    assert_eq!(
+        first.encode(),
+        twin.encode(),
+        "a merge whose place was given back first is refused, changing nothing"
+    );
+
+    let sealed_for_c = place(&state, 2);
+    assert!(matches!(sealed_for_c, Some(proto::segment::Use::Sealed(_))));
+    give_back(&mut state, "c", 2);
+    assert_eq!(
+        place(&state, 2),
+        sealed_for_c,
+        "a layer told whole keeps its place"
+    );
+    assert!(whole_layer(&state, &disk_layer("c")));
+}
+
 #[test]
 fn a_top_a_worker_names_from_before_it_went_over_is_read_as_the_merged_layer_while_the_row_stands()
 {

@@ -2225,6 +2225,10 @@ mod slowed {
             self.0.merge_refused(into)
         }
 
+        fn merged_fate(&self, into: &crate::names::LayerName) -> crate::cluster::MergedFate {
+            self.0.merged_fate(into)
+        }
+
         fn usage(&self, usage: Usage) -> impl Future<Output = ()> + Send {
             self.0.usage(usage)
         }

@@ -2652,14 +2652,17 @@ impl Log {
     }
 
     /// From the seventeenth rules: disks resolved to the image seed 9 starts
-    /// with made (`settled_image`, made before conversions were said): the
-    /// first, by a newer conversion (2), makes it anew and is its maker; the
-    /// next, by the same, and one by an older conversion (1) wait for it. The
-    /// start's own disk keeps the old block. On a start with no such image,
-    /// the first makes the image as a new one. No dice are rolled.
+    /// with made (`settled_image`, made before conversions were said, so
+    /// counted as made by the oldest): the first is resolved by a worker
+    /// whose pool has no room for the image anew, which asks the block's own
+    /// conversion (0), and is made from the block there is; the next, by a
+    /// newer conversion (2), makes it anew and is its maker; the next, by the
+    /// same, and one by an older conversion (1) wait for it. The start's own
+    /// disk keeps the old block. On a start with no such image, the first
+    /// makes the image as a new one. No dice are rolled.
     fn images_made_anew(&mut self) {
         let digest = format!("sha256:{}", "d".repeat(64));
-        for (name, conversion) in [("anew", 2), ("after", 2), ("older", 1)] {
+        for (name, conversion) in [("short", 0), ("anew", 2), ("after", 2), ("older", 1)] {
             let disk = format!("dconv-{name}");
             self.push(C::DiskFromImage(proto::DiskFromImage {
                 architecture: None,

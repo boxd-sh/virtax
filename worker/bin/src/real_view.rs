@@ -406,6 +406,7 @@ impl Index {
             TouchedKeys::Some(keys) if keys.is_empty()
         );
         let asked_on = touched::<virtax_cluster::state::AskedOn>(since);
+        let members = touched::<virtax_cluster::state::Members>(since);
         let makings = touched::<Makings>(since);
         let disks = touched::<Disks>(since);
         let mut dirty = Dirty::default();
@@ -515,6 +516,16 @@ impl Index {
         for key in &images {
             let old = self.images.get(key).cloned();
             self.index_image(key, agreed.table::<Images>().get(key));
+            match agreed.table::<Images>().get(key) {
+                Some(row) => {
+                    state
+                        .image_rows
+                        .insert(row.digest.clone(), super::image_row(row));
+                }
+                None => {
+                    state.image_rows.retain(|digest, _| digest != key);
+                }
+            }
             if let Some(old) = old
                 && !self.image_counts.contains_key(&old)
             {
@@ -533,6 +544,9 @@ impl Index {
         }
         if !asked_on.is_empty() {
             state.asked_on = super::asked_on_of(agreed);
+        }
+        if !members.is_empty() {
+            state.members = Some(super::members_of(agreed));
         }
         for layer in &dirty.disk_layers {
             self.disk_layer(agreed, layer, state);
