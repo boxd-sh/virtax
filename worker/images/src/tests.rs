@@ -1158,8 +1158,8 @@ mod made {
                     let waits = cluster.waits.lock().expect("not poisoned").clone();
                     assert!(
                         matches!(&waits[..], [Some(why), None] if why.starts_with(
-                            "its disk waits for room on the worker worker-1's own disk, which has 20.0 GiB free, under the 20 GiB it keeps for itself; asked "
-                        )),
+                            "its disk waits for room on the worker worker-1's own disk: it needs "
+                        ) && why.contains("free above the 20 GiB it keeps for itself; asked ")),
                         "{waits:?}"
                     );
                 }
@@ -1276,7 +1276,14 @@ mod made {
         );
     }
 
-    const SHORT_SAID: &str = "its disk waits for room on the worker worker-1's own disk, which has 1 GiB free, under the 20 GiB it keeps for itself; asked ";
+    /// Whether `why` is what a make says that waits for room on a worker's
+    /// own disk of 1 GiB free, under the 20 GiB it keeps: nothing above it.
+    fn short_said(why: &str) -> bool {
+        why.starts_with("its disk waits for room on the worker worker-1's own disk: it needs ")
+            && why.contains(
+                ", and the disk has 0 MiB free above the 20 GiB it keeps for itself; asked ",
+            )
+    }
 
     fn file_pool(directory: &Path) -> Pools {
         open_pools(
@@ -1324,7 +1331,7 @@ mod made {
         let waits = cluster.waits.lock().expect("not poisoned").clone();
         assert!(
             matches!(&waits[..], [Some(first), Some(second), None]
-                if first.starts_with(SHORT_SAID) && second.starts_with(SHORT_SAID)),
+                if short_said(first) && short_said(second)),
             "{waits:?}"
         );
         assert_eq!(
@@ -1391,7 +1398,7 @@ mod made {
         assert_eq!(made.size, 8 * MIB);
         let waits = cluster.waits.lock().expect("not poisoned").clone();
         assert!(
-            matches!(&waits[..], [.., Some(why), None] if why.starts_with(SHORT_SAID)),
+            matches!(&waits[..], [.., Some(why), None] if short_said(why)),
             "the import waits for room and says so: {waits:?}"
         );
         assert_eq!(
@@ -1443,7 +1450,7 @@ mod made {
         );
         let waits = cluster.waits.lock().expect("not poisoned").clone();
         assert!(
-            matches!(&waits[..], [Some(why), None] if why.starts_with(SHORT_SAID)),
+            matches!(&waits[..], [Some(why), None] if short_said(why)),
             "{waits:?}"
         );
         assert_eq!(
@@ -1563,7 +1570,7 @@ mod made {
         );
         let waits = cluster.waits.lock().expect("not poisoned").clone();
         assert!(
-            matches!(&waits[..], [Some(why), None] if why.starts_with(SHORT_SAID)),
+            matches!(&waits[..], [Some(why), None] if short_said(why)),
             "{waits:?}"
         );
         assert_eq!(
@@ -1858,7 +1865,7 @@ mod made {
             assert_eq!(said.len(), 3, "{phase}: said each time it asked: {waits:?}");
             for (times, why) in ["once", "2 times", "3 times"].iter().zip(&said) {
                 assert!(
-                    why.starts_with(SHORT_SAID) && why.contains(&format!("asked {times} since")),
+                    short_said(why) && why.contains(&format!("asked {times} since")),
                     "{phase}: {why}"
                 );
             }
@@ -2100,6 +2107,7 @@ mod made {
                 room: &Plenty,
             },
             &directory.path().join("disk"),
+            &crate::disk::Promise::new(directory.path()),
             least,
         );
         assert!(
