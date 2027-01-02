@@ -1457,6 +1457,7 @@ impl Built {
                         "the machine's memory could not all be given back before it boots: past its first 16 MiB, a part of it may read as its last run left it"
                     ),
                 }
+                steps.mark("given");
             }
             first_zeroed(&guest)?;
             steps.mark("cleared");
