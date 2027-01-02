@@ -839,7 +839,7 @@ async fn waited(
     match interruptible(following.until(out, &saying, until, what)).await {
         Some(arrived) => {
             let arrived = arrived?;
-            out.answer(arrived.json(), arrived.phase_view());
+            out.answer(arrived.json(), arrived.phase_view(wanted.wanted));
             Ok(0)
         }
         None => Ok(INTERRUPTED),

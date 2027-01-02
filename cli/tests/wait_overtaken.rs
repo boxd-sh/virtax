@@ -30,6 +30,8 @@ struct Fake {
     /// For a move: the machine placed on a third worker with nothing under way, where it was to be wanted otherwise.
     third_worker: bool,
     moving: bool,
+    /// For a move: its answer names no worker, as a move waiting for a worker with room is answered.
+    no_worker_named: bool,
     told: Arc<AtomicBool>,
 }
 
@@ -42,6 +44,7 @@ impl Fake {
             reached: None,
             third_worker: false,
             moving: false,
+            no_worker_named: false,
             told: Arc::default(),
         }
     }
@@ -66,6 +69,10 @@ impl Fake {
             self.to
         };
         let (on, moving) = match (self.moving, told && self.third_worker) {
+            // A machine stopped or hibernated is on no worker, as control places it.
+            (false, _) if matches!(phase, model::Phase::Stopped | model::Phase::Hibernated) => {
+                (None, None)
+            }
             (false, _) => (Some("wrk-0".to_owned()), None),
             (true, false) => (Some("wrk-0".to_owned()), Some("wrk-1".to_owned())),
             (true, true) => (Some("wrk-2".to_owned()), None),
@@ -118,7 +125,11 @@ impl m::machine_server::Machine for Fake {
     }
 
     async fn r#move(&self, request: Request<m::MoveRequest>) -> Result<Response<Placed>, Status> {
-        Ok(Response::new(self.placed(request.into_inner().machine)))
+        let mut answer = self.placed(request.into_inner().machine);
+        if self.no_worker_named {
+            answer.moving = None;
+        }
+        Ok(Response::new(answer))
     }
 
     async fn create(&self, _: Request<m::CreateRequest>) -> Result<Response<Placed>, Status> {
@@ -332,6 +343,28 @@ async fn a_stop_is_not_overtaken_by_a_start_asked_after_it_stopped_the_machine()
     );
 }
 
+/// Under --json the stop's answer is one read of its own, as it is after the event, never a record mixed from an
+/// older read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_that_stopped_answers_a_read_of_its_own() {
+    use model::Phase::*;
+    let mut fake = Fake::new(Running, Stopped, Running);
+    fake.reached = Some(Stopped);
+    let (output, _) = waited(15, fake, &["machine", "stop", "m-1", "--wait", "--json"]).await;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let answer: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("the answer as JSON");
+    assert_eq!(answer["machine"], "m-1", "{answer}");
+    assert_eq!(answer["phase"], "stopped", "{answer}");
+    // The read before the event had it running on wrk-0: nothing of that read is in the answer.
+    assert!(answer.get("on").is_none(), "{answer}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_made_machine_waited_for_ends_once_it_is_stopped_meanwhile() {
     use model::Phase::*;
@@ -355,6 +388,18 @@ async fn a_move_waited_for_ends_once_the_machine_is_stopped_meanwhile() {
         &["machine", "move", "m-1", "--to", "wrk-1", "--wait"],
     )
     .await;
+    overtaken(&output, "move", "stopped");
+}
+
+/// A move whose answer named no worker ends too once the machine is stopped meanwhile, as the SDKs end it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_that_named_no_worker_ends_once_the_machine_is_stopped_meanwhile() {
+    use model::Phase::*;
+    let mut fake = Fake::new(Running, Running, Stopped);
+    fake.moving = true;
+    fake.no_worker_named = true;
+    fake.reached = Some(Stopped);
+    let (output, _) = waited(14, fake, &["machine", "move", "m-1", "--wait"]).await;
     overtaken(&output, "move", "stopped");
 }
 

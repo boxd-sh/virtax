@@ -121,8 +121,10 @@ impl Arrived {
         Json::from(answer)
     }
 
-    pub fn phase_view(&self) -> View {
-        View::Text(format!("The machine {} is {}.", self.0.id, self.0.phase))
+    /// The phase the wait was for, reached: the read's own phase on any arrival but a stop's ended by the event that
+    /// the machine stopped, whose read may already be started again.
+    pub fn phase_view(&self, reached: Phase) -> View {
+        View::Text(format!("The machine {} is {reached}.", self.0.id))
     }
 
     pub fn on_view(&self) -> View {
@@ -358,9 +360,15 @@ impl Following {
                 {
                     return Err(called_off_as(&self.machine, off.doing, off.why.clone()));
                 }
-                if let Until::Phase(phase) = &until
-                    && machine.wanted != *phase
-                {
+                // Overtaken as the SDKs judge it: a phase wanted otherwise, or a move whose answer named no
+                // worker with the machine wanted other than running or paused.
+                let otherwise = match &until {
+                    Until::Phase(phase) => machine.wanted != *phase,
+                    Until::Moved { .. } => {
+                        !matches!(machine.wanted, Phase::Running | Phase::Paused)
+                    }
+                };
+                if otherwise {
                     return Err(overtaken(&machine, asked));
                 }
                 if arrived(&machine, &until) {
@@ -389,9 +397,10 @@ impl Following {
                 }
                 (Next::CalledOff(..), _) => seen.current = true,
                 // The machine stopped: what is asked after that does not overtake the stop.
+                // What is answered is a read of its own, the machine as it is now, never one record mixed from two.
                 (Next::Reached(Phase::Stopped), Until::Phase(Phase::Stopped)) => {
-                    machine.phase = Phase::Stopped;
-                    return Ok(Arrived(machine));
+                    let now = self.client.machines().get(self.machine.as_str()).await?;
+                    return Ok(Arrived(now));
                 }
                 _ => {}
             }
