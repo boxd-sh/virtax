@@ -7,7 +7,7 @@
 //! still read them has said it reads them no more.
 
 use super::{
-    Applied, Refusal, disk_layer, given, malformed, noted, proto, settle_points, volume,
+    Answer, Applied, Refusal, disk_layer, given, malformed, noted, proto, settle_points, volume,
     whole_layer,
 };
 use crate::state::{
@@ -246,6 +246,30 @@ fn judged(
     Ok(Judged { at, readers })
 }
 
+/// The merge of `run` into `into` as the record took it already, if it did:
+/// the row it keeps for `into`, naming that very run; or, once every reader
+/// has let that row go, `into` named by the chains, its stored layer whole,
+/// and no chain naming any layer of the run any more, as the row then reads.
+/// A claim or a word of that merge said again (a worker whose view lags the
+/// record, as after a restart) is answered with it, done and changing
+/// nothing: its worker reads the answer's kind as the merge taken, and
+/// lends, orders and gives up nothing for it.
+fn taken_already(state: &State, run: &[String], into: &str) -> Option<proto::Replaced> {
+    if let Some(row) = state.table::<Replacements>().get(&String::from(into)) {
+        return (row.run == run).then(|| row.clone());
+    }
+    let whole = super::stored_layer(state, &disk_layer(into)).is_some_and(|stored| stored.whole);
+    (whole
+        && !run.is_empty()
+        && !namers(state, into).is_empty()
+        && run.iter().all(|layer| namers(state, layer).is_empty()))
+    .then(|| proto::Replaced {
+        into: String::from(into),
+        run: run.to_vec(),
+        readers: Vec::new(),
+    })
+}
+
 /// A worker's claim of a merge of `run` into `into`, said before it lends
 /// the merged layer any place: taken as [`judged`] takes a merge, and only
 /// while no other claim names a layer of the run or `into`, and the run
@@ -257,6 +281,9 @@ pub fn claimed(state: &mut State, merging: proto::Merging, by: &str) -> Applied 
     let proto::Merging { run, into } = merging;
     given(by, "the worker that merges")?;
     given(&into, "the merged layer")?;
+    if let Some(taken) = taken_already(state, &run, &into) {
+        return Ok(Answer::of(&taken));
+    }
     if let Some(kept) = state.table::<Mergings>().get(&into) {
         return match kept.by == by && kept.run == run {
             true => noted(),
@@ -296,6 +323,9 @@ pub fn said(state: &mut State, merged: proto::Merged, by: &str) -> Applied {
     let proto::Merged { run, into, places } = merged;
     given(by, "the worker that merged")?;
     given(&into, "the merged layer")?;
+    if let Some(taken) = taken_already(state, &run, &into) {
+        return Ok(Answer::of(&taken));
+    }
     if !state
         .table::<Mergings>()
         .get(&into)

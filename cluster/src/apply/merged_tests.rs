@@ -1195,3 +1195,86 @@ fn a_merge_refused_under_its_claim_says_the_claim_is_kept() {
     );
     assert_eq!(claims(&state).len(), 1, "the claim is kept");
 }
+
+/// `by`'s `reported`, at a number of its own, against the same state with a
+/// report of nothing at that number: the outcome, and whether the two states
+/// are the same.
+fn said_again(state: &State, by: &str, reported: Reported) -> (Outcome, bool) {
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let (mut said, mut twin) = (state.clone(), state.clone());
+    let outcome = report_at(&mut said, by, Some(reported), sequence);
+    let _ = report_at(&mut twin, by, None, sequence);
+    (outcome, said.encode() == twin.encode())
+}
+
+fn answered_taken(outcome: &Outcome, run: &[&str], into: &str) {
+    let Outcome::Done(answer) = outcome else {
+        panic!("a merge taken already is answered done: {outcome:?}");
+    };
+    assert_eq!(
+        answer.type_name, "virtax.cluster.Replaced",
+        "answered with its row"
+    );
+    let row = proto::Replaced::decode(answer.bytes.as_slice()).expect("the row");
+    assert_eq!(row.into, into);
+    assert_eq!(
+        row.run,
+        run.iter()
+            .map(|layer| String::from(*layer))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A claim or a word of a merge the record took already, said again by a
+/// worker whose view lags the record (as after a restart), is answered done,
+/// changing nothing but the report's number, with the row the record keeps
+/// for it; and after every reader let that row go, with the row as it then
+/// reads: the chains name the merged layer, whole, and none names the run.
+/// Its worker reads the answer's kind as the merge taken. Another run into
+/// the same name is refused as before.
+#[test]
+fn a_merge_taken_already_said_again_is_answered_with_its_row_changing_nothing() {
+    let mut state = shared();
+    taken(merge(&mut state, "w1", &["a", "b"], "ab", 10));
+    let merging = |run: &[&str], into: &str| {
+        Reported::Merging(proto::Merging {
+            run: run.iter().map(|layer| String::from(*layer)).collect(),
+            into: String::from(into),
+        })
+    };
+    let merged = |into: &str| {
+        Reported::Merged(proto::Merged {
+            run: vec![String::from("a"), String::from("b")],
+            into: String::from(into),
+            places: Some(proto::Places {
+                places: vec![proto::SegmentAt {
+                    on: String::from("pool-a"),
+                    at: 10,
+                }],
+            }),
+        })
+    };
+    for (by, reported) in [
+        ("w1", merging(&["a", "b"], "ab")),
+        ("w1", merged("ab")),
+        ("w2", merging(&["a", "b"], "ab")),
+    ] {
+        let (outcome, same) = said_again(&state, by, reported);
+        answered_taken(&outcome, &["a", "b"], "ab");
+        assert!(same, "said again, it changes nothing");
+    }
+    let (outcome, _) = said_again(&state, "w1", merging(&["b", "c"], "ab"));
+    assert!(
+        matches!(outcome, Outcome::Refused(_)),
+        "another run into the same name is refused"
+    );
+
+    noted_by(&mut state, "w1", Reported::LetGo(String::from("ab")));
+    noted_by(&mut state, "w2", Reported::LetGo(String::from("ab")));
+    assert_eq!(readers(&state, "ab"), None, "the row goes");
+    for reported in [merging(&["a", "b"], "ab"), merged("ab")] {
+        let (outcome, same) = said_again(&state, "w1", reported);
+        answered_taken(&outcome, &["a", "b"], "ab");
+        assert!(same, "said again after the row went, it changes nothing");
+    }
+}

@@ -1142,7 +1142,7 @@ fn a_log_at_the_newest_rules_takes_its_merges_and_makes_an_older_image_anew() {
         }
         assert_eq!(
             seen.get("Reported::Merged"),
-            Some(&(6, 3)),
+            Some(&(7, 3)),
             "seed {seed}: the merge under a held capture and the one while a hibernation is wanted taken, the one over the live layer refused; of the rows kept, dka's, dkb's, dkb's again once its row went, and dkc's taken, dkb's again refused while its row was kept"
         );
         assert_eq!(
@@ -1152,7 +1152,7 @@ fn a_log_at_the_newest_rules_takes_its_merges_and_makes_an_older_image_anew() {
         );
         assert_eq!(
             seen.get("Reported::Merging"),
-            Some(&(9, 3)),
+            Some(&(10, 3)),
             "seed {seed}: every merge taken claimed first, and dkd's claimed by w1, then by w12 once w1 gave it up; refused: the claims over the live layer, of dkb's again while its row was kept, and w12's of dkd while w1's stood"
         );
         let point_chains: Vec<Vec<String>> = state

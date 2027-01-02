@@ -145,6 +145,7 @@ named! {
     proto::WaitingPairing => "virtax.cluster.WaitingPairing",
     proto::Noted => "virtax.cluster.Noted",
     proto::Repeated => "virtax.cluster.Repeated",
+    proto::Replaced => "virtax.cluster.Replaced",
     proto::ReportOutcomes => "virtax.cluster.ReportOutcomes",
     proto::RoomHanded => "virtax.cluster.RoomHanded",
     proto::PublicPort => "virtax.cluster.PublicPort",
