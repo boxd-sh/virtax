@@ -2756,7 +2756,9 @@ async fn a_byte_order_mark_at_the_start_of_a_files_contents_and_of_a_name_is_kep
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     let shown = text(&output.stdout);
     assert!(shown.contains("\na.txt "), "{shown}");
-    assert!(shown.contains("\n\u{feff}a.txt "), "{shown}");
+    // The mark is written as its three bytes, as a byte that is not UTF-8 is, so that the two names are told apart.
+    assert!(shown.contains("\n\\xef\\xbb\\xbfa.txt "), "{shown}");
+    assert!(!shown.contains('\u{feff}'), "{shown}");
 
     let output = vx(
         api,
@@ -2774,4 +2776,37 @@ async fn a_byte_order_mark_at_the_start_of_a_files_contents_and_of_a_name_is_kep
         .map(|one| one["name"].as_str().expect("a name"))
         .collect();
     assert_eq!(names, ["YS50eHQ=", "77u/YS50eHQ="]);
+}
+
+/// A capture's and a copy's instant comes a moment after the call: their help lines say so, and how to be sure.
+#[test]
+fn a_capture_and_a_copy_say_their_instant_is_a_moment_after_the_call() {
+    let machine = text(&offline(&["machine", "--help"]).stdout);
+    assert!(
+        machine.contains(
+            "Capture a point: the machine's memory and disks at one instant, a moment after the call (vx point wait to be sure)"
+        ),
+        "{machine}"
+    );
+    let disk = text(&offline(&["disk", "--help"]).stdout);
+    assert!(
+        disk.contains(
+            "Create a disk that holds what another one holds at one instant, a moment after the call (vx disk wait to be sure)"
+        ),
+        "{disk}"
+    );
+    let capture = text(&offline(&["machine", "capture", "--help"]).stdout);
+    assert!(
+        capture.starts_with(
+            "Capture a point: the machine's memory and disks at one instant, a moment after the call (vx point wait to be sure)\n"
+        ),
+        "{capture}"
+    );
+    let copy = text(&offline(&["disk", "copy", "--help"]).stdout);
+    assert!(
+        copy.starts_with(
+            "Create a disk that holds what another one holds at one instant, a moment after the call (vx disk wait to be sure)\n"
+        ),
+        "{copy}"
+    );
 }
