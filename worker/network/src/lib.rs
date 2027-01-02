@@ -42,19 +42,15 @@ pub use single_node::{
 };
 pub use virtax_network_maps::{MOST_RULES, MTU, PIN_DIRECTORY, SINGLE_NODE_PIN_DIRECTORY};
 
+pub use outside::keep_unanswered_at_the_edge;
+
 /// Whether the host has the worker's outside table as it was last written
-/// (the rule for `card`, and the set of exactly `nets`): read from nft, by a
-/// caller that holds no lock of the network's.
+/// (the rules for `card`, keyed on `block`): read from nft, by a caller that
+/// holds no lock of the network's.
 ///
 /// # Errors
 ///
 /// When nft cannot be run.
-pub use outside::keep_unanswered_at_the_edge;
-
-pub fn outside_holds(
-    card: &CardName,
-    nets: &std::collections::BTreeSet<std::net::Ipv4Addr>,
-    unanswered: bool,
-) -> Result<bool, Error> {
-    outside::holds(card, nets, unanswered)
+pub fn outside_holds(card: &CardName, block: Block, unanswered: bool) -> Result<bool, Error> {
+    outside::holds(card, block, unanswered)
 }
