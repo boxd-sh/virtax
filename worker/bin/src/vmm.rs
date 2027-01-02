@@ -217,19 +217,24 @@ pub struct Program {
     pub program: PathBuf,
     pub blocks: PathBuf,
     pub assets: Option<PathBuf>,
-    /// What this host's KVM carries of a machine's state, in the vmm's
-    /// words ([`carried_here`]): each vmm started is told it, and none
-    /// learns it in its machine's start. None: each learns it itself.
+    /// What this host's KVM carries and gives a machine, in the vmm's words
+    /// ([`carried_here`]): each vmm started is told it, in a word of its own
+    /// environment that a vmm of another build ignores ([`HOST`]), and none
+    /// learns it in a start or a hold. None: each learns it itself.
     pub carried: Option<String>,
 }
+
+/// The environment word each vmm is told this host's facts in.
+pub const HOST: &str = "VIRTAX_VMM_HOST";
 
 /// How long the vmm is given to say what this host's KVM carries.
 const CARRIED_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// What this host's KVM carries of a machine's state, asked once of the vmm
-/// `program` (`--carried-here`: it makes a machine of its own, some 30 ms),
-/// so that no vmm started here makes one in its machine's start. None, said,
-/// when it cannot say: each vmm then learns it itself.
+/// What this host's KVM carries and gives a machine, asked once of the vmm
+/// `program` (`--carried-here`: it makes machines of its own, some 30 ms
+/// each), so that no vmm started here makes one in a start or a hold. None,
+/// said, when it cannot say all of it (it ends with an error then): each vmm
+/// then learns it itself.
 pub async fn carried_here(program: &Path) -> Option<String> {
     let asked = tokio::process::Command::new(program)
         .arg("--carried-here")
@@ -252,7 +257,7 @@ pub async fn carried_here(program: &Path) -> Option<String> {
         }
     }?;
     let words = said.trim();
-    (!words.is_empty() && !words.contains(char::is_whitespace)).then(|| {
+    (!words.is_empty() && !words.contains(['\n', '\r'])).then(|| {
         tracing::info!(
             carried = words,
             "what this host carries of a machine's state is told each vmm"
@@ -298,12 +303,7 @@ impl Processes for Program {
                     .iter()
                     .flat_map(|assets| [std::ffi::OsStr::new("--assets"), assets.as_os_str()]),
             )
-            .args(self.carried.iter().flat_map(|carried| {
-                [
-                    std::ffi::OsStr::new("--carried"),
-                    std::ffi::OsStr::new(carried),
-                ]
-            }))
+            .envs(self.carried.iter().map(|carried| (HOST, carried)))
             .env(
                 "VIRTAX_LOG",
                 std::env::var("VIRTAX_LOG").unwrap_or_else(|_| "info".into()),
@@ -841,13 +841,16 @@ mod tests {
         let program = directory.path().join("virtax-vmm");
         std::fs::write(
             &program,
-            "#!/bin/sh\nif [ \"$1\" = --carried-here ]; then echo shadow-stacks,indirect-branches; exit 0; fi\necho \"$@\" > \"$2.args\"\n",
+            "#!/bin/sh\nif [ \"$1\" = --carried-here ]; then echo carried=shadow-stacks,indirect-branches msrs=10,1b vmx=none; exit 0; fi\necho \"$@ host=$VIRTAX_VMM_HOST\" > \"$2.args\"\n",
         )
         .expect("the stand-in");
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
             .expect("its mode");
         let carried = carried_here(&program).await;
-        assert_eq!(carried.as_deref(), Some("shadow-stacks,indirect-branches"));
+        assert_eq!(
+            carried.as_deref(),
+            Some("carried=shadow-stacks,indirect-branches msrs=10,1b vmx=none")
+        );
         let socket = directory.path().join("vmm.told.sock");
         Program {
             program,
@@ -870,13 +873,28 @@ mod tests {
         let said = std::fs::read_to_string(&args).expect("its arguments");
         assert!(
             said.trim_end()
-                .ends_with("--carried shadow-stacks,indirect-branches"),
+                .ends_with("host=carried=shadow-stacks,indirect-branches msrs=10,1b vmx=none")
+                && !said.contains("--carried"),
             "{said}"
         );
         assert_eq!(
             carried_here(Path::new("/bin/false")).await,
             None,
             "a vmm that cannot say"
+        );
+        // A vmm that learned nothing ends with an error: nothing is told.
+        let failing = directory.path().join("virtax-vmm-failing");
+        std::fs::write(
+            &failing,
+            "#!/bin/sh\necho carried=nothing msrs=none vmx=none\nexit 1\n",
+        )
+        .expect("the stand-in");
+        std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755))
+            .expect("its mode");
+        assert_eq!(
+            carried_here(&failing).await,
+            None,
+            "a vmm that learned nothing"
         );
     }
 

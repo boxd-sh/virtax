@@ -61,13 +61,14 @@ pub fn msrs_carried() -> Vec<u32> {
     Vec::new()
 }
 
-/// Nothing to learn on arm64: a state carries every register KVM lists.
-pub fn carried_words() -> String {
-    "nothing".into()
+/// Nothing to learn on arm64: a state carries every register KVM lists,
+/// and no MSR and no VMX capability.
+pub fn learned_here() -> anyhow::Result<String> {
+    Ok("carried=nothing msrs=none vmx=none".into())
 }
 
-/// Nothing to be told on arm64 ([`carried_words`]).
-pub fn given_carried(_words: &str) -> anyhow::Result<()> {
+/// Nothing to be told on arm64 ([`learned_here`]).
+pub fn given_host(_words: &str) -> anyhow::Result<()> {
     Ok(())
 }
 

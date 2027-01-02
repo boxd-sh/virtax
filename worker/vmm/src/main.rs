@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use clap::Parser;
 use tonic::transport::Server;
 use tower::Layer;
@@ -15,13 +16,8 @@ use virtax_vmm::{CLOSING, ENDING, SHUTTING};
 struct Flags {
     #[arg(long, required_unless_present = "carried_here")]
     orders: Option<PathBuf>,
-    /// What this host's KVM carries of a machine's state, as the worker
-    /// learned it once (`--carried-here`): no start of this vmm learns it
-    /// again. Learned at the first start when not given.
-    #[arg(long)]
-    carried: Option<String>,
-    /// Says what this host's KVM carries of a machine's state, in the words
-    /// `--carried` takes, and ends.
+    /// Says what this host's KVM carries and gives a machine, in the words
+    /// VIRTAX_VMM_HOST takes, and ends: 0 when all of it was learned.
     #[arg(long)]
     carried_here: bool,
     #[arg(long, default_value = virtax_storage::BLOCKS)]
@@ -40,6 +36,9 @@ fn close_delay() -> Option<Duration> {
         .map(Duration::from_millis)
 }
 
+/// The environment word the worker hands this host's facts in.
+const HOST: &str = "VIRTAX_VMM_HOST";
+
 fn main() -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -53,8 +52,16 @@ fn main() -> ExitCode {
     };
     let flags = Flags::parse();
     if flags.carried_here {
-        println!("{}", virtax_vmm::vm::arch::carried_words());
-        return ExitCode::SUCCESS;
+        return match virtax_vmm::vm::arch::learned_here() {
+            Ok(words) => {
+                println!("{words}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("what this host carries is not learned: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let code = runtime.block_on(async {
         let telemetry = virtax_program::telemetry::init_vmm();
@@ -94,11 +101,17 @@ async fn run(
         Ok(stop) => stop,
         Err(error) => return (Err(error.into()), Closing::Closed),
     };
-    if let Some(words) = &flags.carried
-        && let Err(error) = virtax_vmm::vm::arch::given_carried(words)
+    // What the worker learned once of this host (its KVM's carried state,
+    // MSRs and VMX capabilities): no start and no hold here learns it
+    // again. A word of the vmm's own, which a vmm of another build ignores.
+    if let Some(words) = std::env::var_os(HOST)
+        && let Err(error) = words
+            .to_str()
+            .context("not words")
+            .and_then(virtax_vmm::vm::arch::given_host)
     {
         tracing::warn!(
-            "what the worker says the host carries is not taken, and it is learned at the first start: {error:#}"
+            "what the worker says of this host is not taken, and it is learned here as it is needed: {error:#}"
         );
     }
     let Some(orders_at) = flags.orders.clone() else {

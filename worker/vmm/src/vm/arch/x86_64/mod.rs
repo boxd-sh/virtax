@@ -22,8 +22,8 @@ pub use layout::{COMEBACK, GENERATION, Stretch, ram};
 pub use legacy::{AcpiTimer as Timer, Clock};
 pub use shown::{NotShown, Shown};
 pub use state::{
-    Host, Still, carried_words, chips_early, clock_again, clock_set_again, follow, follow_clock,
-    given_carried, holds_a_hypervisor_now, msrs_carried, msrs_here, processor_as, ran_a_hypervisor,
+    Host, Still, chips_early, clock_again, clock_set_again, follow, follow_clock, given_host,
+    holds_a_hypervisor_now, learned_here, msrs_carried, msrs_here, processor_as, ran_a_hypervisor,
     restore_chips, restore_processor, run_on, save_chips, save_processor, save_processor_as,
     scratch_machines, shown_here, shown_saved, still, vmx_capabilities, vmx_taken,
 };
