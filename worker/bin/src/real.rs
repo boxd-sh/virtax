@@ -1713,13 +1713,17 @@ async fn report_in_order(
                 refused_grant(&repository.agreed().1, granted, &refusal.reason);
             }
             if let Some(virtax_cluster::apply::Outcome::Refused(refusal)) = outcome.as_ref()
-                && let Some(cluster::reported::Reported::Merged(merged)) = &report.reported.reported
+                && let Some(into) = match &report.reported.reported {
+                    Some(cluster::reported::Reported::Merged(merged)) => Some(&merged.into),
+                    Some(cluster::reported::Reported::Merging(merging)) => Some(&merging.into),
+                    _ => None,
+                }
             {
-                tracing::info!(into = %merged.into, reason = %refusal.reason, "the cluster refused a merge");
+                tracing::info!(%into, reason = %refusal.reason, "the cluster refused a merge or its claim");
                 merges_refused
                     .lock()
                     .expect("the refused merges are not poisoned")
-                    .insert(LayerName::from(merged.into.as_str()));
+                    .insert(LayerName::from(into.as_str()));
             }
             tracing::debug!(?outcome, "the cluster took a report");
             for registered in &report.registered {

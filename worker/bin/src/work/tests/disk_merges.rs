@@ -69,7 +69,6 @@ async fn two_small_frozen_layers_of_a_running_disk_are_merged_taken_by_the_recor
         into,
         crate::work::disk_merges::into_of(
             &"worker-0".into(),
-            &VolumeName::from("m.root"),
             &[LayerName::from("m.root.a"), LayerName::from("m.root.b")]
         )
         .0,
@@ -198,7 +197,7 @@ fn the_merge() -> (String, Vec<String>, String) {
     (
         String::from("m.root"),
         run.iter().map(|layer| layer.0.clone()).collect(),
-        crate::work::disk_merges::into_of(&"worker-0".into(), &VolumeName::from("m.root"), &run).0,
+        crate::work::disk_merges::into_of(&"worker-0".into(), &run).0,
     )
 }
 
@@ -834,5 +833,279 @@ async fn an_unfinished_merge_taken_between_the_passs_read_and_its_judgement_is_n
         !forgets(&bench, "gone.root.merged"),
         "a merge the record took is never forgotten"
     );
+    bench.end().await;
+}
+
+fn claims_of(bench: &Bench, into: &str) -> usize {
+    bench
+        .local
+        .registered()
+        .iter()
+        .filter(|change| {
+            matches!(change, crate::state::Change::Merging { into: of, .. } if of.0 == into)
+        })
+        .count()
+}
+
+fn lets_go(bench: &Bench, into: &str) -> bool {
+    bench.local.registered().iter().any(
+        |change| matches!(change, crate::state::Change::LetGo { into: of, .. } if of.0 == into),
+    )
+}
+
+/// A merge is claimed in the record before anything is lent for it or it
+/// is ordered: the claim is registered first, of the very run, by this
+/// worker, and the record's claim ends once it takes the merge.
+#[tokio::test]
+async fn a_merge_is_claimed_before_it_is_lent_or_ordered_and_its_claim_ends_when_taken() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        here.lock().unwrap().merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.local.change(two_small_frozen).unwrap();
+    let (_, run, into) = the_merge();
+    eventually("the record takes the merged layer", || {
+        bench.local.state().volumes[&VolumeName::from("m.root")].frozen
+            == [LayerName::from(into.as_str())]
+    })
+    .await;
+    let registered = bench.local.registered();
+    let claimed = registered.iter().position(|change| {
+        matches!(change, crate::state::Change::Merging { into: of, run: claimed, by }
+            if of.0 == into && claimed.iter().map(|layer| layer.0.as_str()).eq(run.iter().map(String::as_str)) && by.0 == "worker-0")
+    });
+    let merged = registered.iter().position(
+        |change| matches!(change, crate::state::Change::Merged { into: of, .. } if of.0 == into),
+    );
+    assert!(
+        matches!((claimed, merged), (Some(claimed), Some(merged)) if claimed < merged),
+        "claimed, then merged: {claimed:?}, {merged:?}"
+    );
+    assert!(
+        bench.local.state().claims.is_empty(),
+        "the claim ends as the record takes the merge"
+    );
+    bench.end().await;
+}
+
+/// A claim the record refuses (another worker claimed a layer of the run)
+/// lends nothing and orders no merge, and is not asked again at once.
+#[tokio::test]
+async fn a_claim_the_record_refuses_lends_nothing_orders_nothing_and_waits() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        here.lock().unwrap().merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench
+        .local
+        .change(|state| {
+            two_small_frozen(state);
+            state.claims.insert(
+                LayerName::from("m.root.melsewhere"),
+                crate::state::Claim {
+                    run: vec![LayerName::from("m.root.a"), LayerName::from("m.root.b")],
+                    by: "worker-1".into(),
+                },
+            );
+        })
+        .unwrap();
+    let (_, _, into) = the_merge();
+    eventually("the merge is claimed", || claims_of(&bench, &into) == 1).await;
+    tokio::time::sleep(crate::work::TICK * 2 + Duration::from_secs(1)).await;
+    assert!(
+        bench.here.lock().unwrap().merged.is_empty(),
+        "no merge is ordered under a claim refused"
+    );
+    assert!(
+        bench.local.state().merging.is_empty(),
+        "nothing is lent under a claim refused"
+    );
+    assert_eq!(claims_of(&bench, &into), 1, "not claimed again at once");
+    bench.end().await;
+}
+
+/// A merge given up (here the storage server failed it) lets its claim go
+/// in the record, with its layer forgotten.
+#[tokio::test]
+async fn a_merge_given_up_lets_its_claim_go() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        let mut here = here.lock().unwrap();
+        here.merges = true;
+        here.fails_merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.local.change(two_small_frozen).unwrap();
+    let (_, _, into) = the_merge();
+    eventually("the merged layer is forgotten", || forgets(&bench, &into)).await;
+    eventually("the claim is let go", || lets_go(&bench, &into)).await;
+    assert!(
+        bench.local.state().claims.is_empty(),
+        "the record keeps no claim of a merge given up"
+    );
+    bench.end().await;
+}
+
+/// This worker's claim kept in the record with nothing here under it (as
+/// after a start of the worker once the claim was taken), of the very run
+/// its disk's merge wants: taken up, lent and ordered under it, not claimed
+/// again.
+#[tokio::test]
+async fn a_claim_of_this_worker_kept_in_the_record_is_taken_up_as_it_is() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        here.lock().unwrap().merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    let (_, run, into) = the_merge();
+    bench
+        .local
+        .change(|state| {
+            two_small_frozen(state);
+            state.claims.insert(
+                LayerName::from(into.as_str()),
+                crate::state::Claim {
+                    run: run
+                        .iter()
+                        .map(|layer| LayerName::from(layer.as_str()))
+                        .collect(),
+                    by: "worker-0".into(),
+                },
+            );
+        })
+        .unwrap();
+    eventually("the record takes the merged layer", || {
+        bench.local.state().volumes[&VolumeName::from("m.root")].frozen
+            == [LayerName::from(into.as_str())]
+    })
+    .await;
+    assert_eq!(claims_of(&bench, &into), 0, "not claimed again");
+    bench.end().await;
+}
+
+/// A claim of this worker's in the record that nothing here takes up (no
+/// merge of it under way, none the storage server holds unfinished): given
+/// up by a let-go once CLAIM_LEFT has passed, so that no run stays claimed
+/// by a worker that forgot it.
+#[tokio::test]
+async fn a_claim_of_this_worker_that_nothing_here_takes_up_is_given_up() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        here.lock().unwrap().merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    let into = LayerName::from("gone.root.mforgotten");
+    bench
+        .local
+        .change(|state| {
+            state.claims.insert(
+                into.clone(),
+                crate::state::Claim {
+                    run: vec![
+                        LayerName::from("gone.root.a"),
+                        LayerName::from("gone.root.b"),
+                    ],
+                    by: "worker-0".into(),
+                },
+            );
+        })
+        .unwrap();
+    tokio::time::sleep(crate::work::TICK).await;
+    assert!(
+        !lets_go(&bench, &into.0),
+        "kept a while: a pass may take it up"
+    );
+    tokio::time::timeout(crate::work::CLAIM_LEFT + crate::work::TICK * 3, async {
+        while !lets_go(&bench, &into.0) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the claim nothing takes up is let go");
+    assert!(
+        bench.local.state().claims.is_empty(),
+        "the record keeps it no more"
+    );
+    assert!(forgets(&bench, &into.0), "its layer is forgotten");
+    bench.end().await;
+}
+
+/// A claim the record never shows, nor refuses (it ended the claim, as it
+/// does once its worker has no namer of the run any more): given up once
+/// CLAIM_LEFT has passed, nothing lent and no merge ordered, so that it
+/// does not stay among the merges under way.
+#[tokio::test]
+async fn a_claim_the_record_never_shows_is_given_up_unlent() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        local.hold_claims(true);
+        here.lock().unwrap().merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.local.change(two_small_frozen).unwrap();
+    let (_, _, into) = the_merge();
+    eventually("the merge is claimed", || claims_of(&bench, &into) == 1).await;
+    tokio::time::timeout(crate::work::CLAIM_LEFT + crate::work::TICK * 3, async {
+        while !lets_go(&bench, &into) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the claim never shown is let go");
+    assert!(
+        bench.here.lock().unwrap().merged.is_empty(),
+        "no merge is ordered"
+    );
+    assert!(bench.local.state().merging.is_empty(), "nothing is lent");
+    bench.end().await;
+}
+
+/// A claim the record takes only once its disk is open here no more (the
+/// machine moved meanwhile): given up, nothing lent and no merge ordered.
+#[tokio::test]
+async fn a_claim_taken_once_its_disk_is_here_no_more_is_given_up_unlent() {
+    let bench = Bench::prepared(Silences::default(), |_, local, here| {
+        local.at_rules(virtax_cluster::rules::SEVENTEENTH);
+        local.hold_claims(true);
+        here.lock().unwrap().merges = true;
+    })
+    .await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.local.change(two_small_frozen).unwrap();
+    let (_, _, into) = the_merge();
+    eventually("the merge is claimed", || claims_of(&bench, &into) == 1).await;
+    bench
+        .local
+        .change(|state| {
+            let volume = state
+                .volumes
+                .get_mut(&VolumeName::from("m.root"))
+                .expect("the machine's disk");
+            volume.open = Some("worker-1".into());
+            volume.held = None;
+        })
+        .unwrap();
+    bench.local.hold_claims(false);
+    eventually("the claim is let go", || lets_go(&bench, &into)).await;
+    assert!(
+        bench.here.lock().unwrap().merged.is_empty(),
+        "no merge is ordered"
+    );
+    assert!(bench.local.state().merging.is_empty(), "nothing is lent");
     bench.end().await;
 }
