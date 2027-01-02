@@ -526,6 +526,62 @@ async fn a_host_removed_while_its_machine_wakes_never_reaches_the_machine() {
     ingress.stop().await;
 }
 
+/// An http host's request held while its machine wakes is never passed on
+/// once the host is removed: over HTTP/2 too, where a request is carried
+/// apart from its connection. The host goes first, its connection ends, and
+/// only then does the machine run.
+#[tokio::test]
+async fn an_http_hosts_request_held_while_its_machine_wakes_never_reaches_it_once_the_host_is_gone()
+{
+    let at = address(107);
+    let made = certificate(&["*.example.test"]);
+    let (port, dialed) = counted(at).await;
+    let http = host(
+        "h",
+        "h.example.test",
+        Mode::Http,
+        "sleeping",
+        port,
+        "wakes = true",
+    );
+    let ingress = Ingress::start(
+        at,
+        &[hibernated(at, "hibernated"), http, certificate_entry(&made)].concat(),
+    )
+    .await;
+    let stream = tls(at, "h.example.test", &[b"h2"]).await.unwrap();
+    let (mut send, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    let connection = tokio::spawn(connection);
+    let asked = tokio::spawn(async move {
+        let request = Request::get("https://h.example.test/")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        send.send_request(request).await
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !asked.is_finished(),
+        "the request is held while its machine wakes"
+    );
+
+    ingress.change(&[hibernated(at, "hibernated"), certificate_entry(&made)].concat());
+    let _ended = tokio::time::timeout(ENDING, connection)
+        .await
+        .expect("the connection ends once its host is gone");
+    ingress.change(&[hibernated(at, "running"), certificate_entry(&made)].concat());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        dialed.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the http host's machine was never dialed"
+    );
+}
+
 #[tokio::test]
 async fn an_http2_connections_streams_go_where_its_host_points_and_end_with_it() {
     let at = address(78);
