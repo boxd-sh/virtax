@@ -1580,6 +1580,9 @@ pub struct Worker<C, P> {
     /// give what this worker's view gives, each with whether it still waits
     /// and whether its waiting reason says so.
     agreeing: BTreeMap<VolumeName, Arc<Agreeing>>,
+    /// What this worker said of the disks whose maker the cluster holds
+    /// dead, in its place: said once while the maker stays so.
+    said_for_dead: BTreeMap<VolumeName, String>,
     /// The frozen layers this worker's view last had of each volume open or
     /// followed here: from the tenth rules, a layer the record takes out of
     /// a chain (one that holds nothing) is taken out here too.
@@ -4612,6 +4615,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             making: Arc::default(),
             unmade: Started::default(),
             agreeing: BTreeMap::new(),
+            said_for_dead: BTreeMap::new(),
             chains: BTreeMap::new(),
             captured: BTreeSet::new(),
             asked: None,
@@ -6299,6 +6303,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.freeze_what_the_state_froze(&state);
         self.unchain_what_the_state_dropped(&state);
         self.make_disks(&state);
+        self.say_for_dead_maker(&state);
         self.route();
         self.shared
             .in_the_background(Background::ForgetConnections, Shared::forget_connections);
@@ -7002,6 +7007,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 tracing::info!(%disk, "a disk being made here is gone: its make ends, and its places are given back once it has");
             }
         }
+        self.put_back_own_words(state);
         let node = self.shared.node();
         for (disk, making) in state.making.iter().filter(|(_, making)| making.on == node) {
             match &making.step {
@@ -7021,6 +7027,64 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     layer,
                     before,
                 } => self.make_disk(state, disk, source, layer, before),
+            }
+        }
+    }
+
+    /// Says, on each disk being made whose maker the cluster holds dead,
+    /// that it waits for that worker, once while it stays dead: on the
+    /// worker with the lowest name the cluster holds alive alone (the
+    /// state's `maker_dead`). Nothing is taken away here: the maker takes
+    /// these words away, with its own put back, once the cluster holds it
+    /// alive (`put_back_own_words`), or the worker the making passes to,
+    /// whose disks they then are.
+    fn say_for_dead_maker(&mut self, state: &State) {
+        self.said_for_dead
+            .retain(|disk, said| state.maker_dead.get(disk) == Some(said));
+        for (disk, why) in &state.maker_dead {
+            if self.said_for_dead.contains_key(disk) {
+                continue;
+            }
+            self.said_for_dead.insert(disk.clone(), why.clone());
+            if state.disks_waiting.get(disk) == Some(why) {
+                continue;
+            }
+            tracing::info!(%disk, why, "a disk waits for a worker the cluster holds dead");
+            self.shared.parts.cluster.register(Change::DiskWaiting {
+                disk: disk.clone(),
+                why: Some(why.clone()),
+            });
+        }
+    }
+
+    /// The maker's own words on its disks, once the cluster holds it alive:
+    /// put back where the cluster holds others (another worker's, said while
+    /// the cluster held this one dead, or left from before this program
+    /// started), and never over its own still on their way. While the
+    /// cluster holds it dead it puts nothing back, so that it and the
+    /// worker that speaks for it never alternate.
+    fn put_back_own_words(&self, state: &State) {
+        let cluster = &self.shared.parts.cluster;
+        let Some(said) = cluster.disk_said() else {
+            return;
+        };
+        let node = self.shared.node();
+        let here = state
+            .making
+            .iter()
+            .filter(|(_, making)| making.on == node)
+            .map(|(disk, _)| disk);
+        said.keep_only(here.clone());
+        if !state.alive_here {
+            return;
+        }
+        for disk in here {
+            if let Some(why) = said.put_back(disk, state.disks_waiting.get(disk)) {
+                tracing::info!(%disk, ?why, "the disk's own words are put back");
+                cluster.register(Change::DiskWaiting {
+                    disk: disk.clone(),
+                    why,
+                });
             }
         }
     }

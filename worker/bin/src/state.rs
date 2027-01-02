@@ -368,6 +368,15 @@ pub struct State {
     /// a store that is gone. Only machines that name one are here.
     #[serde(default)]
     pub unfilled: BTreeMap<MachineId, String>,
+    /// Whether the cluster holds this worker alive: the worker that makes
+    /// disks puts its own words back on them only then.
+    #[serde(default)]
+    pub alive_here: bool,
+    /// The disks being made whose maker the cluster holds dead, with what
+    /// this worker says of each: only on the worker with the lowest name the
+    /// cluster holds alive, which says it in the maker's place.
+    #[serde(default)]
+    pub maker_dead: BTreeMap<VolumeName, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -799,6 +808,8 @@ impl State {
             stated: BTreeSet::new(),
             memory_placed: BTreeSet::new(),
             unfilled: BTreeMap::new(),
+            alive_here: false,
+            maker_dead: BTreeMap::new(),
         }
     }
 

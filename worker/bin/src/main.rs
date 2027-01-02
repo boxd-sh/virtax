@@ -3,6 +3,7 @@ mod cluster;
 mod config;
 mod console;
 mod control;
+mod disk_said;
 mod dns;
 mod ending;
 mod fits;

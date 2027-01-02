@@ -18,6 +18,7 @@ use super::hibernation::{
 use super::*;
 use crate::real::{Fitted, Real};
 
+mod dead_maker;
 mod guest;
 mod panics;
 mod record;
@@ -690,6 +691,21 @@ impl Bench {
             running.runtime.shutdown_background();
         }
         side.start_worker(&self.common, &self.stop);
+    }
+
+    /// Stops side `side`'s worker program, as a worker powered off does:
+    /// its view of the cluster and its storage server go on.
+    async fn stop_worker(&mut self, side: usize) {
+        if let Some(running) = self.sides[side].worker.take() {
+            running.stop.cancel();
+            let _ = running.working.await;
+            running.runtime.shutdown_background();
+        }
+    }
+
+    /// Starts side `side`'s worker program again after [`Bench::stop_worker`].
+    fn start_worker(&mut self, side: usize) {
+        self.sides[side].start_worker(&self.common, &self.stop);
     }
 
     async fn down(mut self) {
@@ -2192,6 +2208,10 @@ mod slowed {
 
         fn register(&self, change: Change) {
             self.0.register(change)
+        }
+
+        fn disk_said(&self) -> Option<&crate::disk_said::DiskSaid> {
+            self.0.disk_said()
         }
 
         fn image_as_agreed(

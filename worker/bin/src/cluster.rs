@@ -280,6 +280,12 @@ pub trait Cluster: Send + Sync + 'static {
 
     fn register(&self, change: Change);
 
+    /// What this worker said of why the disks it makes wait, where the
+    /// cluster keeps it: none for one that does not.
+    fn disk_said(&self) -> Option<&crate::disk_said::DiskSaid> {
+        None
+    }
+
     /// The layer the agreed state names for the image `digest` that the
     /// disk `disk` is made of, and whether the disk is the one that makes
     /// it: what an image's layer is written under, which a view holding this
