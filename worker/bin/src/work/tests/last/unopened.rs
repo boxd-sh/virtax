@@ -588,3 +588,40 @@ async fn a_machine_whose_register_this_host_does_not_take_cannot_run_here_at_onc
     assert_eq!(answer(&coming), crate::work::runs::Answer::DoesNot);
     coming.end().await;
 }
+
+/// A machine switched here whose processors were shown what this host's
+/// cannot show can never run here, as one whose register this host's KVM
+/// does not take: its disks are given back, and this worker says at once
+/// that it cannot run it, naming what its processors lack, so that the
+/// worker it moved from has it back now. Nothing is called off: the machine
+/// runs on where it came from.
+#[tokio::test]
+async fn a_machine_whose_processors_were_shown_more_than_this_host_shows_cannot_run_here_at_once() {
+    let mut coming = coming_built(Some(built())).await;
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    *coming.processes.starts.cannot_show.lock().unwrap() =
+        Some(vec![String::from("leaf 0x7.0 Ecx 0x40 (bit 6)")]);
+    handed_over(&mut coming).await;
+    let switched = Instant::now();
+    switched_from_worker_0(&coming);
+    let refused = cannot_run(&mut coming, Duration::from_secs(15)).await;
+    let held = switched.elapsed();
+    assert!(
+        held < crate::work::BACK_AFTER,
+        "it says so within {held:?} of the switch, before the worker it left would ask it back of its own ({:?})",
+        crate::work::BACK_AFTER
+    );
+    let why = crate::work::cannot_run_there(&refused).unwrap_or_default();
+    assert!(
+        why.contains("its processors lack what the machine's processors were shown: leaf 0x7.0 Ecx 0x40 (bit 6)"),
+        "{why}"
+    );
+    let orders = disk_orders(&coming);
+    assert!(
+        orders.contains(&"give up") && !orders.contains(&"resume"),
+        "its disks are given back and never resumed here: {orders:?}"
+    );
+    assert_eq!(answer(&coming), crate::work::runs::Answer::DoesNot);
+    coming.end().await;
+}

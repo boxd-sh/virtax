@@ -25,6 +25,7 @@ use super::*;
 mod fits;
 mod leaked;
 mod named;
+mod never_here;
 mod no_room;
 mod order;
 mod run;

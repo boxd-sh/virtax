@@ -1296,6 +1296,52 @@ fn a_register_this_host_does_not_take_is_said_as_such_and_any_other_failure_cann
     );
 }
 
+/// A start or a restore refused for what the machine's processors were shown
+/// that this host's cannot show says so with each named (CannotShow), under
+/// whatever context it gathered on its way: the worker gives such a start up
+/// at once, where any other may be tried again.
+#[test]
+fn what_this_host_cannot_show_is_said_as_such_at_a_start() {
+    let refused = anyhow::Error::new(crate::vm::CannotShow(vec![String::from(
+        "leaf 0x7.0 Ecx 0x40 (bit 6)",
+    )]))
+    .context("processor 0");
+    let status = super::not_started(&refused);
+    let cannot =
+        virtax_program::failure_detail::<proto::CannotShow>(&status, "virtax.vmm.CannotShow")
+            .expect("named as what this host cannot show");
+    assert_eq!(cannot.lacks, ["leaf 0x7.0 Ecx 0x40 (bit 6)"]);
+    assert!(status.message().contains("leaf 0x7.0 Ecx 0x40 (bit 6)"));
+    assert!(
+        virtax_program::failure_detail::<virtax_machine::proto::CannotStart>(
+            &status,
+            "virtax.machine.CannotStart"
+        )
+        .is_none(),
+        "not an end that may pass"
+    );
+}
+
+/// A start or a restore refused for a state not of the machine as it is made
+/// says so in its own kind (StateUnlike), never as what this host lacks.
+#[test]
+fn a_state_not_of_the_machine_is_said_as_such_at_a_start() {
+    const WHY: &str = "the state was made with a gic-v2 and the machine needs a gic-v3";
+    let refused =
+        anyhow::Error::new(crate::vm::StateUnlike(String::from(WHY))).context("the chips");
+    let status = super::not_started(&refused);
+    let unlike =
+        virtax_program::failure_detail::<proto::StateUnlike>(&status, "virtax.vmm.StateUnlike")
+            .expect("named as a state not of the machine");
+    assert_eq!(unlike.why, WHY);
+    assert_eq!(status.message(), WHY);
+    assert!(
+        virtax_program::failure_detail::<proto::CannotShow>(&status, "virtax.vmm.CannotShow")
+            .is_none(),
+        "not said as what this host lacks"
+    );
+}
+
 /// Sets the taken machine's phase and whether its pause holds it still, and
 /// tells whoever watches the holding.
 fn phase_of(orders: &Orders, phase: Phase, still: bool) {

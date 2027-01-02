@@ -925,13 +925,13 @@ fn count_as(vcpu: &VcpuFd, saved: &saved::Processor) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Refuses a state whose processors were shown what this host's cannot
+/// show, each named ([`crate::vm::CannotShow`]): it never runs here.
 fn check_features(saved: &[kvm_cpuid_entry2], host: &CpuId) -> anyhow::Result<()> {
     let missing = Shown::of_machine(saved).lacks(&Shown::of_host(host));
-    anyhow::ensure!(
-        missing.is_empty(),
-        "this host's processor lacks features the machine uses: {}",
-        missing.join(", ")
-    );
+    if !missing.is_empty() {
+        return Err(crate::vm::CannotShow(missing).into());
+    }
     Ok(())
 }
 
@@ -1395,6 +1395,10 @@ mod tests {
         let refused =
             check_features(&[entry(1, 0b1010, 0)], &host).expect_err("the host lacks bit 3");
         assert!(refused.to_string().contains("0x8"), "{refused}");
+        let cannot = refused
+            .downcast_ref::<crate::vm::CannotShow>()
+            .expect("a refusal of its own kind, what it lacks named");
+        assert_eq!(cannot.0, ["leaf 0x1.0 Ecx 0x8 (bit 3)"]);
     }
 
     #[test]

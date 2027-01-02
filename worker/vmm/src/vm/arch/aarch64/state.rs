@@ -248,11 +248,9 @@ pub fn restore_processor(
         "the state holds no registers of an arm64 processor"
     );
     let missing = shown_of(saved).lacks(&host.shown);
-    anyhow::ensure!(
-        missing.is_empty(),
-        "this host's processor lacks what the machine was shown: {}",
-        missing.join(", ")
-    );
+    if !missing.is_empty() {
+        return Err(crate::vm::CannotShow(missing).into());
+    }
     for register in &saved.registers {
         vcpu.set_one_reg(register.id, &register.value)
             .map_err(anyhow::Error::from)
@@ -349,12 +347,17 @@ fn named(controller: saved::InterruptController) -> &'static str {
 
 pub fn restore_chips(_vm: &VmFd, irqchip: &Irqchip, saved: &saved::Chips) -> anyhow::Result<()> {
     let was = saved.interrupt_controller();
-    anyhow::ensure!(
-        was == irqchip.controller(),
-        "the state is of a machine with a {}, and this one is built with a {}: a machine keeps its interrupt controller for life",
-        named(was),
-        named(irqchip.controller())
-    );
+    // The worker builds the interrupt controller the machine's needs name,
+    // on any host: a state made with another is not of the machine as it is
+    // made, and is refused wherever it is restored.
+    if was != irqchip.controller() {
+        return Err(crate::vm::StateUnlike(format!(
+            "the state was made with a {} and the machine needs a {}",
+            named(was),
+            named(irqchip.controller())
+        ))
+        .into());
+    }
     match irqchip {
         Irqchip::V3(chip) => {
             anyhow::ensure!(
