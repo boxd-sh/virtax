@@ -1171,6 +1171,16 @@ impl Hearing {
         taken
     }
 
+    /// For tests: whether the word that `volume` is let go is held here for
+    /// a merge of it under way.
+    #[cfg(test)]
+    pub fn holds_let_go(&self, volume: &VolumeName) -> bool {
+        self.held_lets_go
+            .lock()
+            .expect("the held lets-go are not poisoned")
+            .contains_key(volume)
+    }
+
     /// Takes the merges the storage server said it holds unfinished on any
     /// volume but `volumes`: each is taken once a conversation.
     pub fn take_unfinished_but(

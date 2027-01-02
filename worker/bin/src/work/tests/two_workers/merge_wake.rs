@@ -11,12 +11,10 @@ use virtax_storage::engine::merge_held;
 
 use super::*;
 
-const MACHINE: &str = "mch-mw";
 /// How much slower than a wake with no merge a wake with a merge held may
 /// be: one round of the record for its `asked_on` to end the held let-go,
 /// measured 45 to 70 ms, with room for a loaded host.
 const WAKE_SLACK: Duration = Duration::from_millis(200);
-const DISK: &str = "dsk-mch-mw";
 
 impl Bench {
     async fn hibernate(&self, machine: &str) {
@@ -92,6 +90,98 @@ impl Bench {
     }
 }
 
+impl Bench {
+    /// Waits until worker-0 holds the word that the disk is let go, for the
+    /// merge held: the restart is then inside the hold, never after its
+    /// bound said the word.
+    async fn until_worker_0_holds_the_let_go(&self, disk: &str) {
+        let holds = tokio::time::timeout(PATIENCE, async {
+            loop {
+                let shared = self.sides[0].shared.lock().unwrap().clone();
+                if shared.is_some_and(|shared| {
+                    shared
+                        .parts
+                        .link
+                        .heard
+                        .holds_let_go(&VolumeName::from(disk))
+                }) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            holds.is_ok(),
+            "worker-0 holds the let-go of {disk} for the merge held"
+        );
+    }
+
+    /// Until worker-0 holds the let-go of `disk` for the merge held, or has
+    /// said it already (the record no longer has the disk held by
+    /// worker-0): which of the two, first.
+    async fn until_worker_0_holds_or_says_the_let_go(&self, disk: &str) -> LetGo {
+        let volume = VolumeName::from(disk);
+        let answered = tokio::time::timeout(PATIENCE, async {
+            loop {
+                let shared = self.sides[0].shared.lock().unwrap().clone();
+                if shared.is_some_and(|shared| shared.parts.link.heard.holds_let_go(&volume)) {
+                    return LetGo::Held;
+                }
+                let held_by = self
+                    .agreed()
+                    .table::<virtax_cluster::state::Volumes>()
+                    .get(&String::from(disk))
+                    .and_then(|found| found.held.clone());
+                if held_by.as_deref() != Some("worker-0") {
+                    return LetGo::Said;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let drops = self.sides[0].shared.lock().unwrap().clone().map(|shared| {
+            shared.parts.link.heard.unanswered(&|order| {
+                    matches!(order, crate::link::Order::Drop { volume: of, .. } if *of == volume)
+                })
+        });
+        answered.unwrap_or_else(|_| {
+            panic!("worker-0 neither holds nor says the let-go of {disk}; its Drops unanswered: {drops:?}")
+        })
+    }
+
+    /// Just before worker-0 starts again inside its held let-go: the record
+    /// still has the disk held by worker-0 (no Dropped said) and the merge is
+    /// still at its hold, unanswered. A let-go said by its bound before the
+    /// restart would pass the test without the restart's path.
+    async fn still_holding(&self, held: &Arc<merge_held::Hold>, disk: &str) {
+        let held_by = self
+            .agreed()
+            .table::<virtax_cluster::state::Volumes>()
+            .get(&String::from(disk))
+            .and_then(|volume| volume.held.clone());
+        assert_eq!(
+            held_by.as_deref(),
+            Some("worker-0"),
+            "the disk is still held by worker-0 as it starts again: no Dropped said"
+        );
+        let held = Arc::clone(held);
+        assert!(
+            !blocking(move || held.done(Duration::ZERO)).await,
+            "the merge is still unanswered as worker-0 starts again"
+        );
+    }
+}
+
+/// What became of worker-0's let-go of a disk whose merge is held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LetGo {
+    /// Held for the merge.
+    Held,
+    /// Said already.
+    Said,
+}
+
 /// How the held merge is ended.
 #[derive(Clone, Copy, Debug)]
 enum End {
@@ -106,28 +196,29 @@ async fn blocking(look: impl FnOnce() -> bool + Send + 'static) -> bool {
 
 async fn a_wake_elsewhere_while_a_merge_is_held(place: u8, end: End) {
     let bench = Bench::up(place, None).await;
+    let (machine, disk) = (format!("mch-mw-{place}"), format!("dsk-mch-mw-{place}"));
     assert!(
         virtax_cluster::rules::seventeenth_number(virtax_cluster::rules_of(&bench.agreed())),
         "the bench's cluster is at rules 17"
     );
-    bench.machine(MACHINE, "worker-0").await;
+    bench.machine(machine.as_str(), "worker-0").await;
     let serves = bench.serves();
-    let writing = Writing::start(MACHINE, DISK, &serves);
+    let writing = Writing::start(machine.as_str(), disk.as_str(), &serves);
     bench.ok("the first writes", writing.until_written(LEG / 4).await);
     // The wake on the other worker with no merge under way, and back.
     let without = bench
-        .hibernated_and_woken_on(&writing, MACHINE, "worker-1")
+        .hibernated_and_woken_on(&writing, machine.as_str(), "worker-1")
         .await;
     bench.ok(
         "the writes on worker-1",
         writing.until_written(LEG / 4).await,
     );
     bench
-        .hibernated_and_woken_on(&writing, MACHINE, "worker-0")
+        .hibernated_and_woken_on(&writing, machine.as_str(), "worker-0")
         .await;
     // The next merge of the disk is held once its layer is whole, and the
     // disk frozen again until worker-0 orders one.
-    let held = Arc::new(merge_held::hold(DISK));
+    let held = Arc::new(merge_held::hold(disk.as_str()));
     let mut rounds = 0;
     loop {
         bench.ok(
@@ -144,18 +235,18 @@ async fn a_wake_elsewhere_while_a_merge_is_held(place: u8, end: End) {
         rounds += 1;
         assert!(
             rounds < 20,
-            "a merge of {DISK} is ordered and held: {:?}",
-            bench.layers_of(DISK)
+            "a merge of {disk} is ordered and held: {:?}",
+            bench.layers_of(disk.as_str())
         );
         bench
-            .hibernated_and_woken_on(&writing, MACHINE, "worker-0")
+            .hibernated_and_woken_on(&writing, machine.as_str(), "worker-0")
             .await;
     }
-    let before = bench.layers_of(DISK);
+    let before = bench.layers_of(disk.as_str());
     // Hibernated with the merge in flight, its let-go held for it; then the
     // wake on the other worker.
     let with = bench
-        .hibernated_and_woken_on(&writing, MACHINE, "worker-1")
+        .hibernated_and_woken_on(&writing, machine.as_str(), "worker-1")
         .await;
     eprintln!(
         "a wake on worker-1 took {without:?} with no merge, {with:?} with a merge held on worker-0"
@@ -178,7 +269,7 @@ async fn a_wake_elsewhere_while_a_merge_is_held(place: u8, end: End) {
     // place sealed; one it does not name is left no place.
     let settled = tokio::time::timeout(PATIENCE, async {
         loop {
-            let merged = bench.merged_of(DISK);
+            let merged = bench.merged_of(disk.as_str());
             let half = merged.iter().any(|(_, sealed)| !sealed);
             let new: Vec<&String> = merged
                 .iter()
@@ -207,8 +298,8 @@ async fn a_wake_elsewhere_while_a_merge_is_held(place: u8, end: End) {
     let Ok((merged, taken)) = settled else {
         bench.fail(&format!(
             "after the held merge ends ({end:?}), the record has it half: merged layers {:?}, the chain {:?}",
-            bench.merged_of(DISK),
-            bench.layers_of(DISK)
+            bench.merged_of(disk.as_str()),
+            bench.layers_of(disk.as_str())
         ));
     };
     eprintln!(
@@ -243,14 +334,15 @@ async fn a_wake_elsewhere_while_a_merge_is_held_is_no_slower_and_the_merge_faile
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_started_again_while_its_let_go_waits_for_a_merge_lets_a_wake_elsewhere_start() {
     let mut bench = Bench::up(21, None).await;
-    bench.machine(MACHINE, "worker-0").await;
+    let (machine, disk) = (String::from("mch-mw-21"), String::from("dsk-mch-mw-21"));
+    bench.machine(machine.as_str(), "worker-0").await;
     let serves = bench.serves();
-    let writing = Writing::start(MACHINE, DISK, &serves);
+    let writing = Writing::start(machine.as_str(), disk.as_str(), &serves);
     bench.ok("the first writes", writing.until_written(LEG / 4).await);
     bench
-        .hibernated_and_woken_on(&writing, MACHINE, "worker-0")
+        .hibernated_and_woken_on(&writing, machine.as_str(), "worker-0")
         .await;
-    let held = Arc::new(merge_held::hold(DISK));
+    let held = Arc::new(merge_held::hold(disk.as_str()));
     let mut rounds = 0;
     loop {
         bench.ok(
@@ -267,23 +359,25 @@ async fn a_worker_started_again_while_its_let_go_waits_for_a_merge_lets_a_wake_e
         rounds += 1;
         assert!(
             rounds < 20,
-            "a merge of {DISK} is ordered and held: {:?}",
-            bench.layers_of(DISK)
+            "a merge of {disk} is ordered and held: {:?}",
+            bench.layers_of(disk.as_str())
         );
         bench
-            .hibernated_and_woken_on(&writing, MACHINE, "worker-0")
+            .hibernated_and_woken_on(&writing, machine.as_str(), "worker-0")
             .await;
     }
     writing.moving(true);
-    bench.hibernate(MACHINE).await;
-    bench.until_hibernated(MACHINE).await;
+    bench.hibernate(machine.as_str()).await;
+    bench.until_worker_0_holds_the_let_go(&disk).await;
     // Inside the let-go's hold (the merge is held): worker-0's program
     // starts again, its held word gone with it.
+    bench.still_holding(&held, &disk).await;
     bench.restart_worker(0).await;
+    bench.until_hibernated(machine.as_str()).await;
     let asked = Instant::now();
-    bench.wake_on(MACHINE, "worker-1").await;
+    bench.wake_on(machine.as_str(), "worker-1").await;
     bench
-        .until_on(MACHINE, "worker-1", model::Phase::Running)
+        .until_on(machine.as_str(), "worker-1", model::Phase::Running)
         .await;
     eprintln!(
         "a wake on worker-1 after worker-0 started again inside its held let-go took {:?}",
@@ -309,14 +403,15 @@ async fn a_worker_started_again_while_its_let_go_waits_for_a_merge_lets_a_wake_e
 async fn a_worker_started_again_while_its_let_go_waits_lets_go_of_a_disk_unwritten_since_its_freeze()
  {
     let mut bench = Bench::up(22, None).await;
-    bench.machine(MACHINE, "worker-0").await;
+    let (machine, disk) = (String::from("mch-mw-22"), String::from("dsk-mch-mw-22"));
+    bench.machine(machine.as_str(), "worker-0").await;
     let serves = bench.serves();
-    let writing = Writing::start(MACHINE, DISK, &serves);
+    let writing = Writing::start(machine.as_str(), disk.as_str(), &serves);
     bench.ok("the first writes", writing.until_written(LEG / 4).await);
     bench
-        .hibernated_and_woken_on(&writing, MACHINE, "worker-0")
+        .hibernated_and_woken_on(&writing, machine.as_str(), "worker-0")
         .await;
-    let held = Arc::new(merge_held::hold(DISK));
+    let held = Arc::new(merge_held::hold(disk.as_str()));
     let mut rounds = 0;
     loop {
         writing.pause(false);
@@ -327,7 +422,7 @@ async fn a_worker_started_again_while_its_let_go_waits_lets_go_of_a_disk_unwritt
         // Nothing written from here: the next hibernation freezes nothing.
         writing.pause(true);
         bench
-            .hibernated_and_woken_on(&writing, MACHINE, "worker-0")
+            .hibernated_and_woken_on(&writing, machine.as_str(), "worker-0")
             .await;
         let reached = {
             let held = Arc::clone(&held);
@@ -339,24 +434,26 @@ async fn a_worker_started_again_while_its_let_go_waits_lets_go_of_a_disk_unwritt
         rounds += 1;
         assert!(
             rounds < 20,
-            "a merge of {DISK} is ordered and held: {:?}",
-            bench.layers_of(DISK)
+            "a merge of {disk} is ordered and held: {:?}",
+            bench.layers_of(disk.as_str())
         );
     }
-    let chain = bench.layers_of(DISK);
+    let chain = bench.layers_of(disk.as_str());
     writing.moving(true);
-    bench.hibernate(MACHINE).await;
-    bench.until_hibernated(MACHINE).await;
+    bench.hibernate(machine.as_str()).await;
+    bench.until_worker_0_holds_the_let_go(&disk).await;
     assert_eq!(
-        bench.layers_of(DISK),
+        bench.layers_of(disk.as_str()),
         chain,
         "a disk not written is not frozen by its hibernation"
     );
+    bench.still_holding(&held, &disk).await;
     bench.restart_worker(0).await;
+    bench.until_hibernated(machine.as_str()).await;
     let asked = Instant::now();
-    bench.wake_on(MACHINE, "worker-1").await;
+    bench.wake_on(machine.as_str(), "worker-1").await;
     bench
-        .until_on(MACHINE, "worker-1", model::Phase::Running)
+        .until_on(machine.as_str(), "worker-1", model::Phase::Running)
         .await;
     eprintln!(
         "a wake on worker-1 of a disk unwritten since its freeze, after worker-0 started again inside its held let-go, took {:?}",
@@ -374,23 +471,22 @@ async fn a_worker_started_again_while_its_let_go_waits_lets_go_of_a_disk_unwritt
     bench.down().await;
 }
 
-/// As the two above for a stop: the machine stopped while a merge of its
-/// disk is held, its disk written since its last freeze (a stop freezes
-/// nothing, so its live layer holds what was written in this worker's
-/// store), and worker-0's program started again inside the held let-go. A
-/// start asked on worker-1 still starts there.
+/// A worker started again inside a let-go held for a merge, with no wake
+/// asked anywhere: the disk of its machine hibernated here is let go of all
+/// the same, at its first pass, so that nothing later waits on a word the
+/// worker that held it no longer has.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_worker_started_again_while_a_stops_let_go_waits_for_a_merge_lets_a_start_elsewhere_start()
- {
-    let mut bench = Bench::up(23, None).await;
-    bench.machine(MACHINE, "worker-0").await;
+async fn a_worker_started_again_inside_a_held_let_go_lets_its_hibernated_disk_go_unasked() {
+    let mut bench = Bench::up(24, None).await;
+    let (machine, disk) = (String::from("mch-mw-24"), String::from("dsk-mch-mw-24"));
+    bench.machine(machine.as_str(), "worker-0").await;
     let serves = bench.serves();
-    let writing = Writing::start(MACHINE, DISK, &serves);
+    let writing = Writing::start(machine.as_str(), disk.as_str(), &serves);
     bench.ok("the first writes", writing.until_written(LEG / 4).await);
     bench
-        .hibernated_and_woken_on(&writing, MACHINE, "worker-0")
+        .hibernated_and_woken_on(&writing, machine.as_str(), "worker-0")
         .await;
-    let held = Arc::new(merge_held::hold(DISK));
+    let held = Arc::new(merge_held::hold(disk.as_str()));
     let mut rounds = 0;
     loop {
         bench.ok(
@@ -407,11 +503,80 @@ async fn a_worker_started_again_while_a_stops_let_go_waits_for_a_merge_lets_a_st
         rounds += 1;
         assert!(
             rounds < 20,
-            "a merge of {DISK} is ordered and held: {:?}",
-            bench.layers_of(DISK)
+            "a merge of {disk} is ordered and held: {:?}",
+            bench.layers_of(disk.as_str())
         );
         bench
-            .hibernated_and_woken_on(&writing, MACHINE, "worker-0")
+            .hibernated_and_woken_on(&writing, machine.as_str(), "worker-0")
+            .await;
+    }
+    writing.moving(true);
+    bench.hibernate(machine.as_str()).await;
+    bench.until_worker_0_holds_the_let_go(&disk).await;
+    bench.still_holding(&held, &disk).await;
+    bench.restart_worker(0).await;
+    let held_by = || {
+        bench
+            .agreed()
+            .table::<virtax_cluster::state::Volumes>()
+            .get(&String::from(disk.as_str()))
+            .and_then(|volume| volume.held.clone())
+    };
+    let let_go = tokio::time::timeout(PATIENCE, async {
+        while held_by().is_some() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        let_go.is_ok(),
+        "the hibernated machine's disk is still held by {:?}",
+        held_by()
+    );
+    held.go();
+    let _ = writing.end();
+    bench.down().await;
+}
+
+/// As the two restart tests above, for a stop: the machine stopped while a merge of its
+/// disk is held, its disk written since its last freeze (a stop freezes
+/// nothing, so its live layer holds what was written in this worker's
+/// store), and worker-0's program started again inside the held let-go. A
+/// start asked on worker-1 still starts there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_started_again_while_a_stops_let_go_waits_for_a_merge_lets_a_start_elsewhere_start()
+ {
+    let mut bench = Bench::up(23, None).await;
+    let (machine, disk) = (String::from("mch-mw-23"), String::from("dsk-mch-mw-23"));
+    bench.machine(&machine, "worker-0").await;
+    let serves = bench.serves();
+    let writing = Writing::start(&machine, &disk, &serves);
+    bench.ok("the first writes", writing.until_written(LEG / 4).await);
+    bench
+        .hibernated_and_woken_on(&writing, &machine, "worker-0")
+        .await;
+    let held = Arc::new(merge_held::hold(&disk));
+    let mut rounds = 0;
+    loop {
+        bench.ok(
+            "the writes on worker-0",
+            writing.until_written(LEG / 4).await,
+        );
+        let reached = {
+            let held = Arc::clone(&held);
+            blocking(move || held.reached(Duration::from_secs(2))).await
+        };
+        if reached {
+            break;
+        }
+        rounds += 1;
+        assert!(
+            rounds < 20,
+            "a merge of {disk} is ordered and held: {:?}",
+            bench.layers_of(&disk)
+        );
+        bench
+            .hibernated_and_woken_on(&writing, &machine, "worker-0")
             .await;
     }
     bench.ok(
@@ -421,14 +586,14 @@ async fn a_worker_started_again_while_a_stops_let_go_waits_for_a_merge_lets_a_st
     writing.moving(true);
     bench
         .propose(cluster::change::Change::StopMachine(cluster::StopMachine {
-            machine: MACHINE.into(),
+            machine: machine.as_str().into(),
             force: true,
             grace: 0,
         }))
         .await;
     let stopped = tokio::time::timeout(PATIENCE, async {
         while bench
-            .placed(MACHINE)
+            .placed(&machine)
             .is_none_or(|placed| placed.phase() != model::Phase::Stopped)
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -437,21 +602,26 @@ async fn a_worker_started_again_while_a_stops_let_go_waits_for_a_merge_lets_a_st
     .await;
     assert!(
         stopped.is_ok(),
-        "{MACHINE} stops: {:?}",
-        bench.placed(MACHINE)
+        "{machine} stops: {:?}",
+        bench.placed(&machine)
     );
+    let let_go = bench.until_worker_0_holds_or_says_the_let_go(&disk).await;
+    eprintln!("the stop's let-go of {disk}, as worker-0 starts again: {let_go:?}");
+    if let_go == LetGo::Held {
+        bench.still_holding(&held, &disk).await;
+    }
     bench.restart_worker(0).await;
     let asked = Instant::now();
     bench
         .propose(cluster::change::Change::StartMachine(
             cluster::StartMachine {
-                machine: MACHINE.into(),
+                machine: machine.as_str().into(),
                 on: "worker-1".into(),
             },
         ))
         .await;
     bench
-        .until_on(MACHINE, "worker-1", model::Phase::Running)
+        .until_on(&machine, "worker-1", model::Phase::Running)
         .await;
     eprintln!(
         "a start on worker-1 after worker-0 started again inside a stop's held let-go took {:?}",
