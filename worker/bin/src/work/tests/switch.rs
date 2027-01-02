@@ -1117,17 +1117,34 @@ async fn one_more_round_once(name: &str) {
         handed.state.machines[&MachineId::from(name)].on,
         Some("worker-1".into())
     );
-    let [guard, after_one_more, last] = handed.guard_rounds.as_slice() else {
+    // The rule, whatever else the rounds meet (a round taken again on fresh
+    // connections, a switch waiting for its disks): the guard's one more
+    // round is taken once, right after the guard, and the page written
+    // during it goes with the last.
+    let &[guard, after_one_more, ..] = handed.guard_rounds.as_slice() else {
         panic!(
             "asked at the guard, after the one more round, and for the last: {:?}, of {:?}",
             handed.guard_rounds, handed.asked
         );
     };
+    assert!(
+        handed.guard_rounds.len() >= 3,
+        "asked at the guard, after the one more round, and for the last: {:?}",
+        handed.guard_rounds
+    );
     assert_eq!(
-        (*after_one_more, *last),
-        (guard + 1, guard + 1),
-        "one more round after the guard, and none after it: {:?}",
+        after_one_more,
+        guard + 1,
+        "the one more round is the round after the guard: {:?}",
         handed.asked
+    );
+    assert_eq!(
+        crate::work::lock(&crate::work::ONE_MORE_ROUNDS)
+            .get(name)
+            .copied(),
+        Some(1),
+        "the guard's rule takes one more round once: {:?}",
+        handed.guard_rounds
     );
     let written: Vec<&Seen> = handed
         .asked

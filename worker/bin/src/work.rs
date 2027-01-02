@@ -264,6 +264,11 @@ struct RegionsBefore {
     layers: BTreeSet<MemoryLayerName>,
 }
 
+/// For tests: how many times each machine's rounds took the one more round
+/// the guard's rule asks for what is written while the switch is readied.
+#[cfg(test)]
+pub(crate) static ONE_MORE_ROUNDS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
 /// How long a machine whose layers could not be merged is left before the
 /// merge is tried again.
 const MERGE_AGAIN: Duration = Duration::from_secs(60);
@@ -14842,6 +14847,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         runs.extend(fresh);
                         left += more;
                         if passes {
+                            #[cfg(test)]
+                            {
+                                *lock(&ONE_MORE_ROUNDS).entry(id.0.clone()).or_default() += 1;
+                            }
                             tracing::info!(%id, %to, round, left_bytes = left, written_bytes = more, "what the machine wrote while its switch was made ready passes the rounds' rule: one more round");
                             switching = None;
                             before = Some(left);
