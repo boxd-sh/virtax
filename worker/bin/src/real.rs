@@ -135,6 +135,8 @@ pub struct Real {
     fitted: Fitted,
     changed: watch::Sender<u64>,
     reports: tokio::sync::mpsc::UnboundedSender<Queue>,
+    /// What this worker said of why the disks it makes wait.
+    disk_said: crate::disk_said::DiskSaid,
     /// Held while a report is put into this worker's view and into its
     /// queue to the cluster, so that both take its reports in one order.
     in_order: InOrder,
@@ -716,6 +718,7 @@ impl Real {
             fitted,
             changed,
             reports,
+            disk_said: crate::disk_said::DiskSaid::default(),
             in_order,
             switching,
             proposing,
@@ -1077,7 +1080,35 @@ impl Real {
             .scan(..)
             .filter(|member| virtax_cluster::state::is_worker(member))
             .take(1);
-        state.making = match maker(first_worker) == Some(self.node.0.as_str()) {
+        let made_by = maker(first_worker);
+        let teller = teller(agreed);
+        state.alive_here = alive(agreed, &self.node.0);
+        // Read only where it is used: on the maker, which puts its own words
+        // back, and on the teller, which says and takes back the words said
+        // for a dead maker.
+        let here = Some(self.node.0.as_str());
+        state.disks_waiting = match made_by == here || teller.map(|(_, teller)| teller) == here {
+            true => making
+                .keys()
+                .filter_map(|disk| {
+                    let waiting = agreed
+                        .table::<virtax_cluster::state::Disks>()
+                        .get(&disk.0)?
+                        .waiting
+                        .clone()?;
+                    Some((disk.clone(), waiting))
+                })
+                .collect(),
+            false => BTreeMap::new(),
+        };
+        state.maker_dead = match teller {
+            Some((Some(maker), teller)) if Some(teller) == here => making
+                .keys()
+                .map(|disk| (disk.clone(), waits_for_dead(maker)))
+                .collect(),
+            Some(_) | None => BTreeMap::new(),
+        };
+        state.making = match made_by == Some(self.node.0.as_str()) {
             true => making
                 .iter()
                 .map(|(volume, making)| {
@@ -1933,6 +1964,42 @@ fn maker<'a>(members: impl IntoIterator<Item = &'a cluster::Member>) -> Option<&
             cluster::learner::Kind::Ingress(_) => None,
         })
         .min()
+}
+
+/// The worker that says, on the disks being made, that their maker is one
+/// the record holds dead, and takes those words back once it is not: the
+/// worker with the lowest name the record holds alive, the maker aside. With
+/// it, the maker when the record holds it dead. None when no other worker is
+/// alive.
+fn teller(agreed: &Agreed) -> Option<(Option<&str>, &str)> {
+    let mut workers = agreed
+        .table::<virtax_cluster::state::Members>()
+        .scan(..)
+        .filter(|member| virtax_cluster::state::is_worker(member));
+    let first = workers.next()?;
+    let dead = (first.health() != cluster::Health::Alive)
+        .then(|| virtax_cluster::state::member_name(first))
+        .flatten();
+    let teller = workers
+        .find(|member| member.health() == cluster::Health::Alive)
+        .and_then(virtax_cluster::state::member_name)?;
+    Some((dead, teller))
+}
+
+/// Whether the record holds the worker `node` alive.
+fn alive(agreed: &Agreed, node: &str) -> bool {
+    agreed
+        .table::<virtax_cluster::state::Members>()
+        .get(&node.to_owned())
+        .is_some_and(|member| member.health() == cluster::Health::Alive)
+}
+
+/// What a disk says while the worker that makes it, `maker`, is one the
+/// record holds dead.
+pub fn waits_for_dead(maker: &str) -> String {
+    format!(
+        "it waits for the worker {maker}, which makes it and which the cluster holds dead: it is made once that worker is back or has left the cluster"
+    )
 }
 
 /// Brings `granted` up to the agreed state `free` was made of, once for each
@@ -3328,6 +3395,10 @@ impl Cluster for Real {
         *self.changed.borrow()
     }
 
+    fn disk_said(&self) -> Option<&crate::disk_said::DiskSaid> {
+        Some(&self.disk_said)
+    }
+
     fn register(&self, change: Change) {
         if let Change::GivenBack {
             layer,
@@ -3359,6 +3430,13 @@ impl Cluster for Real {
                 places.retain(|place| !segments.contains(place));
             }
             granted.unsure.retain(|_, places| !places.is_empty());
+        }
+        if let Change::DiskWaiting { disk, why } = &change {
+            let state = self.state();
+            if state.making.contains_key(disk) {
+                self.disk_said
+                    .said(disk, why.clone(), state.disks_waiting.get(disk).cloned());
+            }
         }
         match reported::reporting(&change) {
             Reporting::Reported(reported) => self.propose(self.said(reported)),
