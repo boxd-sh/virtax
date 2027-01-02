@@ -57,4 +57,7 @@ test("a download is saved under the name as a person would write it, never its \
   expect(savedName(new Uint8Array([...utf8("a"), ...mark, ...utf8("b.txt")]))).toBe("ab.txt");
   expect(savedName(new Uint8Array(utf8("a\\x41b")))).toBe("a\\x41b");
   expect(savedName(new Uint8Array([0x61, 0xff, 0x62]))).toBe("a\uFFFDb");
+  // Made of marks alone, it would be no name: saved as it is shown.
+  expect(savedName(new Uint8Array(mark))).toBe("\\xef\\xbb\\xbf");
+  expect(savedName(new Uint8Array([...mark, ...mark]))).toBe("\\xef\\xbb\\xbf\\xef\\xbb\\xbf");
 });

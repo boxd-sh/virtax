@@ -52,7 +52,8 @@ export function shown(path: Path | Uint8Array): string {
 const lenient = new TextDecoder("utf-8", { ignoreBOM: true });
 
 export function savedName(name: Uint8Array): string {
-  return lenient.decode(name).replaceAll("\ufeff", "");
+  // A name made of marks alone would be no name, and the browser would pick its own: it is saved as it is shown.
+  return lenient.decode(name).replaceAll("\ufeff", "") || shown(name);
 }
 
 export function bytes(path: string): Path {
