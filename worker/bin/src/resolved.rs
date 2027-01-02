@@ -482,6 +482,7 @@ mod tests {
     async fn a_lookup_longer_than_a_round_is_asked_once_a_time_and_warned_once_a_streak() {
         let _alone = alone().await;
         let warned = Arc::new(AtomicUsize::new(0));
+        virtax_program::testing::every_callsite_seen();
         let _counting = tracing::subscriber::set_default(Warnings(Arc::clone(&warned)));
         tracing::callsite::rebuild_interest_cache();
         let resolved = Arc::new(Resolved::default());

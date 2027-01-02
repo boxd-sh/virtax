@@ -1029,13 +1029,13 @@ mod made {
     #[test]
     fn a_url_s_query_reaches_neither_the_disk_s_waiting_nor_the_log() {
         let kept = Kept::default();
+        virtax_program::testing::every_callsite_seen();
         let _logs = tracing::subscriber::set_default(
             tracing_subscriber::fmt()
                 .with_ansi(false)
                 .with_writer(kept.clone())
                 .finish(),
         );
-        let _not_alone = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let url = serve_each(vec![
             ("503 Service Unavailable", Vec::new()),
             ("200 OK", vec![7; 4096]),

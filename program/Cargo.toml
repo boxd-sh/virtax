@@ -63,6 +63,7 @@ otel = [
 
 [dev-dependencies]
 h2 = "0.4.20"
+virtax-program = { path = ".", features = ["testing"] }
 
 [lints]
 workspace = true

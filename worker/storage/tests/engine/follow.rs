@@ -2341,6 +2341,7 @@ fn a_follow_answered_short_of_its_bound_says_why_and_how_many_times() {
         return;
     }
     let shorts = Shorts::default();
+    virtax_program::testing::every_callsite_seen();
     let _logged = tracing::subscriber::set_default(shorts.clone());
     tracing::callsite::rebuild_interest_cache();
     let place = Place::small();
@@ -2458,6 +2459,7 @@ struct UnderWrites {
 /// does: the follower reads them ahead, in large reads of the pool.
 fn follow_under_writes(keeping: bool, small: bool) -> UnderWrites {
     let said = Said::default();
+    virtax_program::testing::every_callsite_seen();
     let _logged = tracing::subscriber::set_default(said.clone());
     tracing::callsite::rebuild_interest_cache();
     let place = Place::small();

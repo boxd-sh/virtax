@@ -262,6 +262,7 @@ async fn grpc_otlp_exports_traces_metrics_logs_with_headers_and_resource() {
         .with(trace_layer)
         .with(log_layer);
 
+    crate::testing::every_callsite_seen();
     let dispatch = tracing::Dispatch::new(subscriber);
     tracing::dispatcher::with_default(&dispatch, || {
         let span = tracing::info_span!(
@@ -464,6 +465,7 @@ async fn http_protobuf_otlp_appends_signal_paths_and_sends_headers() {
         .with_filter(trace_span_filter());
     let log_layer =
         OpenTelemetryTracingBridge::new(&logger_provider).with_filter(EnvFilter::new("info"));
+    crate::testing::every_callsite_seen();
     let dispatch = tracing::Dispatch::new(
         tracing_subscriber::registry()
             .with(trace_layer)
@@ -547,6 +549,7 @@ async fn raft_linked_span_aligns_sampling_with_link_even_when_local_sample_is_ze
         )
         .build();
 
+    crate::testing::every_callsite_seen();
     let dispatch = tracing::Dispatch::new(
         tracing_subscriber::registry().with(
             tracing_opentelemetry::layer()
@@ -624,6 +627,7 @@ async fn vmm_sink_and_forwarder_stamp_node_and_attach_machine_id_to_spans_and_lo
     let (vmm_telemetry, tracer_provider, logger_provider) = VmmTelemetry::build(resource);
     let mut rx = vmm_telemetry.sink().subscribe(true, true);
 
+    crate::testing::every_callsite_seen();
     let dispatch = tracing::Dispatch::new(
         tracing_subscriber::registry()
             .with(
@@ -973,6 +977,7 @@ async fn init_filters_stderr_and_otlp_logs_by_virtax_log_but_never_spans() {
         Some(&tracer_provider),
         Some(&logger_provider),
     );
+    crate::testing::every_callsite_seen();
     tracing::subscriber::with_default(subscriber, || {
         let span =
             tracing::info_span!(parent: None, "virtax.test.info", otel.name = "virtax.test.info");
