@@ -2394,6 +2394,40 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
+    /// Writes the outside table's set to hold the cluster's own nets of the
+    /// last apply, for an earlier build given again: that build's rules name
+    /// the set, and it fills it only at its first apply. No rule of this
+    /// build names it. The network's lock is taken only to read what is due
+    /// and to record it: nft runs with no lock held, on the caller's thread,
+    /// which is never the loop's. `always` writes it whatever was written
+    /// last, as the worker's stop does.
+    fn keep_the_outside_set(&self, always: bool) {
+        let Some(network) = &self.parts.network else {
+            return;
+        };
+        let due = {
+            let network = network.lock().expect("the network is not poisoned");
+            match always {
+                true => network.outside_set_meant(),
+                false => network.outside_set_due(),
+            }
+        };
+        let Some(nets) = due else {
+            return;
+        };
+        match virtax_network::keep_outside_set(&nets) {
+            Ok(()) => network
+                .lock()
+                .expect("the network is not poisoned")
+                .outside_set_kept(nets),
+            Err(error) => {
+                tracing::warn!(
+                    "the outside card's set of nets, kept for an earlier build given again, cannot be written: while it cannot, that build, given again, would send what the nets since its last write send out untranslated until its first apply; it is tried again at the next look: {error:#}"
+                );
+            }
+        }
+    }
+
     /// Compares the host with what the network last applied, and reads the
     /// host's outside table back, at most every [`OUTSIDE_LOOKED_EVERY`]: what the worker wrote is taken under the
     /// network's lock, the host is asked with no lock held, and the lock is
@@ -2459,23 +2493,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let Some((card, block, unanswered)) = written else {
             return;
         };
-        // The set no rule of this build names, kept for an earlier build given
-        // again: written here, on the look's own thread, never by an apply.
-        let due = network
-            .lock()
-            .expect("the network is not poisoned")
-            .outside_set_due();
-        if let Some(nets) = due {
-            match virtax_network::keep_outside_set(&nets) {
-                Ok(()) => network
-                    .lock()
-                    .expect("the network is not poisoned")
-                    .outside_set_kept(nets),
-                Err(error) => {
-                    tracing::warn!(%card, "the outside card's set of nets, kept for an earlier build given again, cannot be written; it is tried again at the next look: {error:#}");
-                }
-            }
-        }
+        self.keep_the_outside_set(false);
         let held = virtax_network::outside_holds(&card, block, unanswered);
         if held.is_ok() && self.outside_unread.swap(false, Ordering::SeqCst) {
             tracing::info!(%card, "the outside card's table is read back again");
@@ -2699,6 +2717,7 @@ enum Background {
     ForgetConnections,
     SweepOwnOpenings,
     LookAtTheHost,
+    KeepTheOutsideSet,
 }
 
 /// How often the connections machines opened from published ports are
@@ -4888,6 +4907,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 }
             };
             if stopped {
+                // The set as the last apply meant it, for the build a roll may
+                // give this worker next: written as the stop begins.
+                let shared = Arc::clone(&self.shared);
+                let _ =
+                    tokio::task::spawn_blocking(move || shared.keep_the_outside_set(true)).await;
                 self.wind_down().await;
                 return Ok(());
             }
@@ -6976,8 +7000,18 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             if follows {
                 network.may_sweep();
             }
-            network.apply(&routes)
+            let applied = network.apply(&routes);
+            (applied, network.outside_set_lacks())
         };
+        let (applied, lacks) = applied;
+        // A net the outside table's set lacks is written there now, off the
+        // loop and off the network's lock, not at the next look.
+        if lacks {
+            self.shared
+                .in_the_background(Background::KeepTheOutsideSet, |shared| {
+                    shared.keep_the_outside_set(false);
+                });
+        }
         // A failed apply is tried again at the next pass, though its routes
         // are the same: what was last applied is not these.
         if applied.is_err() {

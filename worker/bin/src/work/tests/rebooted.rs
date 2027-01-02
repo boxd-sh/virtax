@@ -428,6 +428,13 @@ fn prepare_the_namespace() {
 }
 
 fn open_network(pins: &std::path::Path) -> Arc<Mutex<virtax_network::Network>> {
+    open_network_with(pins, None)
+}
+
+fn open_network_with(
+    pins: &std::path::Path,
+    outside: Option<virtax_network::Outside>,
+) -> Arc<Mutex<virtax_network::Network>> {
     let network = virtax_network::Network::open(virtax_network::Settings {
         addresses: "10.64.0.0/16".parse().expect("a block"),
         gateway: std::net::Ipv4Addr::new(10, 64, 0, 1),
@@ -436,7 +443,7 @@ fn open_network(pins: &std::path::Path) -> Arc<Mutex<virtax_network::Network>> {
         name_servers: vec![std::net::Ipv4Addr::new(1, 1, 1, 1)],
         underlay: std::net::Ipv4Addr::new(10, 50, 0, 1),
         pins: pins.to_owned(),
-        outside: None,
+        outside,
         edges: Vec::new(),
         answered_from: Vec::new(),
         largest_segments: Vec::new(),
@@ -606,6 +613,102 @@ fn as_root_a_route_deleted_behind_the_worker_is_back_within_a_look() {
                 });
                 drop(runtime);
                 drop(std::fs::remove_dir_all(pins));
+            })
+            .join()
+            .expect("the test's thread");
+    });
+}
+
+/// The addresses the outside table's set holds, read from nft in this
+/// thread's namespace.
+fn outside_set() -> String {
+    std::process::Command::new("nft")
+        .args(["list", "set", "ip", "virtax-net", "nets"])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+/// A worker whose network has an outside card: the set of the outside table,
+/// which no rule of this build names and an earlier build given again does,
+/// holds a new machine's net soon after the apply that carries it, not only
+/// at the next look; and a net carried since that write is in it after the
+/// worker's orderly stop, as a roll makes one, whatever the set held then.
+#[test]
+#[ignore = "needs root, a network namespace of its own and the bpf file system: ./check runs it as root"]
+fn as_root_the_outside_set_holds_a_new_net_soon_and_after_an_orderly_stop() {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                // SAFETY: unshare touches no memory; CLONE_NEWNET moves only this thread, and the threads it starts, to a network namespace of their own.
+                let unshared = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+                assert_eq!(unshared, 0, "unshare: {}", std::io::Error::last_os_error());
+                prepare_the_namespace();
+                run("ip", &["address", "add", "10.50.0.1/32", "dev", "lo"]);
+                run("ip", &["link", "add", "vx-set-out", "type", "veth", "peer", "name", "vx-set-outp"]);
+                let pins = std::path::PathBuf::from(format!(
+                    "/sys/fs/bpf/virtax-worker-set-{}",
+                    std::process::id()
+                ));
+                let kept = std::env::temp_dir().join(format!("vx-set-kept-{}.nft", std::process::id()));
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let host = Host::new().await;
+                    let network = open_network_with(
+                        &pins,
+                        Some(virtax_network::Outside {
+                            card: "vx-set-out".parse().expect("a card's name"),
+                            source_ports: None,
+                            public: Vec::new(),
+                            public_ports: Vec::new(),
+                            kept_for_boot: kept.clone(),
+                        }),
+                    );
+                    let working = host.work_routed(Arc::clone(&network));
+                    // The worker's first look, which writes the set too, is over
+                    // before the machine is made: the next is 30 s away.
+                    let began = std::time::Instant::now();
+                    while !(working.looked)() && began.elapsed() < Duration::from_secs(20) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    assert!((working.looked)(), "the first look ends");
+                    host.create().await;
+                    host.runs().await;
+                    let started = std::time::Instant::now();
+                    while !routed(ADDRESS) && started.elapsed() < Duration::from_secs(10) {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    assert!(routed(ADDRESS), "the machine's net is routed");
+                    assert!(
+                        began.elapsed() < Duration::from_secs(25),
+                        "routed well before the next look"
+                    );
+                    let routed_at = std::time::Instant::now();
+                    while !outside_set().contains(ADDRESS) && routed_at.elapsed() < Duration::from_secs(5) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    assert!(
+                        outside_set().contains(ADDRESS),
+                        "the set holds the new net within seconds of its apply, not at the next look (30 s): {}",
+                        outside_set()
+                    );
+                    run("nft", &["flush", "set", "ip", "virtax-net", "nets"]);
+                    assert!(!outside_set().contains(ADDRESS), "emptied behind the worker");
+                    working.end().await;
+                    assert!(
+                        outside_set().contains(ADDRESS),
+                        "the orderly stop wrote the set again: {}",
+                        outside_set()
+                    );
+                    host.end();
+                });
+                drop(runtime);
+                drop(std::fs::remove_dir_all(pins));
+                drop(std::fs::remove_file(kept));
             })
             .join()
             .expect("the test's thread");

@@ -1704,6 +1704,23 @@ impl Network {
         (self.set_kept.as_ref() != Some(&self.set_meant)).then(|| self.set_meant.clone())
     }
 
+    /// The nets the outside table's set is to hold, whatever was written:
+    /// none without an outside card.
+    pub fn outside_set_meant(&self) -> Option<BTreeSet<Ipv4Addr>> {
+        self.settings.outside.as_ref()?;
+        Some(self.set_meant.clone())
+    }
+
+    /// Whether the set lacks a net the last apply named, by what was last
+    /// written to it: then it is written at once, not at the next look.
+    pub fn outside_set_lacks(&self) -> bool {
+        self.settings.outside.is_some()
+            && self
+                .set_kept
+                .as_ref()
+                .is_none_or(|kept| !self.set_meant.is_subset(kept))
+    }
+
     /// The look wrote the set to hold `nets`.
     pub fn outside_set_kept(&mut self, nets: BTreeSet<Ipv4Addr>) {
         self.set_kept = Some(nets);
