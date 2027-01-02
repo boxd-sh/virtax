@@ -106,6 +106,35 @@ fn superblock(file: &File, path: &Path) -> Result<Superblock, FinishError> {
     Ok(Superblock { bytes, block_size })
 }
 
+/// What [`finish`] adds to the file at `path` as it grows its file system
+/// to `size` bytes, at most: its journal, of the size e2fsprogs gives one
+/// (`ext2fs_default_journal_size`, in blocks of the file system's), and the
+/// metadata of the grown groups with room to spare (16 MiB and 16 MiB a
+/// TiB; 6 to 11 MiB were measured from 2 GiB to 1 TiB). Promised before
+/// `finish` writes any of it, so that it never takes room promised to
+/// another make nor the disk below what it keeps uncounted.
+pub fn finish_adds(path: &Path, size: u64) -> Result<u64, FinishError> {
+    let file = File::open(path).map_err(|source| FinishError::Unreadable {
+        path: path.to_owned(),
+        source,
+    })?;
+    let found = superblock(&file, path)?;
+    let blocks = size / found.block_size;
+    let journal: u64 = match blocks {
+        0..2048 => 0,
+        2048..32_768 => 1024,
+        32_768..262_144 => 4096,
+        262_144..524_288 => 8192,
+        524_288..4_194_304 => 16_384,
+        4_194_304..8_388_608 => 32_768,
+        8_388_608..16_777_216 => 65_536,
+        16_777_216..33_554_432 => 131_072,
+        _ => 262_144,
+    };
+    const MIB: u64 = 1 << 20;
+    Ok(journal * found.block_size + 16 * MIB + size / 65_536)
+}
+
 fn run(
     tool: Tool,
     options: &[&str],

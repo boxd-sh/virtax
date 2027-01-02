@@ -20,7 +20,7 @@ pub use disk::{
     ClusterHooks, Granted, LEAST_IMAGE_DISK, Made, MakeError, Making, NotGranted, Pools,
     PoolsError, SCRATCH_PREFIX, Source, make, open_pools,
 };
-pub use e2fsprogs::{FinishError, Tool, finish};
+pub use e2fsprogs::{FinishError, Tool, finish, finish_adds};
 pub use files::{UnpackError, Unpacked, unpack, unpack_for, unpack_tar};
 
 /// Takes the bytes of a disk at the places they belong. A place never written

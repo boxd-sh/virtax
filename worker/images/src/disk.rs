@@ -15,7 +15,7 @@ use virtax_storage::vhost::Room;
 
 use crate::{
     Credentials, EmptyError, FinishError, ImageDigest, ImageError, ImageName, ImageSays, Public,
-    Reach, Sink, UrlError, convert_at_most, empty, finish, from_url,
+    Reach, Sink, UrlError, convert_at_most, empty, finish, finish_adds, from_url,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -318,8 +318,8 @@ fn allocated(path: &Path) -> io::Result<u64> {
 
 /// A make the worker's own disk cannot hold as the worker stands: it needs
 /// `needs`, more than that disk of `total` can ever keep free above the
-/// `keep` it keeps for itself. It waits, saying so: an operator may give the
-/// disk room, or lower what it keeps.
+/// `keep` it keeps for itself (`kept_free`, of the disk's size). It waits,
+/// saying so: only a larger disk lets it in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeverFits {
     pub node: String,
@@ -771,29 +771,49 @@ fn written_while_wanted(
     // disk could (only an operator changes what it keeps or its size), its
     // room alone is looked at, and nothing is fetched or written again.
     let mut never: Option<NeverFits> = None;
+    let mut never_since: Option<std::time::Instant> = None;
     loop {
         if let Some(needed) = &never {
-            let free = making.room.free().map_err(MakeError::Scratch)?;
-            let keep = virtax_storage::vhost::reserve(free.total);
-            if needed.needs > free.total.saturating_sub(keep) {
+            // A URL may serve a smaller file since: fetched again, at most
+            // once in a long while. An image is pinned by its digest, an
+            // empty disk by its size.
+            let stale = matches!(source, Source::Url { .. })
+                && never_since
+                    .is_some_and(|at: std::time::Instant| at.elapsed() >= NEVER_URL_AGAIN);
+            let looked = making.room.free();
+            let waits = match &looked {
+                Ok(free) => {
+                    let keep = virtax_storage::vhost::reserve(free.total);
+                    (needed.needs > free.total.saturating_sub(keep) && !stale).then(|| {
+                        NeverFits {
+                            total: free.total,
+                            keep,
+                            ..needed.clone()
+                        }
+                        .to_string()
+                    })
+                }
+                // Not looked at: it goes on waiting, saying why.
+                Err(error) => Some(format!(
+                    "its disk waits for room on the worker {}'s own disk, whose room cannot be looked at: {error}",
+                    making.node
+                )),
+            };
+            if let Some(still) = waits {
                 times += 1;
                 let since = *since.get_or_insert_with(std::time::SystemTime::now);
-                let still = NeverFits {
-                    total: free.total,
-                    keep,
-                    ..needed.clone()
-                };
                 let why = format!("{still}; {}", crate::asked_again(times, since, pause));
                 tracing::warn!(%why, "a disk the worker's own disk cannot hold waits, writing nothing");
                 hooks.waiting(Some(&why));
                 waited = true;
-                if !paused(hooks, pause) {
+                if !paused(hooks, jittered(pause, promise)) {
                     return Err(MakeError::NotWanted { settled: true });
                 }
                 pause = (pause * 2).min(LONGEST_PAUSE);
                 continue;
             }
             never = None;
+            never_since = None;
         }
         match write(source, making, path, promise, LEAST_IMAGE_DISK).map_err(as_never_fits) {
             Err(error) if passing(&error) => {
@@ -817,8 +837,9 @@ fn written_while_wanted(
                 waited = true;
                 if let MakeError::NeverFits(needed) = &error {
                     never = Some(needed.clone());
+                    never_since = Some(std::time::Instant::now());
                 }
-                if !paused(hooks, pause) {
+                if !paused(hooks, jittered(pause, promise)) {
                     return Err(MakeError::NotWanted { settled: true });
                 }
                 pause = (pause * 2).min(LONGEST_PAUSE);
@@ -831,6 +852,27 @@ fn written_while_wanted(
             }
         }
     }
+}
+
+/// How long a make a URL's file could never fit waits before the URL is
+/// asked again, for a file it may serve smaller now.
+#[cfg(not(test))]
+const NEVER_URL_AGAIN: std::time::Duration = std::time::Duration::from_secs(600);
+#[cfg(test)]
+const NEVER_URL_AGAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `pause` with up to a quarter more, drawn from the clock and the make's
+/// promise: two makes refused together do not ask again together, round
+/// after round.
+fn jittered(pause: std::time::Duration, promise: &Promise) -> std::time::Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| u64::from(since.subsec_nanos()));
+    let spread = u64::try_from(pause.as_nanos() / 4)
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let drawn = (nanos ^ promise.id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) % spread;
+    pause + std::time::Duration::from_nanos(drawn)
 }
 
 /// Waits `pause`, looking every tenth of a second whether the layer is
@@ -863,6 +905,7 @@ pub(crate) fn write(
         Source::Empty { size } => {
             empty(&mut kept)?;
             drop(kept);
+            finish_within_room(path, *size, making, promise)?;
             finish(path, *size)?;
             finished_within_room(path, making, promise)?;
             Ok((None, length(path)?))
@@ -886,6 +929,7 @@ pub(crate) fn write(
                 &mut kept,
             )?;
             drop(kept);
+            finish_within_room(path, *size, making, promise)?;
             finish(path, *size)?;
             finished_within_room(path, making, promise)?;
             Ok((Some(converted.says), length(path)?))
@@ -909,25 +953,57 @@ pub(crate) fn write(
     }
 }
 
-/// After `finish`, which writes to the file outside [`Kept`] (the file
-/// system's checks, its grown metadata, its journal): the file looked at as
-/// `Kept` looks at a write, under the promises' lock. Its import, all it now
-/// holds with slack, is promised if it fits beside the others'; if not, the
-/// room is short, as for a refused write: the scratch is taken away and its
-/// promise let go, and it is asked again. One the disk can never hold, the
-/// file and its import, is said so.
+/// Before `finish`, which writes to the file outside [`Kept`] (the file
+/// system's checks, its grown metadata, its journal): what it will add
+/// ([`finish_adds`]) and the import of all the file will then hold,
+/// promised beside the others', so that `finish` never takes room promised
+/// to another make nor the disk below what it keeps uncounted. Short of
+/// room, it is short as a refused write is: the scratch is taken away, its
+/// promise let go, and it is asked again.
+fn finish_within_room(
+    path: &Path,
+    size: u64,
+    making: &Making<'_>,
+    promise: &Promise,
+) -> Result<(), MakeError> {
+    let holds = allocated(path).map_err(MakeError::Scratch)?;
+    let adds = finish_adds(path, size)?;
+    within_room(holds, adds, making, promise)
+}
+
+/// After `finish`: the file looked at as `Kept` looks at a write, all it now
+/// holds and its import, beside the others' promises.
 fn finished_within_room(
     path: &Path,
     making: &Making<'_>,
     promise: &Promise,
 ) -> Result<(), MakeError> {
     let holds = allocated(path).map_err(MakeError::Scratch)?;
+    within_room(holds, 0, making, promise)
+}
+
+/// Whether a file that holds `holds` and will grow by `grows` more, and the
+/// import of all of it with slack, fit the worker's own disk beside what the
+/// other makes promised, looked at and promised under the promises' lock,
+/// the disk read under it too: two makes that look at once see each other's
+/// promise. Promised when it fits; short of room when it does not; never
+/// fitting when the disk could never hold it.
+fn within_room(
+    holds: u64,
+    grows: u64,
+    making: &Making<'_>,
+    promise: &Promise,
+) -> Result<(), MakeError> {
+    let will_hold = holds.saturating_add(grows);
+    let needs = grows.saturating_add(with_slack(will_hold));
+    let mut promised = PROMISED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let free = making.room.free().map_err(MakeError::Scratch)?;
     let keep = virtax_storage::vhost::reserve(free.total);
-    let needs = with_slack(holds);
-    let whole = holds.saturating_add(needs);
+    let whole = will_hold.saturating_add(with_slack(will_hold));
     if whole > free.total.saturating_sub(keep) {
-        promise.none();
+        promise.set(&mut promised, 0);
         return Err(MakeError::NeverFits(NeverFits {
             node: making.node.to_string(),
             needs: whole,
@@ -935,9 +1011,6 @@ fn finished_within_room(
             keep,
         }));
     }
-    let mut promised = PROMISED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let others = promise.others(&promised);
     let spare = free.free.saturating_sub(keep).saturating_sub(others);
     if spare < needs {
