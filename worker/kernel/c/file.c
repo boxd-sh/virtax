@@ -25,6 +25,20 @@ void virtax_file_close(struct file *file)
 	filp_close(file, NULL);
 }
 
+/*
+ * Closes the put-away file, its inode's lock given back its file system's
+ * class first: the inode outlives the file in the inode cache, and the
+ * module's key (virtax_away_inode_key) goes with the module, so that
+ * lockdep would read freed memory at the next lock of that inode.
+ */
+void virtax_file_close_away(struct file *file)
+{
+	struct inode *inode = file_inode(file);
+
+	lockdep_set_class(&inode->i_rwsem, &inode->i_sb->s_type->i_mutex_key);
+	filp_close(file, NULL);
+}
+
 int virtax_file_page(struct file *file, u64 index, struct page *page)
 {
 	loff_t position = (loff_t)index << PAGE_SHIFT;
@@ -84,13 +98,24 @@ int virtax_file_data(struct file *file, u64 from, u64 *data, u64 *hole)
  */
 static struct lock_class_key virtax_away_inode_key;
 
+/*
+ * Gives the put-away file's inode's lock the module's own class: at its open,
+ * and again once an order that opened the same file anew has closed the one
+ * before (virtax_file_close_away gave the inode its file system's class
+ * back).
+ */
+void virtax_file_class_away(struct file *file)
+{
+	lockdep_set_class(&file_inode(file)->i_rwsem, &virtax_away_inode_key);
+}
+
 struct file *virtax_file_open_away(const char *path, u64 *size)
 {
 	struct file *file = filp_open(path, O_RDWR | O_LARGEFILE, 0);
 
 	if (IS_ERR(file))
 		return NULL;
-	lockdep_set_class(&file_inode(file)->i_rwsem, &virtax_away_inode_key);
+	virtax_file_class_away(file);
 	vfs_fadvise(file, 0, 0, POSIX_FADV_RANDOM);
 	filemap_write_and_wait(file->f_mapping);
 	/*

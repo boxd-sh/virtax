@@ -912,13 +912,13 @@ pub fn order(argument: *abi.PutAway) c_int {
             // good once they reach the bound, leaving machines waiting for
             // room that never comes.
             if (kernel.file.inMemory(opened)) {
-                kernel.file.close(opened);
+                kernel.file.closeAway(opened);
                 argument.failure = .in_memory;
                 return 0;
             }
             const count = @min(size / page_size, most_slots);
             const map = kernel.heap.words(stateWords(count)) orelse {
-                kernel.file.close(opened);
+                kernel.file.closeAway(opened);
                 return -E.NOMEM;
             };
             var beyond = count;
@@ -931,6 +931,9 @@ pub fn order(argument: *abi.PutAway) c_int {
             // asked is stored below.
             @atomicStore(u64, &keep, no_limit, .release);
             close();
+            // The file before may be this very one, whose class its close
+            // gave back.
+            kernel.file.classAway(opened);
             // The count before the map: see stateOf.
             @atomicStore(u64, &slots, count, .seq_cst);
             // A new file's slots are looked for from its first on.
@@ -1003,7 +1006,7 @@ pub fn close() void {
     @atomicStore(?[*]u64, &states, null, .seq_cst);
     while (@atomicLoad(u64, &reading, .seq_cst) != 0) kernel.away.rest();
     if (was_reader) |opened| kernel.file.close(opened);
-    if (was_file) |opened| kernel.file.close(opened);
+    if (was_file) |opened| kernel.file.closeAway(opened);
     if (was_states) |map| kernel.heap.free(map);
     for (pending[0..pending_len]) |entry| release(entry);
     for (draining[0..draining_len]) |entry| release(entry);

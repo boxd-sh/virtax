@@ -166,6 +166,8 @@ pub const page = struct {
 pub const file = struct {
     extern fn virtax_file_open(path: [*:0]const u8, write: bool, size: *u64) ?*File;
     extern fn virtax_file_close(which: *File) void;
+    extern fn virtax_file_close_away(which: *File) void;
+    extern fn virtax_file_class_away(which: *File) void;
     extern fn virtax_file_page(from: *File, index: u64, into: *Page) c_int;
     extern fn virtax_file_data(of: *File, from: u64, data: *u64, hole: *u64) c_int;
     extern fn virtax_file_open_away(path: [*:0]const u8, size: *u64) ?*File;
@@ -182,6 +184,12 @@ pub const file = struct {
     extern fn virtax_file_cached(of: *File) u64;
     pub const open = virtax_file_open;
     pub const close = virtax_file_close;
+    /// Closes a file `openAway` opened, its inode's lock given back its
+    /// file system's class.
+    pub const closeAway = virtax_file_close_away;
+    /// Gives a file `openAway` opened its class again, as after a close of
+    /// another open of the same file.
+    pub const classAway = virtax_file_class_away;
     pub const readPage = virtax_file_page;
     pub const data = virtax_file_data;
     pub const openAway = virtax_file_open_away;

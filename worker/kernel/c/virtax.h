@@ -140,6 +140,8 @@ bool virtax_page_mapped(struct page *page);
 vm_fault_t virtax_insert(struct vm_fault *vmf, struct page *page, bool write);
 struct file *virtax_file_open(const char *path, bool write, u64 *size);
 void virtax_file_close(struct file *file);
+void virtax_file_close_away(struct file *file);
+void virtax_file_class_away(struct file *file);
 int virtax_file_page(struct file *file, u64 index, struct page *page);
 int virtax_file_data(struct file *file, u64 from, u64 *data, u64 *hole);
 bool virtax_fail_look(void);

@@ -174,9 +174,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|(name, bytes)| format!("{bytes} {name}\n"))
         .collect();
     std::fs::write(out.join("frames"), format!("{said}{listed}"))?;
-    let most = frames::most_frame_in(&std::fs::read_to_string(
-        headers.join("include/config/auto.conf"),
-    )?);
+    let configuration = headers.join("include/config/auto.conf");
+    let most =
+        frames::most_frame_in(&std::fs::read_to_string(&configuration).map_err(|error| {
+            format!(
+                "cannot read {}: the kernel's headers lack their configuration: {error}",
+                configuration.display()
+            )
+        })?);
     let larger = read.larger_than(most);
     if !larger.is_empty() {
         return Err(format!(
