@@ -678,6 +678,9 @@ pub struct Hearing {
     /// From rules 17: the disks whose let-go word waits for a merge of them
     /// under way, and since when.
     held_lets_go: Mutex<BTreeMap<VolumeName, Instant>>,
+    /// For tests: each held let-go said, and whether its bound said it.
+    #[cfg(test)]
+    said_lets_go: Mutex<Vec<(VolumeName, bool)>>,
     /// From rules 17: the merged layers of merges this worker has ordered
     /// forgotten, until it orders a merge into one again. A Merged of one,
     /// told after, is never reported: the server that was told to forget it
@@ -742,6 +745,8 @@ impl Default for Hearing {
         Self {
             heard: Mutex::default(),
             held_lets_go: Mutex::default(),
+            #[cfg(test)]
+            said_lets_go: Mutex::default(),
             forgotten_merges: Mutex::default(),
             changed: watch::Sender::default(),
             unanswered: Mutex::default(),
@@ -1179,6 +1184,19 @@ impl Hearing {
             .lock()
             .expect("the held lets-go are not poisoned")
             .contains_key(volume)
+    }
+
+    /// For tests: whether each held let-go of `volume` said so far was said
+    /// by its bound, in order.
+    #[cfg(test)]
+    pub fn said_by_bound(&self, volume: &VolumeName) -> Vec<bool> {
+        self.said_lets_go
+            .lock()
+            .expect("the said lets-go are not poisoned")
+            .iter()
+            .filter(|(of, _)| of == volume)
+            .map(|(_, by_bound)| *by_bound)
+            .collect()
     }
 
     /// Takes the merges the storage server said it holds unfinished on any
@@ -3318,6 +3336,16 @@ fn end_held_lets_go<C: Cluster>(cluster: &C, heard: &Hearing, answered: bool) ->
             .lock()
             .expect("the held lets-go are not poisoned")
             .remove(&volume);
+        #[cfg(test)]
+        {
+            let by_bound = asked_elsewhere(&state, &volume, cluster.node()).is_none()
+                && !(answered && !heard.merge_under_way(&volume));
+            heard
+                .said_lets_go
+                .lock()
+                .expect("the said lets-go are not poisoned")
+                .push((volume.clone(), by_bound));
+        }
         tracing::info!(%volume, why, waited_ms = since.elapsed().as_millis(), "the word that a disk is let go is said");
         cluster.register(Change::Dropped {
             volumes: vec![volume],
