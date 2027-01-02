@@ -782,3 +782,73 @@ async fn no_spare_to_be_had_at_the_expect_is_no_refusal() {
     );
     coming.end().await;
 }
+
+/// A call whose chunks are being laid as the vmm built ahead refuses the
+/// machine as one this worker can never run is refused once laid, as a call
+/// that begins after it is: the worker it moves from is never told the
+/// machine may switch. What the call carried is laid, and let go with the
+/// move called off.
+#[tokio::test]
+async fn a_call_laid_while_the_vmm_refuses_the_machine_ahead_is_refused_once_laid() {
+    let mut coming = Coming::up(|starts| {
+        starts
+            .old_shows
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *starts.cannot_show_ahead.lock().unwrap() =
+            Some(vec![String::from("leaf 0x7.0 Ecx 0x40 (bit 6)")]);
+    })
+    .await;
+    coming
+        .expect()
+        .await
+        .expect("expected: its vmm says nothing of what it shows at the expect");
+    let (sending, chunks) = tokio::sync::mpsc::channel(2);
+    sending
+        .send(chunk(0, vec![0xab; 4096], 0))
+        .await
+        .expect("the first chunk is sent");
+    let mut client = coming.client.clone();
+    let call = tokio::spawn(async move {
+        client
+            .pages(tokio_stream::wrappers::ReceiverStream::new(chunks))
+            .await
+    });
+    let starts = &coming.processes.starts;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while starts.ahead_asked.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the vmm is asked to build it ahead once its regions are made");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut second = chunk(4096, vec![0xcd; 4096], 0);
+    second.machine = String::new();
+    sending
+        .send(second)
+        .await
+        .expect("the second chunk is sent");
+    drop(sending);
+    let refused = call
+        .await
+        .expect("the call ends")
+        .expect_err("refused: the vmm built ahead refused the machine meanwhile");
+    assert_eq!(
+        crate::work::cannot_run_there(&refused).as_deref(),
+        Some(
+            "its processors lack what the machine's processors were shown: leaf 0x7.0 Ecx 0x40 (bit 6)"
+        )
+    );
+    {
+        let module = coming.memory.0.lock().unwrap();
+        assert_eq!(
+            (
+                module.pages.contains_key(&("virtax-m".to_owned(), 0)),
+                module.pages.contains_key(&("virtax-m".to_owned(), 4096)),
+            ),
+            (true, true),
+            "what the call carried is laid: both its chunks"
+        );
+    }
+    coming.end().await;
+}

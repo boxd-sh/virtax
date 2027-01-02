@@ -8777,8 +8777,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .get(&id)
                 .map(|receiving| Arc::clone(&receiving.prepared)),
         };
-        let prepared =
-            ahead.is_some_and(|ahead| matches!(ahead.borrow().said, Some(Prepared::Ready)));
+        // Read once, for both: a vmm built ahead that refused the machine
+        // while this call's chunks were laid has the call refused, as at its
+        // start, so that the worker it moves from is never told it may switch.
+        let said = ahead.and_then(|ahead| ahead.borrow().said.clone());
+        if let Some(Prepared::Never(why)) = said {
+            tracing::warn!(%id, round, bytes, "a round's pages are refused once laid: this worker can never run the machine: {why}");
+            return Err(anyhow::Error::new(NeverHeld(why)));
+        }
+        let prepared = matches!(said, Some(Prepared::Ready));
         tracing::info!(
             %id,
             round,
