@@ -6,7 +6,11 @@
 #[ignore = "asks KVM: needs /dev/kvm"]
 fn a_vmm_told_what_its_host_carries_makes_no_machine_to_learn_it() {
     use virtax_vmm::vm::arch;
-    let words = std::process::Command::new(env!("CARGO_BIN_EXE_virtax-vmm"))
+    // The vmm as built, or the one VIRTAX_TRY_VMM names, as on a host this
+    // test is copied to.
+    let vmm = std::env::var_os("VIRTAX_TRY_VMM")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_virtax-vmm").into());
+    let words = std::process::Command::new(vmm)
         .arg("--carried-here")
         .output()
         .expect("the vmm says what its host carries");
