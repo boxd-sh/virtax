@@ -18,6 +18,7 @@ use super::hibernation::{
 use super::*;
 use crate::real::{Fitted, Real};
 
+mod cut;
 mod guest;
 mod panics;
 mod record;
@@ -682,6 +683,21 @@ impl Bench {
 
     /// Stops side `side`'s worker program and starts it again, as a restart
     /// of its process does: its vmms and its storage server go on.
+    /// Ends side `side`'s worker program as a kill does, then starts it
+    /// again: nothing of the old one runs after, nothing is waited for or
+    /// kept, and what it left in the host module stays there.
+    /// Its peers, served on the bench's runtime as a program's own are
+    /// served in its process, end with it: once nothing of its runtime runs.
+    async fn kill_and_start_worker(&mut self, side: usize) {
+        let side = &mut self.sides[side];
+        if let Some(running) = side.worker.take() {
+            running.runtime.shutdown_background();
+            running.stop.cancel();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        side.start_worker(&self.common, &self.stop);
+    }
+
     async fn restart_worker(&mut self, side: usize) {
         let side = &mut self.sides[side];
         if let Some(running) = side.worker.take() {

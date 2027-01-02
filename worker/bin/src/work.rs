@@ -7902,6 +7902,70 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .collect()
     }
 
+    /// Gives up the regions the host module lists as machine `id`'s that
+    /// nothing of this worker names: made for the machine by a program of
+    /// this worker that ended after the module made them and before it kept
+    /// them (killed while it built the machine), which would otherwise hold
+    /// the place of the regions made now, so that every map over it is
+    /// refused. A region is the machine's when it is mapped into the
+    /// machine's memory, or mapped nowhere with its own layer made for the
+    /// machine; it is named when the record holds it for the machine, an
+    /// arrival of the machine holds it, or it is kept as left over. Asked
+    /// while no region of the machine is being made, over the listing
+    /// `listed` asked just before. The module refuses to remove one whose
+    /// memory a vmm holds: that fails the start, to be tried again, as a
+    /// region of a run before that is still in use does.
+    async fn give_up_unrecorded(
+        self: &Arc<Self>,
+        id: &MachineId,
+        listed: &[crate::memory::Listed],
+        removed: &mut RegionsBefore,
+    ) -> anyhow::Result<()> {
+        let memory = memory_name(id);
+        let mut named: BTreeSet<RegionName> = lock(&self.held)
+            .0
+            .get(id)
+            .map(|held| {
+                held.regions
+                    .iter()
+                    .map(|region| region.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        named.extend(
+            lock(&self.left_over)
+                .get(id)
+                .into_iter()
+                .flatten()
+                .map(|left| left.region.clone()),
+        );
+        if let Some(receiving) = self.receiving.lock().await.get(id) {
+            named.extend(receiving.regions.iter().map(|region| region.name.clone()));
+        }
+        let unrecorded = listed.iter().filter(|listed| {
+            !named.contains(&listed.name)
+                && match listed.memory.as_deref() {
+                    Some(into) => into == memory,
+                    None => made_for(&listed.own) == Some(id.0.as_str()),
+                }
+        });
+        for region in unrecorded {
+            let (shared, name) = (Arc::clone(self), region.name.clone());
+            match blocking(move || shared.remove_counted(&name)).await? {
+                Outcome::InUse => bail!(
+                    "a region made for the machine and never recorded, {}, is still in use: the start is tried again",
+                    region.name
+                ),
+                outcome => {
+                    tracing::warn!(%id, region = %region.name, own = %region.own, ?outcome, "a region made for the machine by a run of this worker that ended before it recorded it is given up before the machine's regions are made");
+                }
+            }
+            removed.regions.insert(region.name.clone());
+            removed.layers.insert(region.own.clone());
+        }
+        Ok(())
+    }
+
     /// Gives up, with regions just removed from the host module, every layer
     /// of memory only they had, under them or as their own: one that no other
     /// region held here names and that nothing here uses or expects. A layer
@@ -8898,6 +8962,31 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 RECEIVING.as_secs()
             ),
         }
+        // What an earlier attempt's program made here and never kept as
+        // left over (killed between the two) holds the places of the regions
+        // made now: given up first, over one listing of the module.
+        match self.parts.memory.regions() {
+            Ok(Some(listed)) => {
+                let mut removed = RegionsBefore::default();
+                self.give_up_unrecorded(id, &listed, &mut removed).await?;
+                if !removed.regions.is_empty() {
+                    let shared = Arc::clone(self);
+                    blocking(move || {
+                        let _ = shared.give_up_layers_with(
+                            &removed.regions,
+                            &removed.layers,
+                            None,
+                            true,
+                        );
+                    })
+                    .await;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%id, "the host module does not list its regions: what an earlier attempt made here and never recorded is not looked for: {error:#}");
+            }
+        }
         let memory = memory_name(id);
         let mut made = Vec::new();
         for region in &regions {
@@ -8918,6 +9007,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 unsure: false,
             });
         }
+        #[cfg(test)]
+        cut::here(cut::Cut::ArrivalRegionsMade, id);
         if !lock(&self.expecting).contains_key(id) {
             self.parts.memory.unmap(&memory);
             self.let_go_of(id, &made).await;
@@ -12465,22 +12556,23 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// vmm of it maps any. A module whose listing fails leaves the record as
     /// it is; the work that freezes, reads or removes its regions then asks
     /// again ([`Self::its_regions_listed`]).
-    fn drop_regions_gone(&self, id: &MachineId) {
-        let listed = match self.parts.memory.regions() {
+    /// Says what the module listed, when it did.
+    fn drop_regions_gone(&self, id: &MachineId) -> Option<Vec<crate::memory::Listed>> {
+        let all = match self.parts.memory.regions() {
             Ok(Some(listed)) => listed,
-            Ok(None) => return,
+            Ok(None) => return None,
             Err(error) => {
                 tracing::warn!(%id, "the host module does not list its regions: the regions held for the machine stay recorded: {error:#}");
-                return;
+                return None;
             }
         };
-        let listed: BTreeMap<RegionName, crate::memory::Listed> = listed
-            .into_iter()
+        let listed: BTreeMap<RegionName, &crate::memory::Listed> = all
+            .iter()
             .map(|listed| (listed.name.clone(), listed))
             .collect();
         let mut held = lock(&self.held);
         let Some(machine) = held.0.get_mut(id) else {
-            return;
+            return Some(all);
         };
         machine.regions.retain(|region| match listed.get(&region.name) {
             None => {
@@ -12493,6 +12585,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             Some(_) => true,
         });
+        drop(held);
+        Some(all)
     }
 
     /// Asked right before a region of `id` is frozen, read or removed: fails
@@ -12551,15 +12645,22 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// them at the same place, holding their memory for nothing and naming
     /// them in every later point. Each is removed only as the module lists it
     /// as the machine's ([`Self::drop_regions_gone`] runs first); one a vmm
-    /// still maps fails the start, to be tried again.
+    /// still maps fails the start, to be tried again. The regions the module
+    /// lists as the machine's that no record names go first
+    /// ([`Self::give_up_unrecorded`]), over the same listing.
     async fn give_up_regions_before(&self, id: &MachineId) -> anyhow::Result<RegionsBefore> {
-        self.drop_regions_gone(id);
+        let listed = self.drop_regions_gone(id);
+        let mut removed = RegionsBefore::default();
+        if let Some(listed) = &listed {
+            self.shared
+                .give_up_unrecorded(id, listed, &mut removed)
+                .await?;
+        }
         let before = lock(&self.held)
             .0
             .get(id)
             .map(|held| held.regions.clone())
             .unwrap_or_default();
-        let mut removed = RegionsBefore::default();
         if before.is_empty() {
             return Ok(removed);
         }
@@ -12640,6 +12741,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 });
             self.parts.memory.map(&made.name, &memory, region.at)?;
         }
+        #[cfg(test)]
+        cut::here(cut::Cut::RegionsMade, id);
         for net in &wanted.shape.nets {
             self.tap(id, net)?;
         }
@@ -16117,6 +16220,8 @@ mod tests;
 mod alter;
 mod asking;
 mod built;
+#[cfg(test)]
+mod cut;
 mod deleting;
 mod disks;
 pub(crate) mod durable;

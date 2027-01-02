@@ -22,6 +22,7 @@ use virtax_storage::storage_link_client::StorageLinkClient;
 
 use super::*;
 
+mod cut;
 mod fits;
 mod leaked;
 mod named;
@@ -114,6 +115,8 @@ struct Kept {
     /// The memory each region was mapped into, as the module's listing says
     /// it.
     mapped: BTreeMap<RegionName, String>,
+    /// Where in its memory each region is mapped.
+    placed: BTreeMap<RegionName, u64>,
 }
 
 /// The host's memory module, as the worker and the storage server see it: a
@@ -153,6 +156,19 @@ impl Memories {
         self.kept.lock().unwrap().brought.clone()
     }
 
+    /// The regions mapped into machine `id`'s memory.
+    pub(super) fn mapped_into(&self, id: &str) -> Vec<RegionName> {
+        let memory = crate::work::memory_name(&crate::names::MachineId::from(id));
+        self.kept
+            .lock()
+            .unwrap()
+            .mapped
+            .iter()
+            .filter(|(_, into)| **into == memory)
+            .map(|(region, _)| region.clone())
+            .collect()
+    }
+
     pub(super) fn let_go_bringing(&self) -> Vec<MemoryLayerName> {
         self.kept.lock().unwrap().let_go_bringing.clone()
     }
@@ -188,15 +204,30 @@ impl Memory for Memories {
         })
     }
 
-    fn map(&self, region: &RegionName, memory: &str, _: u64) -> anyhow::Result<()> {
+    /// Refuses a region whose place overlaps one mapped into the same memory
+    /// already, with EINVAL, as the host's module does.
+    fn map(&self, region: &RegionName, memory: &str, at: u64) -> anyhow::Result<()> {
         let mut kept = self.kept.lock().unwrap();
-        match kept.regions.contains_key(region) {
-            true => {
-                kept.mapped.insert(region.clone(), memory.to_owned());
-                Ok(())
-            }
-            false => bail!("no such region {region}"),
+        let Some(&(_, _, size)) = kept.regions.get(region) else {
+            bail!("no such region {region}");
+        };
+        let overlaps = kept.mapped.iter().any(|(other, into)| {
+            into == memory
+                && other != region
+                && kept
+                    .placed
+                    .get(other)
+                    .zip(kept.regions.get(other))
+                    .is_some_and(|(&other_at, (_, _, other_size))| {
+                        at < other_at + other_size && other_at < at + size
+                    })
+        });
+        if overlaps {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL).into());
         }
+        kept.mapped.insert(region.clone(), memory.to_owned());
+        kept.placed.insert(region.clone(), at);
+        Ok(())
     }
 
     /// Every region it holds, with its own layer and the memory it was made
@@ -311,6 +342,7 @@ impl Memory for Memories {
         let removed = {
             let mut kept = self.kept.lock().unwrap();
             kept.mapped.remove(region);
+            kept.placed.remove(region);
             kept.regions.remove(region)
         };
         Ok(match removed {
@@ -996,6 +1028,15 @@ impl Staged {
         if let Some(running) = self.worker.take() {
             running.stop.cancel();
             running.working.await.unwrap().unwrap();
+            running.runtime.shutdown_background();
+        }
+    }
+
+    /// Ends the worker's program as a kill does: nothing of it runs after,
+    /// nothing is waited for or kept, and what it left in the host module
+    /// stays there.
+    fn kill_worker(&mut self) {
+        if let Some(running) = self.worker.take() {
             running.runtime.shutdown_background();
         }
     }
