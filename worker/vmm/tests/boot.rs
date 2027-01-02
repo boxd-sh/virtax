@@ -172,10 +172,10 @@ async fn boots_a_machine_and_follows_what_it_does() {
     // made" lines say how each boot cleared its memory.
     let written = directory.path().join("vmm.log");
     let mut running = Running::start_with(
-        "/bin/bash",
+        "/bin/sh",
         &[
             "-c",
-            "exec \"$0\" \"$@\" 2> >(tee \"$VIRTAX_TRY_WRITTEN\" >&2)",
+            "mkfifo \"$VIRTAX_TRY_WRITTEN.fifo\" && { tee \"$VIRTAX_TRY_WRITTEN\" <\"$VIRTAX_TRY_WRITTEN.fifo\" >&2 & } && exec \"$0\" \"$@\" 2>\"$VIRTAX_TRY_WRITTEN.fifo\"",
             &program,
             "--orders",
             orders.to_str().unwrap(),
@@ -536,7 +536,20 @@ async fn boots_a_machine_and_follows_what_it_does() {
 /// again; the start after the power-off, over memory of the run before,
 /// both. Over plain memory, a file anew every boot, neither ever.
 fn cleared_as_each_boot_asks(written: &std::path::Path, module: bool, restarts: u32) {
-    let log = std::fs::read_to_string(written).expect("the vmm's log");
+    let restarted = usize::try_from(restarts).expect("a count");
+    // What tee has yet to write once the vmm ended is waited for, a while.
+    let began = std::time::Instant::now();
+    let log = loop {
+        let log = std::fs::read_to_string(written).expect("the vmm's log");
+        let boots = log
+            .lines()
+            .filter(|line| line.contains("the machine is made") && line.contains("how=\"booted\""))
+            .count();
+        if boots >= restarted + 2 || began.elapsed() > std::time::Duration::from_secs(5) {
+            break log;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
     let made: Vec<(bool, bool)> = log
         .lines()
         .filter(|line| line.contains("the machine is made") && line.contains("how=\"booted\""))
@@ -550,7 +563,6 @@ fn cleared_as_each_boot_asks(written: &std::path::Path, module: bool, restarts: 
             (has("given"), has("cleared"))
         })
         .collect();
-    let restarted = usize::try_from(restarts).expect("a count");
     let wanted: Vec<(bool, bool)> = if module {
         std::iter::once((false, false))
             .chain(std::iter::repeat_n((false, true), restarted))
