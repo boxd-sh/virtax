@@ -30,28 +30,28 @@ static struct lock_class_key virtax_away_inode_key;
 
 #ifdef CONFIG_DEBUG_LOCK_ALLOC
 /*
- * The class the put-away inode's lock had before the module gave it its own
- * (virtax_file_class_away): its file system's key and the name lockdep says
- * it by, both the kernel's, not the module's.
+ * The name lockdep says an inode's lock by before the module gives it a
+ * class of its own (virtax_file_class_away): the kernel's, the one string
+ * inode_init_always gives every inode with its file system's key, which a
+ * close puts back with that key (virtax_file_close_away).
  */
-static struct lock_class_key *virtax_away_inode_was_key;
 static const char *virtax_away_inode_was_name;
 #endif
 
 /*
- * Closes the put-away file, its inode's lock given back the class it had
- * first: the inode outlives the file in the inode cache, and the module's
- * key and the name lockdep_set_class gives it (a string of the module's) go
- * with the module, so that lockdep would read freed memory at the next lock
- * of that inode. Both are put back as they were, the kernel's own.
+ * Closes the put-away file, its inode's lock given back its file system's
+ * class, by the kernel's own name: the inode outlives the file in the inode
+ * cache, and the module's key and the name lockdep_set_class gives it (a
+ * string of the module's) go with the module, so that lockdep would read
+ * freed memory at the next lock of that inode.
  */
 void virtax_file_close_away(struct file *file)
 {
 #ifdef CONFIG_DEBUG_LOCK_ALLOC
 	struct inode *inode = file_inode(file);
 
-	if (virtax_away_inode_was_key && inode->i_rwsem.dep_map.key == &virtax_away_inode_key)
-		lockdep_set_class_and_name(&inode->i_rwsem, virtax_away_inode_was_key,
+	if (virtax_away_inode_was_name && inode->i_rwsem.dep_map.key == &virtax_away_inode_key)
+		lockdep_set_class_and_name(&inode->i_rwsem, &inode->i_sb->s_type->i_mutex_key,
 					   virtax_away_inode_was_name);
 #endif
 	filp_close(file, NULL);
@@ -127,10 +127,8 @@ void virtax_file_class_away(struct file *file)
 #ifdef CONFIG_DEBUG_LOCK_ALLOC
 	struct lockdep_map *map = &file_inode(file)->i_rwsem.dep_map;
 
-	if (map->key != &virtax_away_inode_key) {
-		virtax_away_inode_was_key = map->key;
+	if (map->key != &virtax_away_inode_key)
 		virtax_away_inode_was_name = map->name;
-	}
 #endif
 	lockdep_set_class(&file_inode(file)->i_rwsem, &virtax_away_inode_key);
 }
