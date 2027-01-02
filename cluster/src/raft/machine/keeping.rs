@@ -443,7 +443,7 @@ fn keep(
             }
         }
         let_go |= merged(&mut hand, hands);
-        match kept_once(&mut keeper, &hand, shared) {
+        match kept_once(&mut keeper, &hand, shared, machine) {
             Once::Panicked(why) => {
                 tracing::error!(at = ?hand.at.applied, "the store panicked in a keep: this keeper ends, and the node keeps its state whole into the store opened anew: {why}");
                 ending.why = Some(format!("the store panicked in a keep: {why}"));
@@ -506,12 +506,15 @@ enum Once {
 }
 
 /// One keep of `hand`, a panic of the store's caught.
-fn kept_once(keeper: &mut Keeper, hand: &Hand, shared: &Shared) -> Once {
+fn kept_once(keeper: &mut Keeper, hand: &Hand, shared: &Shared, machine: &super::Shared) -> Once {
     #[cfg(test)]
     {
         let (panicking, failing) = {
             let mut kept = shared.kept();
-            (std::mem::take(&mut kept.panicking), kept.failing)
+            (
+                std::mem::take(&mut kept.panicking),
+                kept.failing || machine.keeps_fail(),
+            )
         };
         if panicking {
             let caught = std::panic::catch_unwind(|| panic!("the store panics, for a test"));
@@ -523,7 +526,7 @@ fn kept_once(keeper: &mut Keeper, hand: &Hand, shared: &Shared) -> Once {
         }
     }
     #[cfg(not(test))]
-    let _ = shared;
+    let _ = (shared, machine);
     let kept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         keeper.keep(&hand.at, &hand.touched, &hand.state)
     }));

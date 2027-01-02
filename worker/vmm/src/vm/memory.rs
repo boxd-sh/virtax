@@ -53,6 +53,24 @@ pub enum Giver {
     Release(Arc<Memory>),
 }
 
+/// What a give-back of the whole memory came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Given {
+    /// Every part of it was given back: so many bytes.
+    Whole(u64),
+    /// A stop was asked before the end: the rest is as it was.
+    Stopped,
+    /// A part could not be given back, and keeps what it held.
+    Failed,
+}
+
+impl Given {
+    /// Whether the memory reads as zeros now, all of it.
+    pub fn whole(self) -> bool {
+        matches!(self, Self::Whole(_))
+    }
+}
+
 impl Giver {
     /// Seals the memory taken from the host module, so that nothing more is
     /// laid into it while the machine runs: returns once no write into it is
@@ -67,20 +85,48 @@ impl Giver {
         Ok(())
     }
 
+    /// Gives back the whole of `whole` bytes from the start, a GiB at a time:
+    /// between two, `stop` is asked, and a stop leaves the rest as it is. A
+    /// part that cannot be given back ends it too: the rest, and that part,
+    /// keep what they held.
+    pub fn give_back_whole(&self, whole: u64, stop: impl Fn() -> bool) -> Given {
+        const CHUNK: u64 = 1 << 30;
+        let mut given = 0;
+        let mut offset = 0;
+        while offset < whole {
+            if stop() {
+                return Given::Stopped;
+            }
+            let length = CHUNK.min(whole - offset);
+            let Some(bytes) = self.try_give_back(offset, length) else {
+                return Given::Failed;
+            };
+            given += bytes;
+            offset += length;
+        }
+        Given::Whole(given)
+    }
+
     /// Gives back the whole pages within `length` bytes at `offset`, rounded
     /// inward: a page the range covers only in part keeps its bytes. How
-    /// many bytes were given back.
+    /// many bytes were given back; 0 where the host would not take them.
     pub fn give_back(&self, offset: u64, length: u64) -> u64 {
+        self.try_give_back(offset, length).unwrap_or(0)
+    }
+
+    /// As [`Self::give_back`], with none where the host would not take them
+    /// back, said as a warning.
+    fn try_give_back(&self, offset: u64, length: u64) -> Option<u64> {
         match self {
             Self::Punch(file) => {
                 let first = offset.div_ceil(PAGE) * PAGE;
                 let end = offset.saturating_add(length) / PAGE * PAGE;
                 if end <= first {
-                    return 0;
+                    return Some(0);
                 }
                 let length = end - first;
                 let (Ok(start), Ok(size)) = (i64::try_from(first), i64::try_from(length)) else {
-                    return 0;
+                    return None;
                 };
                 // SAFETY: fallocate takes an open descriptor and plain numbers.
                 let done = unsafe {
@@ -92,23 +138,23 @@ impl Giver {
                     )
                 };
                 if done == 0 {
-                    length
+                    Some(length)
                 } else {
                     tracing::warn!(error = %std::io::Error::last_os_error(), "cannot give memory back to the host");
-                    0
+                    None
                 }
             }
             Self::Release(memory) => {
                 let first = offset.div_ceil(PAGE);
                 let end = offset.saturating_add(length) / PAGE;
                 if end <= first {
-                    return 0;
+                    return Some(0);
                 }
                 match memory.release(first, end - first) {
-                    Ok(pages) => pages * PAGE,
+                    Ok(pages) => Some(pages * PAGE),
                     Err(error) => {
                         tracing::warn!(%error, "the host module cannot take memory back");
-                        0
+                        None
                     }
                 }
             }
@@ -248,4 +294,74 @@ pub fn shared(memory: &GuestMemoryMmap) -> Vec<VhostUserMemoryRegionInfo> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod give_back_tests {
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+
+    /// A give-back of the whole memory goes a GiB at a time, and a stop
+    /// asked between two leaves the rest of it as it was.
+    #[test]
+    fn a_stop_between_two_gib_leaves_the_rest_of_the_memory_as_it_was() {
+        const GIB: u64 = 1 << 30;
+        let file = Arc::new(plain(3 * GIB).unwrap());
+        for at in [GIB / 2, GIB + GIB / 2, 2 * GIB + GIB / 2] {
+            file.write_all_at(&[2], at).unwrap();
+        }
+        let giver = Giver::Punch(file.clone());
+        let asked = AtomicU32::new(0);
+        let given = giver.give_back_whole(3 * GIB, || asked.fetch_add(1, Ordering::Relaxed) == 1);
+        assert_eq!(
+            given,
+            Given::Stopped,
+            "a stop asked before the second GiB ends it"
+        );
+        let byte = |at: u64| {
+            let mut byte = [9_u8];
+            file.read_exact_at(&mut byte, at).unwrap();
+            byte[0]
+        };
+        assert_eq!(byte(GIB / 2), 0, "the first GiB is given back");
+        assert_eq!(byte(GIB + GIB / 2), 2, "the rest is as it was");
+        assert_eq!(
+            giver.give_back_whole(3 * GIB, || false),
+            Given::Whole(3 * GIB),
+            "with no stop, the whole"
+        );
+        assert_eq!([byte(GIB + GIB / 2), byte(2 * GIB + GIB / 2)], [0, 0]);
+    }
+
+    /// A part of the memory the host will not take back (a file opened to
+    /// read alone, which no hole is punched in) ends the give-back as failed,
+    /// not as given back: a boot after it is not taken to be over zeros.
+    #[test]
+    fn a_part_the_host_will_not_take_back_is_a_failed_give_back_not_a_whole_one() {
+        const GIB: u64 = 1 << 30;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(2 * GIB)
+            .unwrap();
+        std::fs::write(&path, [2]).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(2 * GIB)
+            .unwrap();
+        let read_alone = Arc::new(std::fs::File::open(&path).unwrap());
+        let giver = Giver::Punch(read_alone.clone());
+        let given = giver.give_back_whole(2 * GIB, || false);
+        assert_eq!(given, Given::Failed);
+        assert!(!given.whole());
+        let mut byte = [9_u8];
+        read_alone.read_exact_at(&mut byte, 0).unwrap();
+        assert_eq!(byte, [2], "what it held is kept");
+        assert!(Given::Whole(0).whole() && !Given::Stopped.whole());
+    }
 }

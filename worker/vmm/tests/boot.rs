@@ -165,6 +165,9 @@ async fn boots_a_machine_and_follows_what_it_does() {
 
     let directory = tempfile::tempdir().unwrap();
     let orders = directory.path().join("vmm.sock");
+    // Declared before the vmm, so dropped after it, a failure's way too: the
+    // region is in use until the vmm is gone.
+    let made: std::cell::OnceCell<Made> = std::cell::OnceCell::new();
     let mut running = Running::start(&program, &["--orders", orders.to_str().unwrap()]);
     let mut vmm = VmmClient::new(unix(&mut running, &orders).await);
     let mut console = Console::open(&mut vmm).await;
@@ -175,12 +178,41 @@ async fn boots_a_machine_and_follows_what_it_does() {
         .into_inner();
     changes.message().await.unwrap();
 
+    let under_kept = std::sync::Mutex::new(None);
     let layered = optional("VIRTAX_TRY_MODULE").map(|_| {
         let control = virtax_host_module::Control::open().expect("the host module is loaded");
+        // VIRTAX_TRY_UNDER: the machine's memory is over a layer that holds a
+        // whole old memory of that byte, as a machine carried on from a state.
+        let under: Vec<virtax_host_module::MemoryLayerName> = optional("VIRTAX_TRY_UNDER")
+            .map(|byte| {
+                let byte: u8 = byte.parse().expect("VIRTAX_TRY_UNDER is a byte");
+                let path = std::env::temp_dir().join(format!("virtax-boot-under-{}", std::process::id()));
+                {
+                    use std::io::Write;
+                    let mut file = std::fs::File::create(&path).expect("the old memory's file is made");
+                    let chunk = vec![byte; 64 << 20];
+                    for _ in 0..memory / chunk.len() as u64 {
+                        file.write_all(&chunk).expect("the old memory is written");
+                    }
+                }
+                let layer = virtax_host_module::MemoryLayerName::try_from(format!(
+                    "virtax-boot-under-{}",
+                    std::process::id()
+                ))
+                .unwrap();
+                control
+                    .import(&layer, &virtax_machine::HostFile::from(path.clone()))
+                    .unwrap()
+                    .unwrap();
+                println!("virtax-try: the machine's memory is over a layer of {} MiB, every byte {byte:#04x}", memory >> 20);
+                *under_kept.lock().unwrap() = Some((layer.clone(), path));
+                vec![layer]
+            })
+            .unwrap_or_default();
         let region = control
             .create(
                 virtax_machine::Bytes(memory),
-                &[],
+                &under,
                 &virtax_host_module::MemoryLayerName::try_from(format!(
                     "virtax-boot-{}",
                     std::process::id()
@@ -206,6 +238,28 @@ async fn boots_a_machine_and_follows_what_it_does() {
         );
         (control, region, name)
     });
+    // What the test makes in the host module goes on every way out, a
+    // failure's too: its region, the region's layers, and the layer of old
+    // memory under it with its file.
+    if let Some(guard) = layered.as_ref().map(|(_, region, _)| {
+        let own = region.chain.own.clone();
+        let next = virtax_host_module::MemoryLayerName::try_from(format!("{own}.next")).unwrap();
+        let mut layers = vec![own, next];
+        let mut file = None;
+        let kept = under_kept.lock().unwrap().take();
+        if let Some((layer, path)) = kept {
+            layers.push(layer);
+            file = Some(path);
+        }
+        Made {
+            control: virtax_host_module::Control::open().expect("the host module is loaded"),
+            region: region.name.clone(),
+            layers,
+            file,
+        }
+    }) {
+        let _ = made.set(guard);
+    }
     let mut command_line = String::from("console=ttyS0 root=/dev/vda rw init=/init panic=-1");
     if let Some((_, address, _)) = &network {
         command_line.push_str(&format!(" virtax_address={address}"));
@@ -455,4 +509,25 @@ async fn boots_a_machine_and_follows_what_it_does() {
     drop(console);
     drop(vmm);
     assert!(running.stop().await.success());
+}
+
+/// What the test made in the host module, taken away when it is dropped.
+struct Made {
+    control: virtax_host_module::Control,
+    region: virtax_host_module::RegionName,
+    layers: Vec<virtax_host_module::MemoryLayerName>,
+    file: Option<std::path::PathBuf>,
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        let gone = self.control.remove(&self.region);
+        println!("virtax-try: the region is removed: {gone:?}");
+        for layer in &self.layers {
+            let _ = self.control.forget(layer);
+        }
+        if let Some(file) = &self.file {
+            let _ = std::fs::remove_file(file);
+        }
+    }
 }

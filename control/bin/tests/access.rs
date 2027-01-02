@@ -970,7 +970,7 @@ async fn one_address_has_at_most_32_sign_ins_and_32_pairings_in_progress_at_once
         let _ready = tcp(&mut running, at).await;
         let [_, b, c, d] = address.octets();
         let one = from(at, Ipv4Addr::new(127, b, c, d.wrapping_add(1).max(1))).await;
-        let other = from(at, Ipv4Addr::new(127, b, c, d.wrapping_add(2).max(1))).await;
+        let other = from(at, Ipv4Addr::new(127, b, c, d.wrapping_add(2).max(2))).await;
 
         // The cluster's first change raises it to the rules this build applies: a sign-in
         // begun before is counted by the 1,000 alone.

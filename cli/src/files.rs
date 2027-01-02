@@ -56,10 +56,17 @@ impl Fs {
     }
 }
 
+/// A path or a name as text: a byte that is not valid UTF-8 is written as `\x` and its two hexadecimal digits, and a
+/// byte-order mark the same way, as `\xef\xbb\xbf`, since it could not be seen otherwise.
 pub fn written(path: &[u8]) -> String {
     let mut text = String::with_capacity(path.len());
     for chunk in path.utf8_chunks() {
-        text.push_str(chunk.valid());
+        for character in chunk.valid().chars() {
+            match character {
+                '\u{feff}' => text.push_str("\\xef\\xbb\\xbf"),
+                other => text.push(other),
+            }
+        }
         for byte in chunk.invalid() {
             let _ = write!(text, "\\x{byte:02x}");
         }

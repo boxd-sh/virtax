@@ -54,7 +54,9 @@ pub enum Machine {
         about = "Wait until a machine is in a phase, such as stopped once its command has ended"
     )]
     Wait(Wait),
-    #[command(about = "Capture a point: the machine's memory and disks at one instant")]
+    #[command(
+        about = "Capture a point: the machine's memory and disks at one instant, a moment after the call (vx point wait to be sure)"
+    )]
     Capture(Capture),
     #[command(about = "Move a running machine to another worker without stopping it")]
     Move(Move),

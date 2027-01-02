@@ -9,6 +9,8 @@ mod preface;
 mod secure;
 mod standing;
 mod wake;
+#[cfg(test)]
+mod while_waking;
 
 use std::collections::{HashMap, HashSet};
 use std::io;

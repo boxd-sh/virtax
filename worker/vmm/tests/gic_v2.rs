@@ -248,6 +248,19 @@ fn start(
     out: virtax_vmm::vm::serial::Output,
     state: Option<&virtax_vmm::proto::saved::State>,
 ) -> (Vm, mpsc::UnboundedReceiver<Ending>) {
+    start_as(machine, fittings, backing, storage, out, state, false)
+}
+
+/// As [`start`], held paused before it runs when `paused`.
+fn start_as(
+    machine: &Machine,
+    fittings: &Fittings,
+    backing: &Backing,
+    storage: &Storage,
+    out: virtax_vmm::vm::serial::Output,
+    state: Option<&virtax_vmm::proto::saved::State>,
+    paused: bool,
+) -> (Vm, mpsc::UnboundedReceiver<Ending>) {
     let (endings, ended) = mpsc::unbounded_channel();
     let setup = Setup {
         machine,
@@ -262,10 +275,8 @@ fn start(
         Some(state) => Beginning::Carry(state),
         None => Beginning::Boot,
     };
-    (
-        Vm::start(setup, beginning).expect("the machine starts"),
-        ended,
-    )
+    let start = if paused { Vm::start_paused } else { Vm::start };
+    (start(setup, beginning).expect("the machine starts"), ended)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -350,9 +361,18 @@ async fn a_machine_with_a_gic_v2_boots_carries_on_and_resizes() {
         );
         (control, region, name)
     });
+    let file = Arc::new(memory::plain(size).unwrap());
     let backing = match &module {
         Some((_, _, name)) => Backing::Module(name.clone()),
-        None => Backing::File(Arc::new(memory::plain(size).unwrap())),
+        None => Backing::File(file.clone()),
+    };
+    // The processors the comeback page names, at the start of RAM (offset
+    // 120, 256 bits), as the vmm writes them for the guest module.
+    let named = |file: &std::fs::File| -> u32 {
+        use std::os::unix::fs::FileExt;
+        let mut bytes = [0_u8; 32];
+        file.read_exact_at(&mut bytes, 120).unwrap();
+        bytes.iter().map(|byte| byte.count_ones()).sum()
     };
 
     let (mut console, out) = Console::open();
@@ -364,14 +384,83 @@ async fn a_machine_with_a_gic_v2_boots_carries_on_and_resizes() {
             storage.clone(),
         );
         tokio::task::spawn_blocking(move || {
-            start(&machine, &fittings, &backing, &storage, out, None)
+            start_as(&machine, &fittings, &backing, &storage, out, None, true)
         })
         .await
         .unwrap()
     };
-    let (vm, _ended) = first;
+    let (vm, mut ended) = first;
+    // Before it runs at all, its comeback page names the processors it is
+    // given: nothing of its boot wipes what was written for it.
+    if module.is_none() {
+        assert_eq!(
+            named(&file),
+            machine.cpus,
+            "before it runs, its page names its processors"
+        );
+    }
+    vm.resume().expect("the machine runs");
     let up = console.wait(UP).await;
     println!("\nvirtax-try: booted from the storage server's disk: {up}");
+    let online = |line: &str| -> u32 {
+        line.split_whitespace()
+            .nth(2)
+            .and_then(|count| count.parse().ok())
+            .unwrap_or(0)
+    };
+    let cpus = machine.cpus;
+    let seen = console.run(&vm, "nproc", "online").await;
+    assert_eq!(
+        online(&seen),
+        cpus,
+        "the machine runs all its processors: {seen}"
+    );
+    if module.is_none() {
+        assert_eq!(
+            named(&file),
+            cpus,
+            "its comeback page names all its processors"
+        );
+    }
+    // A restart boots it again over the memory it had, as the vmm does: it
+    // comes back with all its processors, and its page names them.
+    type_line(&vm, "reboot -f").await;
+    let ending = tokio::time::timeout(Duration::from_secs(60), ended.recv())
+        .await
+        .expect("the machine restarts itself within a minute");
+    assert_eq!(ending, Some(Ending::Reset));
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+    let (mut console, out) = Console::open();
+    let again = {
+        let (machine, fittings, backing, storage) = (
+            machine.clone(),
+            fittings.clone(),
+            backing.clone(),
+            storage.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            start_as(&machine, &fittings, &backing, &storage, out, None, true)
+        })
+        .await
+        .unwrap()
+    };
+    let (vm, _ended) = again;
+    if module.is_none() {
+        assert_eq!(
+            named(&file),
+            machine.cpus,
+            "and after a restart, before it runs"
+        );
+    }
+    vm.resume().expect("the machine runs");
+    let up = console.wait(UP).await;
+    println!("\nvirtax-try: restarted itself and booted again: {up}");
+    let seen = console.run(&vm, "nproc", "online").await;
+    assert_eq!(online(&seen), cpus, "after a restart too: {seen}");
+    if module.is_none() {
+        assert_eq!(named(&file), cpus, "and its page names them again");
+    }
+    println!("virtax-try: {cpus} processors online at the first start and after a restart");
     let frame = console
         .run(&vm, "dmesg | grep -c 'GICv2m: range'", "frame")
         .await;
@@ -438,9 +527,11 @@ async fn a_machine_with_a_gic_v2_boots_carries_on_and_resizes() {
     .unwrap();
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
     {
+        // Attached at the first boot and again at the restart's, detached as
+        // each machine went.
         let ledger = ledger.lock().unwrap();
-        assert_eq!(ledger.attached, [VOLUME]);
-        assert_eq!(ledger.detached, [VOLUME]);
+        assert_eq!(ledger.attached, [VOLUME, VOLUME]);
+        assert_eq!(ledger.detached, [VOLUME, VOLUME]);
     }
     println!("\nvirtax-try: the first machine is gone and its block detached");
 
@@ -555,7 +646,8 @@ async fn a_machine_with_a_gic_v2_boots_carries_on_and_resizes() {
         }
     }
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
-    assert_eq!(ledger.lock().unwrap().detached.len(), 2);
+    // The first machine, the one after its restart, and the one carried on.
+    assert_eq!(ledger.lock().unwrap().detached.len(), 3);
     if let Some((control, region, _)) = &module {
         control.remove(&region.name).unwrap().unwrap();
         println!("virtax-try: the region is given up");
