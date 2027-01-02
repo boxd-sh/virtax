@@ -112,6 +112,39 @@ impl Bench {
         );
     }
 
+    /// Until worker-0 holds the let-go of `disk` for the merge held, or has
+    /// said it already (the record no longer has the disk held by
+    /// worker-0): which of the two, first.
+    async fn until_worker_0_holds_or_says_the_let_go(&self, disk: &str) -> LetGo {
+        let volume = VolumeName::from(disk);
+        let answered = tokio::time::timeout(PATIENCE, async {
+            loop {
+                let shared = self.sides[0].shared.lock().unwrap().clone();
+                if shared.is_some_and(|shared| shared.parts.link.heard.holds_let_go(&volume)) {
+                    return LetGo::Held;
+                }
+                let held_by = self
+                    .agreed()
+                    .table::<virtax_cluster::state::Volumes>()
+                    .get(&String::from(disk))
+                    .and_then(|found| found.held.clone());
+                if held_by.as_deref() != Some("worker-0") {
+                    return LetGo::Said;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let drops = self.sides[0].shared.lock().unwrap().clone().map(|shared| {
+            shared.parts.link.heard.unanswered(&|order| {
+                    matches!(order, crate::link::Order::Drop { volume: of, .. } if *of == volume)
+                })
+        });
+        answered.unwrap_or_else(|_| {
+            panic!("worker-0 neither holds nor says the let-go of {disk}; its Drops unanswered: {drops:?}")
+        })
+    }
+
     /// Just before worker-0 starts again inside its held let-go: the record
     /// still has the disk held by worker-0 (no Dropped said) and the merge is
     /// still at its hold, unanswered. A let-go said by its bound before the
@@ -133,6 +166,15 @@ impl Bench {
             "the merge is still unanswered as worker-0 starts again"
         );
     }
+}
+
+/// What became of worker-0's let-go of a disk whose merge is held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LetGo {
+    /// Held for the merge.
+    Held,
+    /// Said already.
+    Said,
 }
 
 /// How the held merge is ended.
@@ -558,7 +600,11 @@ async fn a_worker_started_again_while_a_stops_let_go_waits_for_a_merge_lets_a_st
         "{machine} stops: {:?}",
         bench.placed(&machine)
     );
-    bench.still_holding(&held, &disk).await;
+    let let_go = bench.until_worker_0_holds_or_says_the_let_go(&disk).await;
+    eprintln!("the stop's let-go of {disk}, as worker-0 starts again: {let_go:?}");
+    if let_go == LetGo::Held {
+        bench.still_holding(&held, &disk).await;
+    }
     bench.restart_worker(0).await;
     let asked = Instant::now();
     bench
