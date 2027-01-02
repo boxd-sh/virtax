@@ -803,7 +803,7 @@ fn unmap(layer: *Layer, index: u64, pages: u64) void {
     const count = sharing(layer, &shared_by);
     if (count > most_sharing) return;
     const bucket = Region.bucketOf(index);
-    for (shared_by[0..count]) |region| kernel.lock.holdBucket(region.table, bucket);
+    for (shared_by[0..count]) |region| kernel.lock.holdBucketAmong(region.table, bucket);
     defer for (shared_by[0..count]) |region| kernel.lock.releaseBucket(region.table, bucket);
     for (shared_by[0..count]) |region| region.zap(index, pages);
 }
@@ -823,7 +823,7 @@ fn evict(layer: *Layer, index: u64, most: u64) error{Unwritten}!u64 {
     const count = sharing(layer, regions);
     if (count > most_sharing) return 0;
     const bucket = Region.bucketOf(index);
-    for (regions[0..count]) |region| kernel.lock.holdBucket(region.table, bucket);
+    for (regions[0..count]) |region| kernel.lock.holdBucketAmong(region.table, bucket);
     defer for (regions[0..count]) |region| kernel.lock.releaseBucket(region.table, bucket);
     const pages = &run;
     // A layer being handed in has its pages replaced by the hand-in with no
@@ -912,13 +912,13 @@ pub fn order(argument: *abi.PutAway) c_int {
             // good once they reach the bound, leaving machines waiting for
             // room that never comes.
             if (kernel.file.inMemory(opened)) {
-                kernel.file.close(opened);
+                refused(opened);
                 argument.failure = .in_memory;
                 return 0;
             }
             const count = @min(size / page_size, most_slots);
             const map = kernel.heap.words(stateWords(count)) orelse {
-                kernel.file.close(opened);
+                refused(opened);
                 return -E.NOMEM;
             };
             var beyond = count;
@@ -931,6 +931,9 @@ pub fn order(argument: *abi.PutAway) c_int {
             // asked is stored below.
             @atomicStore(u64, &keep, no_limit, .release);
             close();
+            // The file before may be this very one, whose class its close
+            // gave back.
+            kernel.file.classAway(opened);
             // The count before the map: see stateOf.
             @atomicStore(u64, &slots, count, .seq_cst);
             // A new file's slots are looked for from its first on.
@@ -989,6 +992,14 @@ pub fn held(argument: *abi.Held) c_int {
     return 0;
 }
 
+/// Lets go of `opened`, a file an order opened and then refused: the file
+/// put away into until now stays, classed again, since `opened` may be that
+/// very file, whose close gave the class back.
+fn refused(opened: *kernel.File) void {
+    kernel.file.closeAway(opened);
+    if (file) |current| kernel.file.classAway(current);
+}
+
 pub fn close() void {
     if (cursor) |layer| layer.put();
     cursor = null;
@@ -1003,7 +1014,7 @@ pub fn close() void {
     @atomicStore(?[*]u64, &states, null, .seq_cst);
     while (@atomicLoad(u64, &reading, .seq_cst) != 0) kernel.away.rest();
     if (was_reader) |opened| kernel.file.close(opened);
-    if (was_file) |opened| kernel.file.close(opened);
+    if (was_file) |opened| kernel.file.closeAway(opened);
     if (was_states) |map| kernel.heap.free(map);
     for (pending[0..pending_len]) |entry| release(entry);
     for (draining[0..draining_len]) |entry| release(entry);

@@ -3209,8 +3209,12 @@ fn laying_at_keep_goes_at_the_away_threads_rate() {
 
 /// Reads of a region most of whose pages are put away: through the module's
 /// read() (as a move reads), out through the storage device (as a save and a
-/// hibernation do), and the put-away file itself read in order with
-/// O_DIRECT, for what the disk gives; each rate is printed.
+/// hibernation do), and, for what the disk gives, a file as large beside the
+/// put-away file written and read in order with O_DIRECT; each rate is
+/// printed. The put-away file itself is not read here: nothing but the module
+/// reads or writes it while it is in use, as on a worker, and a read of it
+/// from user space would hold its lock as the read's pages are pinned, a lock
+/// the module takes under a fault's bucket.
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn reads_of_pages_put_away_go_at_the_files_rate() {
@@ -3257,12 +3261,8 @@ fn reads_of_pages_put_away_go_at_the_files_rate() {
     let out = read_out(&storage, &frozen);
     let through_storage = started.elapsed();
     assert_eq!(out.len() as u64, REGION, "every page goes out");
-    let mut direct = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECT)
-        .open(&file.0)
-        .unwrap();
     const CHUNK: usize = 1 << 20;
+    let beside = File::made("read-rate-beside", REGION * PAGE);
     // SAFETY: a fresh private anonymous mapping, page-aligned as O_DIRECT needs, unmapped below.
     let buffer = unsafe {
         libc::mmap(
@@ -3277,6 +3277,24 @@ fn reads_of_pages_put_away_go_at_the_files_rate() {
     assert_ne!(buffer, libc::MAP_FAILED);
     // SAFETY: the mapping made above, CHUNK bytes, alive until unmapped below.
     let chunk = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), CHUNK) };
+    chunk.fill(60);
+    {
+        use std::io::Write as _;
+        let mut written = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&beside.0)
+            .unwrap();
+        for _ in 0..(REGION * PAGE) as usize / CHUNK {
+            written.write_all(chunk).unwrap();
+        }
+        written.sync_all().unwrap();
+    }
+    let mut direct = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&beside.0)
+        .unwrap();
     let started = Instant::now();
     let mut read = 0u64;
     while read < REGION * PAGE {
@@ -3291,7 +3309,7 @@ fn reads_of_pages_put_away_go_at_the_files_rate() {
     unsafe { libc::munmap(buffer, CHUNK) };
     let rate = |took: Duration| 256.0 / took.as_secs_f64();
     println!(
-        "virtax-try: 256 MiB with {} MiB put away read: through read() {:.0} ms ({:.0} MiB/s); out through the storage device {:.0} ms ({:.0} MiB/s); the file in order with O_DIRECT {:.0} ms ({:.0} MiB/s)",
+        "virtax-try: 256 MiB with {} MiB put away read: through read() {:.0} ms ({:.0} MiB/s); out through the storage device {:.0} ms ({:.0} MiB/s); a file as large beside it in order with O_DIRECT {:.0} ms ({:.0} MiB/s)",
         now.put_away.0 / MIB,
         through_read.as_secs_f64() * 1000.0,
         rate(through_read),

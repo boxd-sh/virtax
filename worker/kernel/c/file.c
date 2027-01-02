@@ -2,6 +2,7 @@
 #include <linux/fs.h>
 #include <linux/bvec.h>
 #include <linux/highmem.h>
+#include <linux/lockdep.h>
 #include <linux/magic.h>
 #include <linux/pagemap.h>
 #include <linux/slab.h>
@@ -21,6 +22,38 @@ struct file *virtax_file_open(const char *path, bool write, u64 *size)
 
 void virtax_file_close(struct file *file)
 {
+	filp_close(file, NULL);
+}
+
+/* The module's own class of the put-away inode's lock (defined below). */
+static struct lock_class_key virtax_away_inode_key;
+
+#ifdef CONFIG_DEBUG_LOCK_ALLOC
+/*
+ * The name lockdep says an inode's lock by before the module gives it a
+ * class of its own (virtax_file_class_away): the kernel's, the one string
+ * inode_init_always gives every inode with its file system's key, which a
+ * close puts back with that key (virtax_file_close_away).
+ */
+static const char *virtax_away_inode_was_name;
+#endif
+
+/*
+ * Closes the put-away file, its inode's lock given back its file system's
+ * class, by the kernel's own name: the inode outlives the file in the inode
+ * cache, and the module's key and the name lockdep_set_class gives it (a
+ * string of the module's) go with the module, so that lockdep would read
+ * freed memory at the next lock of that inode.
+ */
+void virtax_file_close_away(struct file *file)
+{
+#ifdef CONFIG_DEBUG_LOCK_ALLOC
+	struct inode *inode = file_inode(file);
+
+	if (virtax_away_inode_was_name && inode->i_rwsem.dep_map.key == &virtax_away_inode_key)
+		lockdep_set_class_and_name(&inode->i_rwsem, &inode->i_sb->s_type->i_mutex_key,
+					   virtax_away_inode_was_name);
+#endif
 	filp_close(file, NULL);
 }
 
@@ -68,12 +101,45 @@ int virtax_file_data(struct file *file, u64 from, u64 *data, u64 *hole)
 	return 1;
 }
 
+/*
+ * The put-away file's inode lock is a class of its own to lockdep. The
+ * module takes it (reading and writing the file) with a region's bucket
+ * held, and a system call that copies from or to a region's mapping takes
+ * its own file's inode lock and then, faulting, a bucket: of two files, no
+ * cycle. It would be one only for a call whose file is the put-away file
+ * itself and whose memory is a region's. Nothing does that: the module reads
+ * and writes the file from pages of its own, never from a mapping, and the
+ * worker writes it only as it makes it, with zeros of its own heap, before
+ * the module takes it: a file of root alone. In one class with
+ * every other file's of its file system, lockdep takes any such call on any
+ * file for that cycle, says it, and checks no lock after.
+ */
+static struct lock_class_key virtax_away_inode_key;
+
+/*
+ * Gives the put-away file's inode's lock the module's own class: at its open,
+ * and again once an order that opened the same file anew has closed the one
+ * before (virtax_file_close_away gave the inode its file system's class
+ * back).
+ */
+void virtax_file_class_away(struct file *file)
+{
+#ifdef CONFIG_DEBUG_LOCK_ALLOC
+	struct lockdep_map *map = &file_inode(file)->i_rwsem.dep_map;
+
+	if (map->key != &virtax_away_inode_key)
+		virtax_away_inode_was_name = map->name;
+#endif
+	lockdep_set_class(&file_inode(file)->i_rwsem, &virtax_away_inode_key);
+}
+
 struct file *virtax_file_open_away(const char *path, u64 *size)
 {
 	struct file *file = filp_open(path, O_RDWR | O_LARGEFILE, 0);
 
 	if (IS_ERR(file))
 		return NULL;
+	virtax_file_class_away(file);
 	vfs_fadvise(file, 0, 0, POSIX_FADV_RANDOM);
 	filemap_write_and_wait(file->f_mapping);
 	/*

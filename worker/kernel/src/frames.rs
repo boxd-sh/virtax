@@ -9,6 +9,25 @@
 /// kernels' own CONFIG_FRAME_WARN. A frame of exactly this size passes.
 pub const MOST_FRAME: u64 = 1024;
 
+/// The largest frame a function of the module may have in a kernel whose
+/// configuration (its `include/config/auto.conf`) is `configured`: twice
+/// [`MOST_FRAME`] in a kernel with generic or software-tag KASAN, whose task
+/// stacks are twice as large (x86-64's KASAN_STACK_ORDER, arm64's
+/// KASAN_THREAD_SHIFT) and whose shadow checks make every frame larger;
+/// [`MOST_FRAME`] in any other, arm64's hardware-tag KASAN among them, whose
+/// stacks are as large as without it.
+pub fn most_frame_in(configured: &str) -> u64 {
+    let set = |word: &str| {
+        configured
+            .lines()
+            .any(|line| line == format!("CONFIG_{word}=y"))
+    };
+    match set("KASAN") && (set("KASAN_GENERIC") || set("KASAN_SW_TAGS")) {
+        true => 2 * MOST_FRAME,
+        false => MOST_FRAME,
+    }
+}
+
 /// What the frames of one module come to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frames {
@@ -25,12 +44,12 @@ pub struct Frames {
 }
 
 impl Frames {
-    /// The functions whose frame is larger than [`MOST_FRAME`], largest first.
-    pub fn larger(&self) -> Vec<(String, u64)> {
+    /// The functions whose frame is larger than `most` bytes, largest first.
+    pub fn larger_than(&self, most: u64) -> Vec<(String, u64)> {
         let mut larger: Vec<(String, u64)> = self
             .taken
             .iter()
-            .filter(|(_, bytes)| *bytes > MOST_FRAME)
+            .filter(|(_, bytes)| *bytes > most)
             .cloned()
             .collect();
         larger.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
@@ -526,7 +545,10 @@ mod tests {
 ";
         let frames = frames_of(text).unwrap();
         assert_eq!(frames.taken, vec![("late".to_owned(), 0x1008 + 8)]);
-        assert_eq!(frames.larger(), vec![("late".to_owned(), 4112)]);
+        assert_eq!(
+            frames.larger_than(MOST_FRAME),
+            vec![("late".to_owned(), 4112)]
+        );
     }
 
     #[test]
@@ -555,7 +577,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            frames.larger(),
+            frames.larger_than(MOST_FRAME),
             vec![
                 ("c".to_owned(), 0x600),
                 ("b".to_owned(), 0x500),
@@ -631,10 +653,10 @@ mod tests {
     #[test]
     fn exactly_the_mark_passes_and_one_byte_more_does_not() {
         let at = "0000000000000010 <at>:\n  10:\tsub    $0x400,%rsp\n";
-        assert!(frames_of(at).unwrap().larger().is_empty());
+        assert!(frames_of(at).unwrap().larger_than(MOST_FRAME).is_empty());
         let over = "0000000000000010 <over>:\n  10:\tpush   %rbx\n  11:\tsub    $0x3f9,%rsp\n";
         assert_eq!(
-            frames_of(over).unwrap().larger(),
+            frames_of(over).unwrap().larger_than(MOST_FRAME),
             vec![("over".to_owned(), 1025)]
         );
     }
@@ -682,7 +704,7 @@ mod tests {
         let twice =
             "0000000000000010 <twice>:\n  10:\tsub    $0x400,%rsp\n  17:\tsub    $0x400,%rsp\n";
         assert_eq!(
-            frames_of(twice).unwrap().larger(),
+            frames_of(twice).unwrap().larger_than(MOST_FRAME),
             vec![("twice".to_owned(), 2048)]
         );
         let three = "\
@@ -692,7 +714,7 @@ mod tests {
   1f:\tadd    $0xfffffffffffffc18,%rsp
 ";
         assert_eq!(
-            frames_of(three).unwrap().larger(),
+            frames_of(three).unwrap().larger_than(MOST_FRAME),
             vec![("three".to_owned(), 3000)]
         );
     }
@@ -707,7 +729,7 @@ mod tests {
 ";
         let frames = frames_of(text).unwrap();
         assert_eq!(frames.functions, 2);
-        assert_eq!(frames.larger(), vec![("f".to_owned(), 2016)]);
+        assert_eq!(frames.larger_than(MOST_FRAME), vec![("f".to_owned(), 2016)]);
     }
 
     #[test]
@@ -723,7 +745,11 @@ mod tests {
  300:\tsub    $0x10,%rsp
 ";
         let frames = frames_of(text).unwrap();
-        assert!(frames.larger().is_empty(), "{:?}", frames.taken);
+        assert!(
+            frames.larger_than(MOST_FRAME).is_empty(),
+            "{:?}",
+            frames.taken
+        );
         assert_eq!(
             frames.taken,
             vec![
@@ -790,7 +816,10 @@ mod tests {
                 ("virtax_small".to_owned(), 32),
             ]
         );
-        assert_eq!(read.larger(), vec![("virtax_large".to_owned(), 4192)]);
+        assert_eq!(
+            read.larger_than(MOST_FRAME),
+            vec![("virtax_large".to_owned(), 4192)]
+        );
     }
 
     #[test]
@@ -810,5 +839,45 @@ mod tests {
     #[test]
     fn an_arm64_disassembly_with_no_frame_is_refused() {
         assert!(read_arm64("0000000000000000 <virtax_leaf>:\n   0:\tret\n").is_err());
+    }
+
+    #[test]
+    fn a_kernel_with_kasan_lets_frames_twice_as_large_and_any_other_the_kernels_mark() {
+        let shipped = "CONFIG_X86_64=y\nCONFIG_FRAME_WARN=1024\n# CONFIG_KASAN is not set\n";
+        let debug = "CONFIG_X86_64=y\nCONFIG_KASAN=y\nCONFIG_KASAN_GENERIC=y\nCONFIG_KASAN_STACK=y\nCONFIG_FRAME_WARN=1024\n";
+        assert_eq!(most_frame_in(shipped), 1024);
+        assert_eq!(most_frame_in(debug), 2048);
+        assert_eq!(
+            most_frame_in("CONFIG_ARM64=y\nCONFIG_KASAN=y\nCONFIG_KASAN_SW_TAGS=y\n"),
+            2048,
+            "software tags double arm64's stacks"
+        );
+        assert_eq!(
+            most_frame_in("CONFIG_ARM64=y\nCONFIG_KASAN=y\nCONFIG_KASAN_HW_TAGS=y\n"),
+            1024,
+            "hardware tags do not"
+        );
+        assert_eq!(
+            most_frame_in("CONFIG_KASAN_GENERIC=y\n"),
+            1024,
+            "KASAN itself, not a word of it"
+        );
+        let frames = Frames {
+            functions: 3,
+            taken: vec![
+                ("a".to_owned(), 1952),
+                ("b".to_owned(), 2056),
+                ("c".to_owned(), 1024),
+            ],
+            moving: 3,
+        };
+        assert_eq!(
+            frames.larger_than(most_frame_in(debug)),
+            vec![("b".to_owned(), 2056)]
+        );
+        assert_eq!(
+            frames.larger_than(most_frame_in(shipped)),
+            vec![("b".to_owned(), 2056), ("a".to_owned(), 1952)]
+        );
     }
 }

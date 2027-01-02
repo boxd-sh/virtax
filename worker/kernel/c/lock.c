@@ -38,6 +38,18 @@ void virtax_bucket_lock(struct mutex *table, u32 bucket)
 	mutex_lock(&table[bucket]);
 }
 
+/*
+ * A bucket held with the same bucket of other regions, all taken in the
+ * order of the regions' addresses and with the module's lock held (Away's
+ * unmap and evict): the module's lock orders them, which lockdep is told,
+ * so that several buckets of one class held at once are no recursion to it.
+ */
+void virtax_bucket_lock_among(struct mutex *table, u32 bucket)
+{
+	lockdep_assert_held(&virtax_mutex);
+	mutex_lock_nest_lock(&table[bucket], &virtax_mutex);
+}
+
 void virtax_bucket_unlock(struct mutex *table, u32 bucket)
 {
 	mutex_unlock(&table[bucket]);
