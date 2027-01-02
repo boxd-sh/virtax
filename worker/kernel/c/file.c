@@ -25,17 +25,35 @@ void virtax_file_close(struct file *file)
 	filp_close(file, NULL);
 }
 
+/* The module's own class of the put-away inode's lock (defined below). */
+static struct lock_class_key virtax_away_inode_key;
+
+#ifdef CONFIG_DEBUG_LOCK_ALLOC
 /*
- * Closes the put-away file, its inode's lock given back its file system's
- * class first: the inode outlives the file in the inode cache, and the
- * module's key (virtax_away_inode_key) goes with the module, so that
- * lockdep would read freed memory at the next lock of that inode.
+ * The class the put-away inode's lock had before the module gave it its own
+ * (virtax_file_class_away): its file system's key and the name lockdep says
+ * it by, both the kernel's, not the module's.
+ */
+static struct lock_class_key *virtax_away_inode_was_key;
+static const char *virtax_away_inode_was_name;
+#endif
+
+/*
+ * Closes the put-away file, its inode's lock given back the class it had
+ * first: the inode outlives the file in the inode cache, and the module's
+ * key and the name lockdep_set_class gives it (a string of the module's) go
+ * with the module, so that lockdep would read freed memory at the next lock
+ * of that inode. Both are put back as they were, the kernel's own.
  */
 void virtax_file_close_away(struct file *file)
 {
+#ifdef CONFIG_DEBUG_LOCK_ALLOC
 	struct inode *inode = file_inode(file);
 
-	lockdep_set_class(&inode->i_rwsem, &inode->i_sb->s_type->i_mutex_key);
+	if (virtax_away_inode_was_key && inode->i_rwsem.dep_map.key == &virtax_away_inode_key)
+		lockdep_set_class_and_name(&inode->i_rwsem, virtax_away_inode_was_key,
+					   virtax_away_inode_was_name);
+#endif
 	filp_close(file, NULL);
 }
 
@@ -106,6 +124,14 @@ static struct lock_class_key virtax_away_inode_key;
  */
 void virtax_file_class_away(struct file *file)
 {
+#ifdef CONFIG_DEBUG_LOCK_ALLOC
+	struct lockdep_map *map = &file_inode(file)->i_rwsem.dep_map;
+
+	if (map->key != &virtax_away_inode_key) {
+		virtax_away_inode_was_key = map->key;
+		virtax_away_inode_was_name = map->name;
+	}
+#endif
 	lockdep_set_class(&file_inode(file)->i_rwsem, &virtax_away_inode_key);
 }
 
