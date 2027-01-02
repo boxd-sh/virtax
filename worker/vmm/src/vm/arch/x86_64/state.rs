@@ -78,6 +78,9 @@ pub struct Host {
     /// (KVM_CAP_NESTED_STATE): what it holds of a hypervisor its machine
     /// runs itself.
     nested: bool,
+    /// What this host shows a machine started by firmware of Hyper-V
+    /// ([`super::hyper_v::served`]): none where it serves none.
+    hyper_v: Option<&'static [kvm_cpuid_entry2]>,
 }
 
 impl Host {
@@ -98,6 +101,7 @@ impl Host {
             msrs,
             cpuid,
             nested,
+            hyper_v: super::hyper_v::served(kvm),
         })
     }
 
@@ -945,8 +949,12 @@ fn count_as(vcpu: &VcpuFd, saved: &saved::Processor) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn check_features(saved: &[kvm_cpuid_entry2], host: &CpuId) -> anyhow::Result<()> {
-    let missing = Shown::of_machine(saved).lacks(&Shown::of_host(host));
+fn check_features(
+    saved: &[kvm_cpuid_entry2],
+    host: &CpuId,
+    hyper_v: Option<&[kvm_cpuid_entry2]>,
+) -> anyhow::Result<()> {
+    let missing = Shown::of_machine(saved).lacks(&Shown::of_host(host).with_hyper_v(hyper_v));
     anyhow::ensure!(
         missing.is_empty(),
         "this host's processor lacks features the machine uses: {}",
@@ -992,7 +1000,7 @@ pub fn restore_processor(
     host: &Host,
 ) -> anyhow::Result<()> {
     let entries = entries(saved)?;
-    check_features(&entries, &host.cpuid)?;
+    check_features(&entries, &host.cpuid, host.hyper_v)?;
     let cpuid = CpuId::from_entries(&entries).map_err(|error| anyhow::anyhow!("{error:?}"))?;
     vcpu.set_cpuid2(&cpuid)
         .context("this host does not take the machine's CPUID")?;
@@ -1408,9 +1416,9 @@ mod tests {
     #[test]
     fn a_feature_the_host_lacks_keeps_the_machine_from_carrying_on() {
         let host = CpuId::from_entries(&[entry(1, 0b0110, 0)]).expect("a CPUID fits");
-        assert!(check_features(&[entry(1, 0b0010, 0)], &host).is_ok());
+        assert!(check_features(&[entry(1, 0b0010, 0)], &host, None).is_ok());
         let refused =
-            check_features(&[entry(1, 0b1010, 0)], &host).expect_err("the host lacks bit 3");
+            check_features(&[entry(1, 0b1010, 0)], &host, None).expect_err("the host lacks bit 3");
         assert!(refused.to_string().contains("0x8"), "{refused}");
     }
 
@@ -3026,7 +3034,7 @@ mod tests {
     fn what_the_vmm_or_the_guest_sets_itself_is_not_asked_of_the_host() {
         let host = CpuId::from_entries(&[entry(1, 0, 0)]).expect("a CPUID fits");
         let ours = (1 << 31) | (1 << 24) | (1 << 27);
-        assert!(check_features(&[entry(1, ours, (1 << 28) | (1 << 9))], &host).is_ok());
+        assert!(check_features(&[entry(1, ours, (1 << 28) | (1 << 9))], &host, None).is_ok());
     }
 
     #[test]

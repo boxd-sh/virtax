@@ -114,16 +114,10 @@ pub fn cpuid(kvm: &Kvm, id: u32, count: u32, guest: Guest) -> anyhow::Result<Cpu
     let supported = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
     let mut entries = shown(supported.as_slice(), id, count);
     carried_only(&mut entries, super::state::carried());
-    if guest == Guest::Firmware {
-        match super::hyper_v::supported(kvm) {
-            Ok(hyper_v) => entries = super::hyper_v::with(&entries, &hyper_v),
-            Err(error) => {
-                static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| {
-                    tracing::warn!(%error, "this host's KVM says nothing of the Hyper-V it serves: a machine started by firmware is shown KVM alone, and Windows does not start on it");
-                });
-            }
-        }
+    if guest == Guest::Firmware
+        && let Some(hyper_v) = super::hyper_v::served(kvm)
+    {
+        entries = super::hyper_v::with(&entries, hyper_v);
     }
     CpuId::from_entries(&entries).map_err(|error| anyhow::anyhow!("{error:?}"))
 }

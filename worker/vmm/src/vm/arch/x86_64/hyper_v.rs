@@ -38,6 +38,45 @@ const RECOMMENDED: u32 = (1 << 2) | (1 << 3) | (1 << 5) | (1 << 9) | (1 << 10) |
 /// kvm_cpuid2)`.
 const GET_SUPPORTED_HV_CPUID: libc::c_ulong = 0xc008_aec1;
 
+/// What this host shows a machine started by firmware of Hyper-V: its KVM's
+/// leaves ([`supported`]) masked to what the vmm shows, asked once for the
+/// process; none, said once, where its KVM serves no Hyper-V (a kernel
+/// without CONFIG_KVM_HYPERV, or before Linux 5.11), or cannot keep to what
+/// it shows (no KVM_CAP_HYPERV_ENFORCE_CPUID, before Linux 5.14): its
+/// machines are then shown KVM alone, as a kernel's are.
+pub fn served(kvm: &Kvm) -> Option<&'static [kvm_cpuid_entry2]> {
+    static SERVED: std::sync::OnceLock<Option<Vec<kvm_cpuid_entry2>>> = std::sync::OnceLock::new();
+    SERVED
+        .get_or_init(|| {
+            let enforces = kvm.check_extension_raw(libc::c_ulong::from(
+                kvm_bindings::KVM_CAP_HYPERV_ENFORCE_CPUID,
+            )) > 0;
+            served_of(supported(kvm), enforces)
+        })
+        .as_deref()
+}
+
+/// [`served`] of what a host's KVM answered, and whether it enforces what a
+/// processor is shown of Hyper-V.
+fn served_of(
+    supported: anyhow::Result<Vec<kvm_cpuid_entry2>>,
+    enforces: bool,
+) -> Option<Vec<kvm_cpuid_entry2>> {
+    match (supported, enforces) {
+        (Ok(supported), true) => Some(with(&[], &supported)),
+        (Ok(_), false) => {
+            tracing::warn!(
+                "this host's KVM serves Hyper-V but cannot keep to what it shows (it needs Linux 5.14 or later): a machine started by firmware is shown KVM alone, and Windows does not start on it"
+            );
+            None
+        }
+        (Err(error), _) => {
+            tracing::warn!(%error, "this host's KVM says nothing of the Hyper-V it serves: a machine started by firmware is shown KVM alone, and Windows does not start on it");
+            None
+        }
+    }
+}
+
 /// The Hyper-V leaves the host's KVM says it serves, as it says them.
 pub fn supported(kvm: &Kvm) -> anyhow::Result<Vec<kvm_cpuid_entry2>> {
     let mut cpuid =
@@ -60,6 +99,18 @@ pub fn supported(kvm: &Kvm) -> anyhow::Result<Vec<kvm_cpuid_entry2>> {
 /// `entries`, a machine's CPUID with KVM's leaves where KVM puts them, with
 /// KVM's moved past Hyper-V's and Hyper-V's shown of `supported`, as the host
 /// serves them, masked to what the vmm shows.
+///
+/// A machine shown them keeps them in its state. Restored by a vmm of the
+/// build before this one (a roll back, or a roll of mixed workers: nothing
+/// refuses it, as that worker cannot read a machine's Hyper-V in what it is
+/// shown), it runs there with them but without
+/// KVM_CAP_HYPERV_ENFORCE_CPUID: its guest reaches every Hyper-V feature
+/// that host's KVM serves, more than it was shown. The synthetic interrupt
+/// controller and its synthetic timers among them, the one cost on the
+/// host: four hrtimers a processor, at the period the guest sets. Also the
+/// crash and reset MSRs, and post-message hypercalls, whose exits that vmm
+/// logs and enters the processor again. No way out of the machine, but more
+/// than shown: that is the cost of a roll back, and it is not refused.
 pub fn with(entries: &[kvm_cpuid_entry2], supported: &[kvm_cpuid_entry2]) -> Vec<kvm_cpuid_entry2> {
     let mut shown: Vec<kvm_cpuid_entry2> = entries
         .iter()

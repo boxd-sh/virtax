@@ -138,3 +138,19 @@ fn on_kvm_a_firmware_s_machine_is_shown_hyper_v_and_a_kernel_s_kvm_alone() {
     vcpu.set_cpuid2(&firmware).expect("KVM takes it");
     enforced(&vcpu, firmware.as_slice()).expect("KVM keeps to what it shows");
 }
+
+/// What a host shows of Hyper-V: its KVM's leaves masked, where it serves
+/// them and enforces what it shows; none where it enforces nothing (Linux
+/// 5.11 to 5.13), as where it serves none: its machines started by
+/// firmware are then shown KVM alone, as a kernel's are.
+#[test]
+fn a_host_that_cannot_keep_to_hyper_v_shows_none_of_it() {
+    let served = served_of(Ok(hyper_v_s()), true).expect("served");
+    assert_eq!(served, with(&[], &hyper_v_s()));
+    assert!(shown(&served));
+    assert_eq!(served_of(Ok(hyper_v_s()), false), None, "no enforcement");
+    assert_eq!(
+        served_of(Err(anyhow::anyhow!("no Hyper-V in this KVM")), true),
+        None
+    );
+}
