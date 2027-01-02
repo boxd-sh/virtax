@@ -9,7 +9,7 @@ export type Node =
 export type Tree = { nodes: Map<string, Node>; home: string; readOnly: string[] };
 
 export const encode = (text: string): Uint8Array => new TextEncoder().encode(text);
-export const decode = (bytes: Uint8Array): string => new TextDecoder().decode(bytes);
+export const decode = (bytes: Uint8Array): string => new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
 
 export function normal(path: string, home: string): string {
   const absolute = path.startsWith("/") ? path : `${home}/${path}`;

@@ -315,6 +315,12 @@ impl DiskHandle {
     /// A new disk that shares everything this one holds at this instant, and from then on writes to a layer of its
     /// own. Nothing is copied, yet it is made in the background like any disk: `.wait()` on the builder, or
     /// [`DiskHandle::ready`], waits for it.
+    ///
+    /// For a disk that a running machine has open, that instant is the one at which the machine's worker marks the
+    /// disk, a moment after the call and before the copy is ready: everything the machine had written before the call
+    /// is in the copy, nothing it writes once the copy is ready is, and what it writes in the moment between may be in
+    /// it or not. A caller who must know what a copy holds keeps the machine from writing to the disk until the copy
+    /// is ready: `.wait()`, or [`DiskHandle::ready`].
     pub fn copy(&self) -> CopyDisk {
         CopyDisk {
             client: self.client.clone(),

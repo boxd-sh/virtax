@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use clap::Parser;
 use tonic::transport::Server;
 use tower::Layer;
@@ -13,8 +14,12 @@ use virtax_vmm::{CLOSING, ENDING, SHUTTING};
 
 #[derive(Parser)]
 struct Flags {
+    #[arg(long, required_unless_present = "carried_here")]
+    orders: Option<PathBuf>,
+    /// Says what this host's KVM carries and gives a machine, in the words
+    /// VIRTAX_VMM_HOST takes, and ends: 0 when all of it was learned.
     #[arg(long)]
-    orders: PathBuf,
+    carried_here: bool,
     #[arg(long, default_value = virtax_storage::BLOCKS)]
     storage: PathBuf,
     #[arg(long, default_value = virtax_vmm::assets::CACHE)]
@@ -38,6 +43,9 @@ fn close_delay() -> Option<Duration> {
     None
 }
 
+/// The environment word the worker hands this host's facts in.
+const HOST: &str = "VIRTAX_VMM_HOST";
+
 fn main() -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -49,9 +57,22 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let flags = Flags::parse();
+    if flags.carried_here {
+        return match virtax_vmm::vm::arch::learned_here() {
+            Ok(words) => {
+                println!("{words}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("what this host carries is not learned: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let code = runtime.block_on(async {
         let telemetry = virtax_program::telemetry::init_vmm();
-        let (ran, closing) = run(Flags::parse(), telemetry.clone()).await;
+        let (ran, closing) = run(flags, telemetry.clone()).await;
         let code = match ran {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -87,6 +108,25 @@ async fn run(
         Ok(stop) => stop,
         Err(error) => return (Err(error.into()), Closing::Closed),
     };
+    // What the worker learned once of this host (its KVM's carried state,
+    // MSRs and VMX capabilities): no start and no hold here learns it
+    // again. A word of the vmm's own, which a vmm of another build ignores.
+    if let Some(words) = std::env::var_os(HOST)
+        && let Err(error) = words
+            .to_str()
+            .context("not words")
+            .and_then(virtax_vmm::vm::arch::given_host)
+    {
+        tracing::warn!(
+            "what the worker says of this host is not taken, and it is learned here as it is needed: {error:#}"
+        );
+    }
+    let Some(orders_at) = flags.orders.clone() else {
+        return (
+            Err(anyhow::anyhow!("the vmm is given no --orders")),
+            Closing::Closed,
+        );
+    };
     let storage = Storage::new(&flags.storage, tokio::runtime::Handle::current());
     let orders =
         Orders::with_telemetry(storage, flags.assets, stop.clone(), Some(telemetry.sink()));
@@ -115,7 +155,7 @@ async fn run(
         Server::builder().add_service(layer.layer(virtax_program::passed::CutIsFailure(
             VmmServer::new(orders.clone()),
         ))),
-        &flags.orders,
+        &orders_at,
         stop.clone(),
     )
     .await;

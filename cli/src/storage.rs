@@ -591,7 +591,9 @@ pub enum Disk {
     FromImage(DiskFromImage),
     #[command(about = "Create a disk that holds a raw disk image downloaded from an address")]
     FromUrl(DiskFromUrl),
-    #[command(about = "Create a disk that holds what another one holds now")]
+    #[command(
+        about = "Create a disk that holds what another one holds at one instant, a moment after the call (vx disk wait to be sure)"
+    )]
     Copy(DiskCopy),
     #[command(about = "Make a disk larger")]
     Grow(DiskGrow),

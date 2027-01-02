@@ -342,7 +342,7 @@ export interface Machines {
   wake(machine: Ref<Machine>, waiting: Waiting): Promise<Arrival>;
 
 
-  /** Takes a point of the machine. It answers once the cluster has agreed, with a point that is not ready yet: it can start machines on the worker the machine is on at once, and on any worker once all of it is in the pool. With `{ wait: true }` it answers once the point is ready, through the API's own `ready`: two calls; a point that could not be kept ends the wait with `point-failed` and why. */
+  /** Takes a point of the machine. Its instant is the one at which the machine's worker marks it, a moment after the call and before the point is ready: everything the machine had done before the call is in the point, nothing it does once the point is ready is, and what it does in the moment between may be in it or not. A caller who must know what a point holds keeps the machine from changing until the point is ready: `{ wait: true }`, or `client.waitForReady(point)`. It answers once the cluster has agreed, with a point that is not ready yet: it can start machines on the worker the machine is on at once, and on any worker once all of it is in the pool. With `{ wait: true }` it answers once the point is ready, through the API's own `ready`: two calls; a point that could not be kept ends the wait with `point-failed` and why. */
   capture(machine: OciMachine, options?: Described, waiting?: Waiting): Promise<OciPoint>;
   capture(machine: EfiMachine, options?: Described, waiting?: Waiting): Promise<EfiPoint>;
   capture(machine: Machine | MachineId, options?: Described, waiting?: Waiting): Promise<Point>;

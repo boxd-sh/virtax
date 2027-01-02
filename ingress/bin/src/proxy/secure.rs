@@ -226,10 +226,11 @@ async fn hosted(
             drop(view);
             let standing = Standing::new(learned.clone(), name, ends.caller.ip(), &host);
             let holds = Holds::Target(host.to.clone());
-            let mut machine = unless_lost(&standing, &holds, async {
-                let at = reached(&wakes, &learned, &host, &stream).await?;
-                Ok(machine::dial(at, preface).await?)
-            })
+            let mut machine = unless_lost(
+                &standing,
+                &holds,
+                dialed(&wakes, &learned, &host, &stream, &standing, &holds, preface),
+            )
             .await?;
             standing.still(&holds)?;
             machine.write_all(&seen).await.map_err(Refused::Broken)?;
@@ -248,10 +249,19 @@ async fn hosted(
             let mut tls = handshake(accepted, stream, config, by).await?;
             let standing = Standing::new(learned.clone(), name, ends.caller.ip(), &host);
             let holds = Holds::Target(host.to.clone());
-            let mut machine = unless_lost(&standing, &holds, async {
-                let at = reached(&wakes, &learned, &host, tls.get_ref().0).await?;
-                Ok(machine::dial(at, preface).await?)
-            })
+            let mut machine = unless_lost(
+                &standing,
+                &holds,
+                dialed(
+                    &wakes,
+                    &learned,
+                    &host,
+                    tls.get_ref().0,
+                    &standing,
+                    &holds,
+                    preface,
+                ),
+            )
             .await?;
             standing.still(&holds)?;
             held(&mut tls, &mut machine, &standing, holds, &host).await?;
@@ -311,6 +321,23 @@ async fn unless_lost<T>(
         lost = standing.lost(holds.clone()) => Err(Refused::Lost(lost)),
         done = work => done,
     }
+}
+
+/// The host's machine reached and dialed, the view asked once more between:
+/// a connection that holds no longer once its machine runs opens none to it,
+/// whichever of the view's waiters was woken first (public 3354).
+async fn dialed(
+    wakes: &Wakes,
+    learned: &Learned,
+    host: &Host,
+    stream: &TcpStream,
+    standing: &Standing,
+    holds: &Holds,
+    preface: Preface,
+) -> Result<TcpStream, Refused> {
+    let at = reached(wakes, learned, host, stream).await?;
+    standing.still(holds)?;
+    Ok(machine::dial(at, preface).await?)
 }
 
 /// Where the host's machine is reached, unless the caller leaves while it is
@@ -459,3 +486,6 @@ fn build(certificate: &Certificate, inside: Inside) -> Result<Arc<ServerConfig>,
     };
     Ok(Arc::new(config))
 }
+
+#[cfg(test)]
+mod while_waking_tests;

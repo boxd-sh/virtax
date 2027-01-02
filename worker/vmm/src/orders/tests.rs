@@ -1444,3 +1444,32 @@ fn a_machine_restarting_itself_hundreds_of_times_is_said_a_bounded_number_of_tim
         "600 s of restarts: ten, then one line a minute"
     );
 }
+
+/// A start that fails is counted as a try all the same: the machine's next
+/// start in this vmm is not taken for its first, over memory a start that
+/// failed may have run in or written.
+#[tokio::test]
+async fn a_start_that_fails_counts_as_a_try_and_no_boot() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let orders = orders_in(cache.path());
+    orders
+        .take(Request::new(taking(&two.first, None, None)))
+        .await
+        .expect("taken");
+    for tries in 1..=2 {
+        orders
+            .start(Request::new(crate::proto::StartRequest { paused: None }))
+            .await
+            .expect_err("this machine's kernel is nowhere, so it does not start");
+        let holding = lock(&orders.shared.holding);
+        let Holding::Busy(held) = &*holding else {
+            panic!("the machine is taken");
+        };
+        assert_eq!(
+            (held.tried, held.boots),
+            (tries, 0),
+            "each try counted, no boot"
+        );
+    }
+}

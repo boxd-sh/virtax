@@ -79,6 +79,10 @@ struct Held {
     phase: Phase,
     run: u64,
     boots: u64,
+    /// How many times the machine was begun in this vmm, a boot or a
+    /// restore, whether it was made or not: its memory is new only before
+    /// the first, since one that failed may have run, or been written.
+    tried: u64,
     vm: Option<Vm>,
     assets: Option<Shown>,
     /// The connections to init the run's calls are made on.
@@ -926,13 +930,15 @@ impl Shared {
     }
 
     /// Boots `held` as [`Self::boot`] does; `restart` says it restarted
-    /// itself, and whether the boot is said as each is or only counted.
+    /// itself: whether the boot is said as each is or only counted, and
+    /// whether its memory was given back whole just before, so that the
+    /// boot only writes its first part.
     fn boot_as(
         self: &Arc<Self>,
         held: &mut Held,
         state: Option<&Saved>,
         paused: bool,
-        restart: Option<bool>,
+        restart: Option<Restarted>,
     ) -> anyhow::Result<()> {
         let named: Vec<&str> = held
             .fittings
@@ -965,14 +971,18 @@ impl Shared {
             endings,
         };
         let start = if paused { Vm::start_paused } else { Vm::start };
+        let first = held.tried == 0;
+        held.tried += 1;
         let vm = match state {
-            None => start(
-                setup,
-                match restart {
-                    Some(said) => Beginning::Restart { said },
-                    None => Beginning::Boot,
-                },
-            )?,
+            None => match restart {
+                Some(Restarted { said, given_back }) => {
+                    start(setup, Beginning::Restart { said, given_back })?
+                }
+                // The machine's memory is made for its take: its first try
+                // finds nothing there, and walks none of it.
+                None if first => start(setup, Beginning::New)?,
+                None => start(setup, Beginning::Boot)?,
+            },
             Some(saved) => {
                 let decoding = std::time::Instant::now();
                 let state = crate::saved::decode(&saved.0)
@@ -1056,6 +1066,7 @@ impl Shared {
         let Some((prepared, ended)) = held.prepared.take() else {
             return Err(wrong_phase(held.phase));
         };
+        held.tried += 1;
         match prepared.restore(&state, paused) {
             Ok(vm) => {
                 self.install(held, vm, ended);
@@ -1146,9 +1157,9 @@ impl Shared {
             if let Some(vm) = &vm {
                 vm.quiet(said.is_some_and(|said| !said.each()));
             }
-            (vm, said)
+            (vm, said, held.fittings.memory.is_some())
         };
-        let (Some(vm), said) = vm else {
+        let (Some(vm), said, kept) = vm else {
             return;
         };
         // A machine that powered itself off goes for good; one that restarts
@@ -1159,7 +1170,36 @@ impl Shared {
         if !matches!(ending, Ending::Reset) {
             vm.going();
         }
+        // Only memory that keeps what the machine wrote is given back: plain
+        // memory goes with the machine, and its next boot has a file anew.
+        let memory = (matches!(ending, Ending::Reset) && kept).then(|| vm.memory());
         self.let_go(run, vm);
+        // A machine that restarts itself boots over memory that reads as
+        // zeros: its memory is given back here, with no lock held, once all
+        // its disks let go of it (one that did not is not started again, and
+        // keeps its memory). A stop given meanwhile ends it between two GiB.
+        let mut given_back = false;
+        if let Some((giver, whole)) = memory
+            && !leaving.is_gone()
+            && leaving.all_let_go()
+        {
+            let began = std::time::Instant::now();
+            let given = giver.give_back_whole(whole, || leaving.is_gone());
+            given_back = given.whole();
+            match given {
+                crate::vm::memory::Given::Whole(given) => tracing::debug!(
+                    given_mib = given >> 20,
+                    took_ms = began.elapsed().as_millis(),
+                    "the memory of a machine that restarted itself is given back"
+                ),
+                crate::vm::memory::Given::Stopped => {}
+                // Its boot gives the whole back again, as a boot over memory
+                // of the run before does.
+                crate::vm::memory::Given::Failed => tracing::warn!(
+                    "the memory of a machine that restarted itself could not all be given back: it is given back again as it boots"
+                ),
+            }
+        }
         let mut holding = lock(&self.holding);
         let Holding::Busy(held) = &mut *holding else {
             self.ended.notify_all();
@@ -1194,7 +1234,11 @@ impl Shared {
             Ending::Reset if held.phase == Phase::Running => {
                 let said = said.unwrap_or(virtax_program::restarts::Said::Each { untold: 0 });
                 said_restart(&held.machine.id, said);
-                if let Err(error) = self.boot_as(held, None, false, Some(said.each())) {
+                let restart = Restarted {
+                    said: said.each(),
+                    given_back,
+                };
+                if let Err(error) = self.boot_as(held, None, false, Some(restart)) {
                     tracing::error!(
                         error = format!("{error:#}"),
                         "the machine cannot start again"
@@ -1353,6 +1397,14 @@ fn machine_stopped(holding: &Holding) -> bool {
     }
 }
 
+/// How a machine that restarted itself boots again: its making said, or
+/// only counted; its memory given back whole just before, or not.
+#[derive(Debug, Clone, Copy)]
+struct Restarted {
+    said: bool,
+    given_back: bool,
+}
+
 /// What a stream ends with when its vmm lets go of a machine that runs on:
 /// unavailable, with no detail of its own, as a connection that broke.
 fn let_go_running() -> Status {
@@ -1490,6 +1542,7 @@ impl vmm_server::Vmm for Orders {
                 phase: Phase::Stopped,
                 run: 0,
                 boots: 0,
+                tried: 0,
                 vm: None,
                 assets,
                 connections: crate::call::Connections::default(),
