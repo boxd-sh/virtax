@@ -4074,6 +4074,22 @@ async fn the_points_a_worker_of_0_1_24_kept_untaken_are_failed_by_their_names_af
         ))
         .await
         .expect("the capture is asked");
+    // A point kept untaken is one the worker's own view had: its view holds
+    // the capture before the worker starts again over the file. The record
+    // agreeing it is not enough: a first pass over a view without it takes
+    // the point for gone, and the capture that follows for one to take.
+    let seen = tokio::time::timeout(PATIENCE, async {
+        while !bench.sides[0]
+            .real
+            .state()
+            .points
+            .contains_key(&crate::names::PointId::from("pnt-kept-untaken"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(seen.is_ok(), "worker-0's view holds the capture");
     // As 0.1.24 (17d82d22) writes it: `serde_json::to_vec` of the names.
     std::fs::write(
         bench.sides[0].directory.join("untaken.json"),
