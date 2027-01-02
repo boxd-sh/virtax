@@ -229,6 +229,28 @@ fn started_or_ended(
     }
 }
 
+/// One more replug set going by `spawn` beside a machine not yet running,
+/// kept in `replugs`; or, where it cannot be made, the machine never runs:
+/// the replugs set going before it end ([`never_ran`]), and the spawn's
+/// error comes back.
+fn spawned_beside(
+    replugs: &mut Vec<std::thread::JoinHandle<()>>,
+    spawn: impl FnOnce() -> std::io::Result<std::thread::JoinHandle<()>>,
+    running: &Running,
+    hotplug: &Hotplug,
+) -> anyhow::Result<()> {
+    match spawn() {
+        Ok(replug) => {
+            replugs.push(replug);
+            Ok(())
+        }
+        Err(error) => {
+            never_ran(running, hotplug, std::mem::take(replugs));
+            Err(error.into())
+        }
+    }
+}
+
 /// Ends what runs beside a machine that ends, or that never ran: its
 /// replugs, and the hotplug they use, each waited for.
 fn never_ran(running: &Running, hotplug: &Hotplug, replugs: Vec<std::thread::JoinHandle<()>>) {
@@ -1782,24 +1804,29 @@ impl Built {
                 let Some(tap) = fittings.taps.get(&net.name) else {
                     continue;
                 };
-                let (maker, hotplug, running, net, tap) = (
+                let (kept, plugging, runs, net, tap) = (
                     maker.clone(),
                     hotplug.clone(),
                     running.clone(),
                     net.clone(),
                     tap.clone(),
                 );
-                replugs.push(
-                    std::thread::Builder::new()
-                        .name("virtax-replug".into())
-                        .spawn(move || {
-                            if let Err(error) =
-                                replace_stale(&maker, &hotplug, &running, slot, &net, &tap)
-                            {
-                                tracing::error!(net = %net.name, error = format!("{error:#}"), "cannot plug the net in again");
-                            }
-                        })?,
-                );
+                spawned_beside(
+                    &mut replugs,
+                    || {
+                        std::thread::Builder::new()
+                            .name("virtax-replug".into())
+                            .spawn(move || {
+                                if let Err(error) =
+                                    replace_stale(&kept, &plugging, &runs, slot, &net, &tap)
+                                {
+                                    tracing::error!(net = %net.name, error = format!("{error:#}"), "cannot plug the net in again");
+                                }
+                            })
+                    },
+                    &running,
+                    &hotplug,
+                )?;
             }
         }
         let (processors, replugs) = started_or_ended(

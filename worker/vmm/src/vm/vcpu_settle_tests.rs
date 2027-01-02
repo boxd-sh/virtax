@@ -289,6 +289,58 @@ fn a_start_that_fails_after_a_replug_was_set_going_ends_it_and_says_why() {
     assert!(ended.load(Ordering::SeqCst), "the replug is ended");
 }
 
+/// A carried machine's second replug that cannot be made (a host out of
+/// threads), its first already going: the first is ended and waited for,
+/// and the spawn's error comes back.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_replug_that_cannot_be_made_ends_the_ones_made_before_it() {
+    use crate::vm::{Hotplug, Running, spawned_beside};
+    let kvm = kvm_ioctls::Kvm::new().expect("KVM");
+    let vm = Arc::new(kvm.create_vm().expect("a VM"));
+    let root = Arc::new(Mutex::new(crate::vm::pci::Root::new()));
+    let hotplug = Hotplug::new(root, vm, crate::vm::arch::EVENT_INTERRUPT);
+    let running = Arc::new(Running::new(true));
+    let ended = Arc::new(AtomicBool::new(false));
+    let mut replugs = Vec::new();
+    let first = {
+        let (running, ended) = (running.clone(), ended.clone());
+        move || {
+            std::thread::Builder::new().spawn(move || {
+                if running.runs_after(Duration::ZERO) {
+                    while running.runs() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                ended.store(true, Ordering::SeqCst);
+            })
+        }
+    };
+    spawned_beside(&mut replugs, first, &running, &hotplug).expect("the first is made");
+    let (done, answered) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let second = spawned_beside(
+                &mut replugs,
+                || Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory)),
+                &running,
+                &hotplug,
+            );
+            let _ = done.send(second.is_err());
+        });
+        let answered = answered.recv_timeout(Duration::from_secs(5));
+        if answered.is_err() {
+            running.end();
+        }
+        assert_eq!(
+            answered,
+            Ok(true),
+            "the spawn's error comes back, the first waited for"
+        );
+    });
+    assert!(ended.load(Ordering::SeqCst), "the first replug is ended");
+}
+
 /// A machine whose processor, as it runs, runs a hypervisor of the
 /// machine's own is seen to by the processor's own thread at an exit it
 /// handles, and kept so: SVM on with nothing nested (an SVM hypervisor
