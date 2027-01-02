@@ -3287,6 +3287,28 @@ impl Cluster for Real {
         reports_whole_or_kept(&own, thing)
     }
 
+    fn merged_fate(&self, into: &LayerName) -> crate::cluster::MergedFate {
+        use crate::cluster::MergedFate;
+        // One read: the agreed state and the reports on their way together.
+        let (agreed, own) = self.cluster.repository().agreed_and_own();
+        let taken = agreed
+            .table::<virtax_cluster::state::Replacements>()
+            .get(&into.0)
+            .is_some()
+            || agreed
+                .table::<virtax_cluster::state::Volumes>()
+                .in_order()
+                .any(|volume| volume.chain.iter().any(|layer| layer.layer == into.0));
+        match (
+            taken,
+            reports_whole_or_kept(&own, &AnyLayer::Disk(into.clone())),
+        ) {
+            (true, _) => MergedFate::Taken,
+            (false, true) => MergedFate::Pending,
+            (false, false) => MergedFate::Neither,
+        }
+    }
+
     fn merge_refused(&self, into: &LayerName) -> bool {
         self.merges_refused
             .lock()
@@ -3760,6 +3782,7 @@ fn reports_whole_or_kept(own: &[cluster::Change], thing: &AnyLayer) -> bool {
         Some(cluster::change::Change::Reported(reported)) => match &reported.reported {
             Some(R::Whole(layer)) => layer_name(Some(layer)).as_ref() == Some(thing),
             Some(R::Kept(point)) => *thing == AnyLayer::State(point.as_str().into()),
+            Some(R::Merged(merged)) => *thing == AnyLayer::Disk(merged.into.as_str().into()),
             _ => false,
         },
         _ => false,
