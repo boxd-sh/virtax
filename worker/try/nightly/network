@@ -306,8 +306,47 @@ def vx_wrapper(stage, directory):
     return wrapper
 
 
+# Run on the control host: the HTTP status the issuer's ACME directory answers, then the one its newNonce answers a
+# HEAD with, as "directory CODE nonce CODE" (000 where nothing answered). The cluster's own words for a failed order
+# carry no status ("the authority could not be reached: ..."), so the authority is asked itself.
+AUTHORITY = r"""
+d=$(curl -s -m 15 -w '\n%{http_code}' "$1")
+code=${d##*$'\n'}
+nonce=$(printf '%s' "${d%$'\n'*}" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("newNonce", ""))' 2>/dev/null)
+if [ -n "$nonce" ]; then n=$(curl -s -m 15 -I -o /dev/null -w '%{http_code}' "$nonce"); else n=000; fi
+echo "directory ${code:-000} nonce ${n:-000}"
+"""
+
+
+def authority_down(said):
+    """Why the authority cannot be judged by, from AUTHORITY's line SAID: its directory or its newNonce answered a
+    5xx or nothing; None when both answered below 500."""
+    words = said.split()
+    if len(words) != 4 or words[0] != "directory" or words[2] != "nonce":
+        return f"it did not say how it answers ({said.strip()[:100] or 'nothing'})"
+    codes = {"directory": words[1], "newNonce": words[3]}
+    down = [f"its {what} answered {code if code != '000' else 'nothing'}" for what, code in codes.items()
+            if not code.isdigit() or int(code) >= 500 or int(code) == 0]
+    return "; ".join(down) or None
+
+
+def authority_of(stage):
+    """Why ISSUER's ACME authority itself is down now, asked from the control host; None when it answers, or when
+    ISSUER is not an ACME authority."""
+    ok, issuer, _ = stage.vx("issuer", "get", ISSUER, timeout=60)
+    directory = issuer.get("directory") if ok and isinstance(issuer, dict) else None
+    if not directory:
+        return None
+    _, out, err = nightly.ssh(nightly.CONTROL, f"bash -c {shlex.quote(AUTHORITY)} authority {shlex.quote(directory)}",
+                              timeout=90)
+    why = authority_down(out or err)
+    return f"{ISSUER}'s authority {directory}: {why}" if why else None
+
+
 def certificate(stage):
-    """A certificate for this run's host name, issued with the run's label: (hostname, id) or (hostname, None)."""
+    """A certificate for this run's host name, issued with the run's label: (hostname, id, None), or (hostname,
+    None, why) when it was not issued, WHY set when the authority itself answers a 5xx or nothing: then the host
+    path is not judged, and the stage says it could not run it, never that the product failed."""
     slug = re.sub(r"[^a-z0-9-]+", "-", stage.run.lower()).strip("-")[:40] or "run"
     hostname = f"nightly-{slug}-net.{ZONE}"
     ok, answer, _ = stage.vx("certificate", "issue", ISSUER, hostname, "--name", "nightly-net", "--label",
@@ -315,14 +354,21 @@ def certificate(stage):
     ident = answer.get("id") if ok and isinstance(answer, dict) else None
     if not ident:
         stage.check("a certificate for the host is issued", False, f"{hostname}: {answer}")
-        return hostname, None
+        return hostname, None, None
     stage.keep("certificate", ident)
     patience = int(max(60, min(420, stage.left() / 4)))
     began = time.monotonic()
     ok, said, _ = stage.vx("certificate", "wait", ident, timeout=patience, as_json=False)
-    stage.figure("certificate_issued_seconds", time.monotonic() - began, "s", "lower")
-    stage.check("a certificate for the host is issued", ok, f"{hostname} ({ident})" + ("" if ok else f": {said}"))
-    return hostname, ident if ok else None
+    if ok:
+        stage.figure("certificate_issued_seconds", time.monotonic() - began, "s", "lower")
+        stage.check("a certificate for the host is issued", True, f"{hostname} ({ident})")
+        return hostname, ident, None
+    down = authority_of(stage)
+    if down:
+        stage.say(f"the certificate {ident} was not issued, and {down}: the host path is not judged")
+        return hostname, None, f"{down} ({hostname} {ident}: {said[-200:]})"
+    stage.check("a certificate for the host is issued", False, f"{hostname} ({ident}): {said}")
+    return hostname, None, None
 
 
 def run_net_paths(stage, env, seconds_left):
@@ -785,8 +831,15 @@ def body(stage):
     with Conditions(stage) as conditions:
         removing = inside(stage, conditions)
         issuing.join()
-        hostname, cert = issued.get("both", (None, None))
+        hostname, cert, down = issued.get("both", (None, None, None))
         net_paths(stage, iperf, hostname, cert, conditions, removing)
+    if down:
+        # What was measured stays in the result; the stage ends as one that could not run its host path.
+        stage.notes.append(f"BROKEN, not judged: the certificate's authority is down: {down}.")
+        stage.check("the certificate's authority answers, so the host path can be judged", False, down)
+        stage.remove_made()
+        stage.finish()
+        sys.exit(2)
     return None
 
 
