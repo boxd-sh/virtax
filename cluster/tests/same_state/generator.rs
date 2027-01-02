@@ -2309,8 +2309,9 @@ impl Log {
     /// - dkb (sequence B): once w1 has let go, a run of the merged layer and
     ///   the layer above it is refused while w10 reads the row; taken once
     ///   w10 has let go and the row is gone, and that merge let go by both.
-    /// - dkc: w1 lets go, and w11, the other reader, is found dead and
-    ///   leaves: the row waits for it no more and goes.
+    /// - dkc: w11, the other reader, claims the run through its copy and is
+    ///   found dead, which gives its claim up; w1 merges it, lets go, and
+    ///   w11 leaves: the row waits for it no more and goes.
     /// - dkd, the claims: every merge above is claimed first. w1 claims
     ///   dkd's run, copied to w12, a worker of its own; w12's claim of it
     ///   through the copy is refused; w1 gives its claim up and w12's is
@@ -2415,6 +2416,13 @@ impl Log {
         }
 
         let c = self.read_by_a_copy("dkc", on, "w11", false);
+        // w11 claims the run through the copy, and is found dead: the
+        // record gives its claim up, and w1's is taken after.
+        self.claimed("w11", &c.run, "dkc-copy-merged");
+        self.push(C::Health(proto::FoundHealth {
+            node: String::from("w11"),
+            found: proto::Found::Dead as i32,
+        }));
         let into = String::from("dkc-merged");
         self.merged(on, c.i, c.run, &into, 5);
         self.stamped(on, Reported::LetGo(into), None);

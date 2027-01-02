@@ -1278,3 +1278,54 @@ fn a_merge_taken_already_said_again_is_answered_with_its_row_changing_nothing() 
         assert!(same, "said again after the row went, it changes nothing");
     }
 }
+
+/// A worker found dead has its claims given up at that change: the run may
+/// then be claimed by another worker that has it open. The dead worker, only
+/// cut off and still merging, has its late word that it merged refused for
+/// want of a claim, changing nothing: the run's places stay sealed, the
+/// chains name the run, and the place it held for the merged layer stays
+/// its own until it gives it back.
+#[test]
+fn a_worker_found_dead_gives_its_claims_up_and_its_late_merge_is_refused() {
+    let mut state = shared();
+    grant(&mut state, "w1", 10, "D.mab");
+    taken(claim(&mut state, "w1", &["a", "b"], "D.mab"));
+    match apply_to(
+        &mut state,
+        change(Change::Health(proto::FoundHealth {
+            node: String::from("w1"),
+            found: proto::Found::Dead as i32,
+        })),
+    ) {
+        Outcome::Done(_) => {}
+        Outcome::Refused(refusal) => panic!("w1 is found dead: {refusal:?}"),
+    }
+    assert!(
+        claims(&state).is_empty(),
+        "the dead worker's claim is given up"
+    );
+    taken(claim(&mut state, "w2", &["a", "b"], "C.mab"));
+
+    let before = chain_of(&state, "D");
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut twin = state.clone();
+    assert!(matches!(
+        merged_at(&mut state, "w1", &["a", "b"], "D.mab", 10, sequence),
+        Outcome::Refused(_)
+    ));
+    assert!(matches!(
+        report_at(&mut twin, "w1", None, sequence),
+        Outcome::Refused(_)
+    ));
+    assert_eq!(
+        state.encode(),
+        twin.encode(),
+        "the cut-off worker's late merge is refused, changing nothing"
+    );
+    assert_eq!(chain_of(&state, "D"), before);
+    assert!(in_the_pool(&state, "a") && in_the_pool(&state, "b"));
+    assert!(matches!(
+        state.segments().at("pool-a", 10).and_then(|(_, segment)| segment.r#use.clone()),
+        Some(proto::segment::Use::Held(held)) if held.by == "w1"
+    ));
+}

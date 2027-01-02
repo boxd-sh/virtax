@@ -461,6 +461,30 @@ pub fn forget_claims_none_can_merge(state: &mut State) {
     }
 }
 
+/// A worker found dead: from the seventeenth rules its claims are given up
+/// at that change. A worker down stays a member, holding its disks, until its
+/// machines are moved or it is drained and leaves; its claims would refuse
+/// every other worker's merge of those runs meanwhile, and the runs it
+/// claims are the ones shared with copies on other workers, whose frozen
+/// layers would pile up. It is found dead only past the control's
+/// `dead_after`. A worker only cut off, still merging, has its word that it
+/// merged refused for want of a claim and gives the merge up at its next
+/// pass: a run can then be lent for twice for that while, and nothing is
+/// lost by it, as the refused merge changes nothing and its places go back.
+pub fn worker_found_dead(state: &mut State, worker: &str) {
+    if !crate::rules::seventeenth(state) {
+        return;
+    }
+    let claims: Vec<String> = state
+        .table::<Mergings>()
+        .on::<MergingBy>(&String::from(worker))
+        .map(|claim| claim.into.clone())
+        .collect();
+    for into in claims {
+        state.delete::<Mergings>(&into);
+    }
+}
+
 /// A worker has left the cluster: no row waits for it any more, and its
 /// claims are given up.
 pub fn worker_left(state: &mut State, worker: &str) {
