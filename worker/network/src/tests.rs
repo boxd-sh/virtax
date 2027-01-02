@@ -92,7 +92,7 @@ fn checked_for_all<T: Send>(all: &str, name: &str, test: impl FnOnce(Settings) -
         std::process::id()
     )));
     let settings = Settings {
-        addresses: "10.0.0.0/16".parse().expect("a block"),
+        addresses: "10.0.0.0/14".parse().expect("a block"),
         gateway: GATEWAY,
         this: THIS,
         mtu: 1450,
@@ -377,7 +377,7 @@ fn open_makes_the_devices_pins_the_maps_and_links_and_writes_the_configuration()
             config,
             maps::Config {
                 gateway: GATEWAY.octets(),
-                mask: [255, 255, 0, 0],
+                mask: [255, 252, 0, 0],
                 this: THIS.octets(),
                 underlay: THIS.octets(),
                 tunnel,
@@ -1596,7 +1596,7 @@ fn the_outside_card_translates_every_net_and_no_other_table_is_touched() {
         network.apply(&given).expect("apply");
         let table = nft(&["list", "table", "ip", "virtax-net"]).expect("the table");
         assert!(
-            table.contains("oifname \"vx-card\" ip saddr @nets masquerade"),
+            table.contains("oifname \"vx-card\" ip saddr 10.0.0.0/14 masquerade"),
             "{table}"
         );
         assert!(
@@ -1604,22 +1604,25 @@ fn the_outside_card_translates_every_net_and_no_other_table_is_touched() {
             "a worker given no public ports masquerades as before, with no span: {table}"
         );
         assert!(
-            table.contains("10.1.2.3") && table.contains("10.1.2.4"),
-            "{table}"
+            !table.contains("10.1.2.3") && !table.contains("10.1.2.4"),
+            "keyed on the machines' block, no net is written: {table}"
         );
 
         given.nets.remove(0);
         network.apply(&given).expect("apply again");
-        let table = nft(&["list", "table", "ip", "virtax-net"]).expect("the table");
-        assert!(
-            !table.contains("10.1.2.3") && table.contains("10.1.2.4"),
-            "{table}"
+        let again = nft(&["list", "table", "ip", "virtax-net"]).expect("the table");
+        assert_eq!(
+            again, table,
+            "a net taken away changes nothing of the table"
         );
 
         drop(network);
         let network = Network::open(settings).expect("the network opens again");
         let table = nft(&["list", "table", "ip", "virtax-net"]).expect("the table");
-        assert!(table.contains("10.1.2.4"), "{table}");
+        assert!(
+            table.contains("oifname \"vx-card\" ip saddr 10.0.0.0/14 masquerade"),
+            "{table}"
+        );
         assert_eq!(table.matches("masquerade").count(), 1, "{table}");
 
         network.remove().expect("remove");
@@ -2634,13 +2637,16 @@ fn a_connection_made_without_its_translation_never_leaves_under_the_machines_add
             let frame = seq_frame(ours, theirs, (seq, ack, flags));
             std::io::Write::write_all(&mut &machine, &frame).expect("the machine sends");
         };
-        // The connection's first packet passes while its net is not in the
-        // translation: its tracking is made with no translation.
-        let flushed = std::process::Command::new("nft")
-            .args(["flush", "set", "ip", "virtax-net", "nets"])
-            .status()
-            .expect("nft runs");
-        assert!(flushed.success(), "the translation emptied");
+        // The connection's first packet passes while the table translates
+        // nothing (its rules flushed behind the network): its tracking is
+        // made with no translation.
+        for chain in ["out", "outward"] {
+            let flushed = std::process::Command::new("nft")
+                .args(["flush", "chain", "ip", "virtax-net", chain])
+                .status()
+                .expect("nft runs");
+            assert!(flushed.success(), "the table's {chain} emptied");
+        }
         send(1000, 0, SYN);
         std::thread::sleep(Duration::from_millis(100));
         // The far host answers the untranslated address, and the tracking
@@ -5161,8 +5167,7 @@ fn the_fabrics_maps_the_speaker_makes_are_kept_and_those_the_worker_makes_are_th
 
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
-fn the_outside_cards_translation_is_written_only_when_the_nets_it_names_change_and_never_for_a_move()
- {
+fn the_outside_cards_translation_is_written_at_the_open_and_never_by_an_apply() {
     isolated("outside-once", |mut settings| {
         settings.outside = Some(Outside {
             card: "vx-out".parse::<CardName>().expect("a card's name"),
@@ -5172,24 +5177,14 @@ fn the_outside_cards_translation_is_written_only_when_the_nets_it_names_change_a
             kept_for_boot: kept_for_boot(),
         });
         let mut network = Network::open(settings).expect("the network opens");
+        assert_eq!(network.translations, 1, "written as the network opens");
         let first = tap("vx-out-1");
         network
             .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("a tap");
         let mut given = routes(&first);
-        let before = network.translations;
         network.apply(&given).expect("apply");
-        assert_eq!(
-            network.translations,
-            before + 1,
-            "written for the nets the routes name"
-        );
         network.apply(&given).expect("the same apply");
-        assert_eq!(
-            network.translations,
-            before + 1,
-            "an apply that changes no net writes nothing"
-        );
         given.nets[0].place = Place::On { worker: OTHER };
         given.nets[0].at = Position(6);
         network.apply(&given).expect("the machine here moves away");
@@ -5198,16 +5193,16 @@ fn the_outside_cards_translation_is_written_only_when_the_nets_it_names_change_a
         network
             .apply(&given)
             .expect("and moves back, switched here");
-        assert_eq!(
-            network.translations,
-            before + 1,
-            "a move's applies change no net's address: nft is not run"
-        );
         let mut another = given.nets[1].clone();
         another.address = Ipv4Addr::new(10, 1, 2, 9);
         given.nets.push(another);
         network.apply(&given).expect("a net more");
-        assert_eq!(network.translations, before + 2, "a net more is written");
+        given.nets.truncate(1);
+        network.apply(&given).expect("two nets fewer");
+        assert_eq!(
+            network.translations, 1,
+            "keyed on the machines' block, no apply runs nft: not for nets named, moved, added or taken away"
+        );
     });
 }
 
@@ -5248,14 +5243,14 @@ fn a_single_nodes_masquerade_keeps_its_source_ports_off_the_range() {
             .position(|line| line.ends_with("masquerade to :32768-65535"));
         let plain = lines
             .iter()
-            .position(|line| line.ends_with("@nets masquerade"));
+            .position(|line| line.ends_with("ip saddr 10.0.0.0/14 masquerade"));
         assert!(
             matches!((within, plain), (Some(within), Some(plain)) if within < plain),
             "the rest is translated plainly, after TCP and UDP took the span: {text}"
         );
-        let (_, nets, _) = network.outside_written().expect("written");
+        let (_, block, _) = network.outside_written().expect("written");
         assert!(
-            crate::outside_holds(&card, &nets, true).expect("nft runs"),
+            crate::outside_holds(&card, block, true).expect("nft runs"),
             "the look over the table still finds it whole"
         );
     });
@@ -5263,7 +5258,7 @@ fn a_single_nodes_masquerade_keeps_its_source_ports_off_the_range() {
 
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
-fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_its_nets() {
+fn the_outside_table_wiped_behind_the_network_is_found_and_written_again() {
     isolated("outside-wiped", |mut settings| {
         let card = "vx-wiped".parse::<CardName>().expect("a card's name");
         settings.outside = Some(Outside {
@@ -5279,16 +5274,11 @@ fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_it
             .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("a tap");
         network.apply(&routes(&first)).expect("apply");
-        let (written_card, nets, unanswered) = network.outside_written().expect("written");
+        let (written_card, block, unanswered) = network.outside_written().expect("written");
         assert!(unanswered, "this kernel takes the table");
         assert_eq!(written_card, card);
-        assert_eq!(
-            nets,
-            [Ipv4Addr::new(10, 1, 2, 3), Ipv4Addr::new(10, 1, 2, 4)]
-                .into_iter()
-                .collect::<BTreeSet<_>>()
-        );
-        assert!(crate::outside_holds(&card, &nets, true).expect("nft runs"));
+        assert_eq!(block, "10.0.0.0/14".parse().expect("a block"));
+        assert!(crate::outside_holds(&card, block, true).expect("nft runs"));
         let wiped = std::process::Command::new("nft")
             .args(["flush", "ruleset"])
             .status()
@@ -5298,13 +5288,13 @@ fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_it
             "something else on the host wipes every rule"
         );
         assert!(
-            !crate::outside_holds(&card, &nets, true).expect("nft runs"),
+            !crate::outside_holds(&card, block, true).expect("nft runs"),
             "the look finds the table gone"
         );
         network.outside_again().expect("written again");
         assert!(
-            crate::outside_holds(&card, &nets, true).expect("nft runs"),
-            "back, with its rule and its nets"
+            crate::outside_holds(&card, block, true).expect("nft runs"),
+            "back, with its rules"
         );
         let unanswered = std::process::Command::new("nft")
             .args(["delete", "table", "ip", "virtax-unanswered"])
@@ -5315,12 +5305,12 @@ fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_it
             "the table that answers nothing taken away alone"
         );
         assert!(
-            !crate::outside_holds(&card, &nets, true).expect("nft runs"),
+            !crate::outside_holds(&card, block, true).expect("nft runs"),
             "the look finds it gone"
         );
         network.outside_again().expect("written again");
         assert!(
-            crate::outside_holds(&card, &nets, true).expect("nft runs"),
+            crate::outside_holds(&card, block, true).expect("nft runs"),
             "back"
         );
     });
@@ -5328,7 +5318,7 @@ fn the_outside_table_wiped_behind_the_network_is_found_and_written_again_with_it
 
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
-fn an_outside_net_deleted_from_the_set_behind_the_network_is_found_and_written_again() {
+fn the_outside_tables_drop_flushed_behind_the_network_is_found_and_written_again() {
     isolated("outside-element", |mut settings| {
         let card = "vx-element".parse::<CardName>().expect("a card's name");
         settings.outside = Some(Outside {
@@ -5344,29 +5334,19 @@ fn an_outside_net_deleted_from_the_set_behind_the_network_is_found_and_written_a
             .tap(&first, crate::Scope::Cluster, Ipv4Addr::new(10, 1, 2, 3))
             .expect("a tap");
         network.apply(&routes(&first)).expect("apply");
-        let (_, nets, _) = network.outside_written().expect("written");
-        assert!(crate::outside_holds(&card, &nets, true).expect("nft runs"));
-        let deleted = std::process::Command::new("nft")
-            .args([
-                "delete",
-                "element",
-                "ip",
-                "virtax-net",
-                "nets",
-                "{ 10.1.2.4 }",
-            ])
+        let (_, block, _) = network.outside_written().expect("written");
+        assert!(crate::outside_holds(&card, block, true).expect("nft runs"));
+        let flushed = std::process::Command::new("nft")
+            .args(["flush", "chain", "ip", "virtax-net", "outward"])
             .status()
             .expect("nft runs");
+        assert!(flushed.success(), "the drop taken away, the table left");
         assert!(
-            deleted.success(),
-            "one net taken from the set, the table left"
-        );
-        assert!(
-            !crate::outside_holds(&card, &nets, true).expect("nft runs"),
-            "the look finds the set short of a net"
+            !crate::outside_holds(&card, block, true).expect("nft runs"),
+            "the look finds the drop gone"
         );
         network.outside_again().expect("written again");
-        assert!(crate::outside_holds(&card, &nets, true).expect("nft runs"));
+        assert!(crate::outside_holds(&card, block, true).expect("nft runs"));
     });
 }
 
@@ -5970,6 +5950,12 @@ fn the_looks_full_apply_of_six_hundred_nets_holds_the_lock_briefly() {
 
 /// A place of its own, for one network a test opens, to keep the table the
 /// host loads as it boots.
+/// The addresses a cluster gives its own machines, as a real one has them:
+/// what the outside card's table is keyed on in the tests that make it alone.
+fn machines() -> crate::Block {
+    "10.64.0.0/10".parse().expect("a block")
+}
+
 fn kept_for_boot() -> std::path::PathBuf {
     static OPENED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let opened = OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6206,7 +6192,7 @@ fn what_could_be_a_machine_s_and_no_socket_of_the_host_s_takes_is_not_answered()
             public_ports: Vec::new(),
             kept_for_boot: kept.clone(),
         };
-        assert!(crate::outside::keep(&card).expect("the table"));
+        assert!(crate::outside::keep(&card, machines(), &BTreeSet::new()).expect("the table"));
         let listening =
             std::net::TcpListener::bind((HOST, 2222)).expect("a listener of the host's");
         // Each question from a caller's port of its own: one that shared a port
@@ -6251,7 +6237,10 @@ fn what_could_be_a_machine_s_and_no_socket_of_the_host_s_takes_is_not_answered()
             public_ports: std::iter::once(30_000..=32_767).collect(),
             ..card.clone()
         };
-        assert!(crate::outside::keep(&single).expect("the table, of a single node"));
+        assert!(
+            crate::outside::keep(&single, machines(), &BTreeSet::new())
+                .expect("the table, of a single node")
+        );
         assert!(
             !answered((HOST, 50000), ACK),
             "in the span the machines' connections take theirs from: dropped"
@@ -6322,9 +6311,8 @@ ip -n {m} route replace default via 10.64.0.1",
         ));
         if !booted {
             host.within(|| {
-                crate::outside::keep(&card).expect("the worker's table");
-                crate::outside::translate([Ipv4Addr::new(10, 64, 0, 6)])
-                    .expect("the machine's net");
+                crate::outside::keep(&card, machines(), &BTreeSet::new())
+                    .expect("the worker's table");
             });
         }
     };
@@ -6392,8 +6380,8 @@ ip -n {m} route replace default via 10.64.0.1",
         cable(&host, true);
         std::thread::sleep(Duration::from_secs(5));
         host.within(|| {
-            crate::outside::keep(&card).expect("the worker's table, the worker back");
-            crate::outside::translate([Ipv4Addr::new(10, 64, 0, 6)]).expect("the machine's net");
+            crate::outside::keep(&card, machines(), &BTreeSet::new())
+                .expect("the worker's table, the worker back");
         });
         send.send(()).expect("the machine sends again");
         let reset = reset.recv().expect("the outside says");
@@ -6470,8 +6458,7 @@ fn a_kernel_that_refuses_the_table_that_answers_nothing_still_gives_machines_the
         network.apply(&routes(&first)).expect("apply");
         let table = nft(&["list", "table", "ip", "virtax-net"]).expect("the machines' way out");
         assert!(
-            table.contains("oifname \"vx-refused\" ip saddr @nets masquerade")
-                && table.contains("10.1.2.3"),
+            table.contains("oifname \"vx-refused\" ip saddr 10.0.0.0/14 masquerade"),
             "{table}"
         );
         assert!(nft(&["list", "table", "ip", "virtax-unanswered"]).is_err());
@@ -6479,10 +6466,10 @@ fn a_kernel_that_refuses_the_table_that_answers_nothing_still_gives_machines_the
             !kept.exists(),
             "nothing is left for the boot to load and the kernel to refuse"
         );
-        let (_, nets, unanswered) = network.outside_written().expect("written");
+        let (_, block, unanswered) = network.outside_written().expect("written");
         assert!(!unanswered);
         assert!(
-            crate::outside_holds(&card, &nets, false).expect("nft runs"),
+            crate::outside_holds(&card, block, false).expect("nft runs"),
             "the look counts only what the host took"
         );
         network
@@ -6907,8 +6894,7 @@ ip -n {m} route replace default via 10.64.0.1",
     ));
     let machine_address = Ipv4Addr::new(10, 64, 0, 6);
     host.within(|| {
-        crate::outside::keep(&card).expect("the worker's table");
-        crate::outside::translate([machine_address]).expect("the machine's net");
+        crate::outside::keep(&card, machines(), &BTreeSet::new()).expect("the worker's table");
     });
     let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -7516,8 +7502,8 @@ fn a_table_an_earlier_build_made_is_taken_over_and_its_old_chains_go() {
         assert!(
             text.contains("chain outward")
                 && text.contains("hook postrouting priority srcnat + 1")
-                && text.contains("ip saddr @nets counter name \"untranslated\" drop")
-                && text.contains("ip saddr @nets masquerade"),
+                && text.contains("ip saddr 10.0.0.0/14 counter name \"untranslated\" drop")
+                && text.contains("ip saddr 10.0.0.0/14 masquerade"),
             "the drop after srcnat, and the translation: {text}"
         );
         drop(network);
@@ -7628,13 +7614,13 @@ fn sources_heard(peer: u32, send: impl FnOnce()) -> Vec<(Ipv4Addr, u8)> {
         .collect()
 }
 
-/// A net an apply carries for the first time is in the translation before
-/// the programs carry it: when the translation cannot be written, the net is
-/// held back from the programs. Once written, the machine's first segment
-/// leaves translated.
+/// A net an apply carries for the first time is translated from its first
+/// segment, with no write of the outside table at that apply: the table is
+/// keyed on the machines' block from the network's open, so an nft that
+/// refuses every write after the open changes nothing.
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
-fn a_new_net_is_in_the_translation_before_the_programs_carry_it() {
+fn a_new_nets_first_segment_leaves_translated_with_no_write_at_its_apply() {
     isolated("translated-first", |settings| {
         let name = tap("vx-first");
         let mut carded = carded(settings, &name);
@@ -7644,9 +7630,7 @@ fn a_new_net_is_in_the_translation_before_the_programs_carry_it() {
             &refusing,
             "#!/bin/sh\n\
              [ \"$1\" = -f ] || exec nft \"$@\"\n\
-             in=$(cat)\n\
-             case \"$in\" in *'add element ip virtax-net nets'*) echo 'refused, as a test asks' >&2; exit 1 ;; esac\n\
-             printf '%s\\n' \"$in\" | nft \"$@\"\n",
+             echo 'refused, as a test asks' >&2; exit 1\n",
         )
         .expect("the refusing nft");
         std::fs::set_permissions(
@@ -7658,35 +7642,23 @@ fn a_new_net_is_in_the_translation_before_the_programs_carry_it() {
         carded
             .network
             .apply(&routes(&name))
-            .expect("the apply is made, the net its translation refused held back");
+            .expect("the apply, which writes nothing of the table");
         assert!(
-            !carried(&mut carded.network).contains(&machine),
-            "the programs do not carry the net yet"
+            carried(&mut carded.network).contains(&machine),
+            "the programs carry the net at its first apply"
         );
-        crate::outside::NFT.with(|nft| *nft.borrow_mut() = None);
         let frame = tcp_frame((machine, 40000), (carded.far, 443), SYN);
         let heard = sources_heard(carded.peer, || {
             std::io::Write::write_all(&mut &carded.machine, &frame).expect("the machine sends");
         });
-        assert!(
-            heard.iter().all(|(source, _)| *source != machine),
-            "the programs do not carry the net yet: {heard:?}"
-        );
-        carded
-            .network
-            .apply(&routes(&name))
-            .expect("the apply, nft as ever");
-        let frame = tcp_frame((machine, 40001), (carded.far, 443), SYN);
-        let heard = sources_heard(carded.peer, || {
-            std::io::Write::write_all(&mut &carded.machine, &frame).expect("the machine sends");
-        });
+        crate::outside::NFT.with(|nft| *nft.borrow_mut() = None);
         assert!(
             heard.contains(&(carded.near, SYN)),
-            "once written, its first segment leaves translated: {heard:?}"
+            "its first segment leaves translated: {heard:?}"
         );
         assert!(
             heard.iter().all(|(source, _)| *source != machine),
-            "{heard:?}"
+            "never under the machine's own address: {heard:?}"
         );
         drop(std::fs::remove_file(&refusing));
     });
@@ -7726,9 +7698,14 @@ fn a_held_nets_segments_are_translated_through_fifty_applies_that_change_other_n
                 }
                 sent
             });
-            for turn in 0..50 {
+            // Fifty applies at least, over half a second at least: an apply
+            // that writes no table takes about a millisecond.
+            let applying = std::time::Instant::now();
+            let mut turn = 0;
+            while turn < 50 || applying.elapsed() < Duration::from_millis(500) {
                 let given = if turn % 2 == 0 { &without } else { &with };
                 carded.network.apply(given).expect("apply");
+                turn += 1;
             }
             sending.store(false, std::sync::atomic::Ordering::SeqCst);
             let sent = sender.join().expect("the sender");
@@ -7762,9 +7739,7 @@ fn carried(network: &mut Network) -> BTreeSet<Ipv4Addr> {
 
 /// Something else on the host wipes the outside card's table, and before the
 /// worker's look an apply adds a net and takes one away: the apply is made
-/// all the same, but for the new net, held back from the programs while its
-/// translation cannot be written. The look puts the table back with the nets
-/// meant, and the next apply carries the new one.
+/// whole, the new net carried at once. The look puts the table back.
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn a_wiped_table_before_an_apply_that_adds_a_net_is_put_back() {
@@ -7800,43 +7775,34 @@ fn a_wiped_table_before_an_apply_that_adds_a_net_is_put_back() {
         );
         let mut after = before.clone();
         after.nets[1].address = new;
-        network
-            .apply(&after)
-            .expect("the apply is made, though the translation cannot take the new net");
-        assert_eq!(
-            carried(&mut network),
-            [here].into_iter().collect(),
-            "the net taken away is let go and the one kept carried; the new one held back"
-        );
-        let (seen_card, nets, unanswered) = network.outside_written().expect("known");
-        assert_eq!(seen_card, card);
-        assert!(
-            !crate::outside_holds(&card, &nets, unanswered).expect("nft runs"),
-            "the look finds the table not as meant"
-        );
-        network.outside_again().expect("written again");
-        assert!(
-            crate::outside_holds(&card, &[here, new].into_iter().collect(), unanswered)
-                .expect("nft runs"),
-            "back, with the nets meant"
-        );
-        network.apply(&after).expect("the next pass");
+        network.apply(&after).expect("the apply is made");
         assert_eq!(
             carried(&mut network),
             [here, new].into_iter().collect(),
-            "the new net carried once it is translated"
+            "the net taken away is let go, the new one carried"
+        );
+        let (seen_card, block, unanswered) = network.outside_written().expect("known");
+        assert_eq!(seen_card, card);
+        assert!(
+            !crate::outside_holds(&card, block, unanswered).expect("nft runs"),
+            "the look finds the table gone"
+        );
+        network.outside_again().expect("written again");
+        assert!(
+            crate::outside_holds(&card, block, unanswered).expect("nft runs"),
+            "back, with its rules"
         );
     });
 }
 
-/// A worker that starts again over its programs' pinned maps, with machines
-/// running, the outside table taken away meanwhile, and finds the host's nft
-/// refusing both the listing of the translation and its write: the nets the
-/// programs carried they go on carrying, a machine's tracked connection is
-/// not forgotten, and the look puts the translation back.
+/// A worker that starts again over its programs' pinned maps, with a
+/// machine running and the outside table taken away meanwhile: the start
+/// writes the table anew, keyed on the machines' block, the net the
+/// programs carried is carried still, its tracked connection is not
+/// forgotten, and its next segment leaves translated.
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
-fn a_start_whose_translation_cannot_be_written_goes_on_carrying_what_the_programs_carried() {
+fn a_start_over_the_pinned_maps_with_the_table_taken_away_goes_on_translated() {
     isolated("translated-start", |settings| {
         let name = tap("vx-start");
         let Carded {
@@ -7872,30 +7838,11 @@ fn a_start_whose_translation_cannot_be_written_goes_on_carrying_what_the_program
         };
         assert!(tracked(machine), "the machine's connection is tracked");
         drop(network);
-        // Something on the host took the table away meanwhile: the start
-        // makes it anew and cannot write its set.
         let taken = std::process::Command::new("nft")
             .args(["delete", "table", "ip", "virtax-net"])
             .status()
             .expect("nft runs");
         assert!(taken.success(), "the table taken away");
-        let refusing = std::env::temp_dir().join(format!("vx-nft-start-{}", std::process::id()));
-        std::fs::write(
-            &refusing,
-            "#!/bin/sh\n\
-             case \"$*\" in *'list set ip virtax-net nets'*) echo 'refused, as a test asks' >&2; exit 1 ;; esac\n\
-             [ \"$1\" = -f ] || exec nft \"$@\"\n\
-             in=$(cat)\n\
-             case \"$in\" in *'add element ip virtax-net nets'*) echo 'refused, as a test asks' >&2; exit 1 ;; esac\n\
-             printf '%s\\n' \"$in\" | nft \"$@\"\n",
-        )
-        .expect("the refusing nft");
-        std::fs::set_permissions(
-            &refusing,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
-        )
-        .expect("runnable");
-        crate::outside::NFT.with(|nft| *nft.borrow_mut() = Some(refusing.clone()));
         let mut network = Network::open(settings).expect("the network opens again");
         network.take_the_taps(&[crate::FoundTap {
             tap: name.clone(),
@@ -7903,25 +7850,420 @@ fn a_start_whose_translation_cannot_be_written_goes_on_carrying_what_the_program
             address: machine,
             coming: false,
         }]);
-        network
-            .apply(&given)
-            .expect("the first apply, the translation refused");
-        crate::outside::NFT.with(|nft| *nft.borrow_mut() = None);
+        network.apply(&given).expect("the first apply");
         assert!(
             carried(&mut network).contains(&machine),
             "the net the programs carried is carried still"
         );
         assert!(tracked(machine), "its connection is not forgotten");
-        let (card, nets, unanswered) = network.outside_written().expect("known");
+        let (card, block, unanswered) = network.outside_written().expect("known");
         assert!(
-            !crate::outside_holds(&card, &nets, unanswered).expect("nft runs"),
-            "the look finds the translation not as meant"
+            crate::outside_holds(&card, block, unanswered).expect("nft runs"),
+            "the start wrote the table whole"
         );
-        network.outside_again().expect("written again");
+        let frame = tcp_frame((machine, 40021), (far, 443), SYN);
+        let heard = sources_heard(peer, || {
+            std::io::Write::write_all(&mut &queue, &frame).expect("the machine sends");
+        });
+        assert!(heard.contains(&(near, SYN)), "out, translated: {heard:?}");
         assert!(
-            crate::outside_holds(&card, &nets, unanswered).expect("nft runs"),
-            "and puts it back"
+            heard.iter().all(|(source, _)| *source != machine),
+            "{heard:?}"
         );
-        drop(std::fs::remove_file(&refusing));
+    });
+}
+
+/// The table the build before this one wrote at its open, for card `vx-out`:
+/// its rules name the set `nets`, which it fills only at its first apply and
+/// never empties at its open.
+const THE_BUILD_BEFORES_OPEN: &str = "table ip virtax-net {\n\
+     \tset nets { type ipv4_addr; }\n\
+     \tcounter untranslated { }\n\
+     \tchain out { type nat hook postrouting priority srcnat; policy accept; }\n\
+     \tchain outward { type filter hook postrouting priority srcnat + 1; policy accept; }\n\
+     }\n\
+     flush chain ip virtax-net out\n\
+     flush chain ip virtax-net outward\n\
+     add rule ip virtax-net outward oifname \"vx-out\" ip saddr @nets counter name untranslated drop\n\
+     add rule ip virtax-net out oifname \"vx-out\" ip saddr @nets masquerade\n";
+
+fn nft_written(ruleset: &str) {
+    let mut written = std::process::Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("nft runs");
+    std::io::Write::write_all(
+        written.stdin.as_mut().expect("its input"),
+        ruleset.as_bytes(),
+    )
+    .expect("the ruleset");
+    drop(written.stdin.take());
+    assert!(written.wait().expect("nft ends").success(), "{ruleset}");
+}
+
+/// A worker given the build before again, over the table this one wrote: its
+/// open writes its rules on the set, and before its first apply a machine's
+/// first segment leaves translated all the same, the set holding the
+/// machine's net: here, one the programs carried as this build opened.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_build_before_given_again_translates_a_machine_carried_at_this_ones_open() {
+    isolated("back-open", |settings| {
+        let name = tap("vx-back-o");
+        let Carded {
+            settings,
+            mut network,
+            machine: queue,
+            peer,
+            near,
+            far,
+        } = carded(settings, &name);
+        let machine = Ipv4Addr::new(10, 1, 2, 3);
+        network.apply(&routes(&name)).expect("apply");
+        drop(network);
+        let network =
+            Network::open(settings).expect("this build opens again, over the pinned maps");
+        nft_written(THE_BUILD_BEFORES_OPEN);
+        let frame = tcp_frame((machine, 40100), (far, 443), SYN);
+        let heard = sources_heard(peer, || {
+            std::io::Write::write_all(&mut &queue, &frame).expect("the machine sends");
+        });
+        assert!(
+            heard.contains(&(near, SYN)),
+            "its first segment leaves translated: {heard:?}"
+        );
+        assert!(
+            heard.iter().all(|(source, _)| *source != machine),
+            "{heard:?}"
+        );
+        drop(network);
+    });
+}
+
+/// The same, for a machine this build began to carry after its open: the
+/// look wrote the set for it, off every apply.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_build_before_given_again_translates_a_machine_carried_since_once_a_look_kept_the_set() {
+    isolated("back-look", |settings| {
+        let name = tap("vx-back-l");
+        let mut carded = carded(settings, &name);
+        let machine = Ipv4Addr::new(10, 1, 2, 3);
+        carded.network.apply(&routes(&name)).expect("apply");
+        let due = carded
+            .network
+            .outside_set_due()
+            .expect("due once the apply named nets");
+        assert!(due.contains(&machine), "{due:?}");
+        let network = std::sync::Mutex::new(carded.network);
+        let writer = crate::OutsideSetWriter::default();
+        assert!(
+            writer
+                .keep(&network, false)
+                .expect("the look writes the set")
+        );
+        assert_eq!(
+            network.lock().expect("the network").outside_set_due(),
+            None,
+            "and it is due no more"
+        );
+        nft_written(THE_BUILD_BEFORES_OPEN);
+        let frame = tcp_frame((machine, 40110), (carded.far, 443), SYN);
+        let heard = sources_heard(carded.peer, || {
+            std::io::Write::write_all(&mut &carded.machine, &frame).expect("the machine sends");
+        });
+        assert!(
+            heard.contains(&(carded.near, SYN)),
+            "its first segment leaves translated: {heard:?}"
+        );
+        assert!(
+            heard.iter().all(|(source, _)| *source != machine),
+            "{heard:?}"
+        );
+    });
+}
+
+/// A table an older build wrote, its rules on the set and the set full: this
+/// build's open keys both rules on the machines' block, leaves no rule on the
+/// set, and keeps every element it found, for a way back.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_older_tables_rules_on_a_full_set_are_taken_over_and_its_elements_kept() {
+    isolated("older-full", |mut settings| {
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        netlink
+            .make_pair("vx-out", "vx-outp")
+            .expect("a card to the outside");
+        nft_written(THE_BUILD_BEFORES_OPEN);
+        nft_written("add element ip virtax-net nets { 10.1.2.3, 10.1.2.4, 10.1.9.9 }\n");
+        settings.outside = Some(Outside {
+            card: "vx-out".parse().expect("a device name"),
+            source_ports: None,
+            public: Vec::new(),
+            public_ports: Vec::new(),
+            kept_for_boot: kept_for_boot(),
+        });
+        let network = Network::open(settings).expect("the network opens over it");
+        let text = nft(&["list", "table", "ip", "virtax-net"]).expect("the table");
+        assert!(
+            !text.contains("@nets"),
+            "no rule on the set is left: {text}"
+        );
+        assert!(
+            text.contains("oifname \"vx-out\" ip saddr 10.0.0.0/14 masquerade")
+                && text.contains(
+                    "oifname \"vx-out\" ip saddr 10.0.0.0/14 counter name \"untranslated\" drop"
+                ),
+            "both rules keyed on the block: {text}"
+        );
+        assert!(
+            ["10.1.2.3", "10.1.2.4", "10.1.9.9"]
+                .iter()
+                .all(|element| text.contains(element)),
+            "every element kept: {text}"
+        );
+        assert_eq!(text.matches("masquerade").count(), 1, "{text}");
+        let (card, block, unanswered) = network.outside_written().expect("written");
+        assert!(crate::outside_holds(&card, block, unanswered).expect("nft runs"));
+    });
+}
+
+/// A block configured with host bits is written and looked for masked, as
+/// nft lists it: the look does not find the table gone for it.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_block_given_with_host_bits_is_written_and_found_masked() {
+    isolated("host-bits", |mut settings| {
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        netlink
+            .make_pair("vx-out", "vx-outp")
+            .expect("a card to the outside");
+        settings.addresses = crate::Block::new(Ipv4Addr::new(10, 1, 2, 3), 14).expect("a block");
+        settings.outside = Some(Outside {
+            card: "vx-out".parse().expect("a device name"),
+            source_ports: None,
+            public: Vec::new(),
+            public_ports: Vec::new(),
+            kept_for_boot: kept_for_boot(),
+        });
+        let network = Network::open(settings).expect("the network opens");
+        let text = nft(&["list", "table", "ip", "virtax-net"]).expect("the table");
+        assert!(text.contains("ip saddr 10.0.0.0/14 masquerade"), "{text}");
+        let (card, block, unanswered) = network.outside_written().expect("written");
+        assert!(
+            crate::outside_holds(&card, block, unanswered).expect("nft runs"),
+            "found whole, not gone"
+        );
+    });
+}
+
+/// An nft that, asked to write, says its pid in `pid` and never ends.
+fn hanging_nft(pid: &std::path::Path) -> std::path::PathBuf {
+    let hanging = std::env::temp_dir().join(format!(
+        "vx-nft-hangs-{}-{}",
+        std::process::id(),
+        pid.file_name().and_then(|name| name.to_str()).unwrap_or("")
+    ));
+    std::fs::write(
+        &hanging,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = -f ] || exec nft \"$@\"\necho $$ > {}\nexec sleep 60\n",
+            pid.display()
+        ),
+    )
+    .expect("the hanging nft");
+    std::fs::set_permissions(
+        &hanging,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+    )
+    .expect("runnable");
+    hanging
+}
+
+/// Whether the process `pid` is still there, a zombie not waited for
+/// included.
+fn alive(pid: &str) -> bool {
+    std::path::Path::new(&format!("/proc/{}", pid.trim())).exists()
+}
+
+/// The addresses the outside table's set holds on the host now.
+fn set_on_the_host() -> String {
+    nft(&["list", "set", "ip", "virtax-net", "nets"]).unwrap_or_default()
+}
+
+/// The stop's write of the set is bounded: an nft that never ends is killed
+/// within the bound, the stop goes on, and what it did not write is not
+/// recorded as written.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_stops_write_of_the_set_ends_within_its_bound_though_nft_hangs() {
+    isolated("set-stop-hangs", |settings| {
+        let name = tap("vx-set-h");
+        let mut carded = carded(settings, &name);
+        carded.network.apply(&routes(&name)).expect("apply");
+        let network = std::sync::Mutex::new(carded.network);
+        let writer = crate::OutsideSetWriter::default();
+        let pid = std::env::temp_dir().join(format!("vx-set-hangs-{}.pid", std::process::id()));
+        let hanging = hanging_nft(&pid);
+        crate::outside::NFT.with(|nft| *nft.borrow_mut() = Some(hanging.clone()));
+        let began = std::time::Instant::now();
+        let written = writer.keep_at_the_stop(&network);
+        let took = began.elapsed();
+        crate::outside::NFT.with(|nft| *nft.borrow_mut() = None);
+        assert!(
+            written.is_err(),
+            "the write is said to have failed: {written:?}"
+        );
+        assert!(
+            took < crate::STOP_WAITS + Duration::from_secs(4),
+            "the stop went on within its bound: {took:?}"
+        );
+        let pid = std::fs::read_to_string(&pid).expect("the hanging nft said its pid");
+        assert!(!alive(&pid), "its nft is killed and waited for");
+        assert!(
+            network
+                .lock()
+                .expect("the network")
+                .outside_set_due()
+                .is_some(),
+            "what was not written is not recorded as written"
+        );
+        drop(std::fs::remove_file(&hanging));
+    });
+}
+
+/// The stop does not wait for a write already running longer than
+/// STOP_WAITS: it kills that write's nft, writes the set itself, and no
+/// write comes after it.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_stop_kills_a_write_that_hangs_and_writes_the_set_itself() {
+    isolated("set-stop-kills", |settings| {
+        let name = tap("vx-set-k");
+        let mut carded = carded(settings, &name);
+        carded.network.apply(&routes(&name)).expect("apply");
+        let network = std::sync::Mutex::new(carded.network);
+        let writer = crate::OutsideSetWriter::default();
+        let pid = std::env::temp_dir().join(format!("vx-set-kills-{}.pid", std::process::id()));
+        let hanging = hanging_nft(&pid);
+        std::thread::scope(|scope| {
+            let look = scope.spawn(|| {
+                crate::outside::NFT.with(|nft| *nft.borrow_mut() = Some(hanging.clone()));
+                writer.keep(&network, false)
+            });
+            let waiting = std::time::Instant::now();
+            while !pid.exists() && waiting.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(pid.exists(), "the look's nft runs, and hangs");
+            let began = std::time::Instant::now();
+            let stopped = writer.keep_at_the_stop(&network);
+            let took = began.elapsed();
+            assert_eq!(stopped.ok(), Some(true), "the stop wrote the set itself");
+            assert!(
+                took >= crate::STOP_WAITS && took < crate::STOP_WAITS + Duration::from_millis(800),
+                "it waited STOP_WAITS for the look, no longer: {took:?}"
+            );
+            let looked = look.join().expect("the look's thread");
+            assert!(looked.is_err(), "the look's write is killed: {looked:?}");
+        });
+        let pid = std::fs::read_to_string(&pid).expect("its pid");
+        assert!(!alive(&pid), "the look's nft is gone");
+        assert!(
+            set_on_the_host().contains("10.1.2.3"),
+            "{}",
+            set_on_the_host()
+        );
+        assert_eq!(
+            writer.keep(&network, false).ok(),
+            Some(false),
+            "no write after the stop's"
+        );
+        drop(std::fs::remove_file(&hanging));
+    });
+}
+
+/// Two writes of the set made to cross (the look's read before an apply
+/// adds a net, the after-apply write's read after it): they go one at a
+/// time, so the set on the host holds the new net when both are done, or
+/// the set is due again. Never the old set on the host and the new one
+/// recorded.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn two_writes_of_the_set_never_leave_an_older_set_last() {
+    isolated("set-crossed", |settings| {
+        let name = tap("vx-set-x");
+        let mut carded = carded(settings, &name);
+        let new = Ipv4Addr::new(10, 1, 2, 9);
+        let before = routes(&name);
+        let mut after = before.clone();
+        let mut another = after.nets[1].clone();
+        another.address = new;
+        after.nets.push(another);
+        carded.network.apply(&before).expect("apply");
+        let network = std::sync::Mutex::new(carded.network);
+        let writer = crate::OutsideSetWriter::default();
+        let barrier = || std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (older_at_nft, older_go, newer_at_record, newer_go) =
+            (barrier(), barrier(), barrier(), barrier());
+        let newer_reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook: crate::set_writer::Hook = {
+            let (older_at_nft, older_go) = (older_at_nft.clone(), older_go.clone());
+            let (newer_at_record, newer_go) = (newer_at_record.clone(), newer_go.clone());
+            let reached = newer_reached.clone();
+            std::sync::Arc::new(move |stage, nets| match (stage, nets.contains(&new)) {
+                (crate::set_writer::Stage::BeforeNft, false) => {
+                    older_at_nft.wait();
+                    older_go.wait();
+                }
+                (crate::set_writer::Stage::BeforeRecord, true) => {
+                    reached.store(true, std::sync::atomic::Ordering::SeqCst);
+                    newer_at_record.wait();
+                    newer_go.wait();
+                }
+                _ => {}
+            })
+        };
+        writer.hold_at(hook);
+        std::thread::scope(|scope| {
+            let older = scope.spawn(|| writer.keep(&network, true));
+            older_at_nft.wait();
+            network
+                .lock()
+                .expect("the network")
+                .apply(&after)
+                .expect("an apply adds a net");
+            let newer = scope.spawn(|| writer.keep(&network, false));
+            // Without one write at a time, the newer write runs its nft now and
+            // waits before its record; with it, it waits for the older one.
+            let waiting = std::time::Instant::now();
+            while !newer_reached.load(std::sync::atomic::Ordering::SeqCst)
+                && waiting.elapsed() < Duration::from_millis(500)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let crossed = newer_reached.load(std::sync::atomic::Ordering::SeqCst);
+            if crossed {
+                newer_at_record.wait();
+            }
+            older_go.wait();
+            older.join().expect("the older write").expect("written");
+            if !crossed {
+                newer_at_record.wait();
+            }
+            newer_go.wait();
+            newer.join().expect("the newer write").expect("written");
+        });
+        let on_the_host = set_on_the_host();
+        let due = network.lock().expect("the network").outside_set_due();
+        assert!(
+            on_the_host.contains(&new.to_string()) || due.is_some(),
+            "the new net is on the host, or the set is due again: host {on_the_host}, due {due:?}"
+        );
+        assert!(
+            on_the_host.contains(&new.to_string()),
+            "one at a time, the newer write lands last: {on_the_host}"
+        );
     });
 }

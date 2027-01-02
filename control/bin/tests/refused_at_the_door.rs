@@ -311,3 +311,40 @@ async fn a_block_that_is_not_one_is_refused_by_every_operation_that_takes_blocks
             .expect("the refusal names the block");
     assert_eq!(detail.block, "10.50.0.6/24");
 }
+
+/// A network's range that does not read as an IPv4 block passes the API's
+/// look at the addresses the cluster gives its machines, which leaves it to
+/// the cluster, and the cluster refuses it: no network is made with it.
+#[tokio::test]
+async fn a_networks_range_that_is_no_block_is_refused_and_makes_no_network() {
+    use network::network_client::NetworkClient;
+    let bench = bench().await;
+    let mut n = NetworkClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    for range in [
+        "nonsense",
+        "10.100.0.0",
+        "10.100.0.0/0",
+        "10.100.0.0/33",
+        "2001:db8::/64",
+    ] {
+        let refused = n
+            .create(network::CreateRequest {
+                extern_: None,
+                described: None,
+                range: Some(s(range)),
+            })
+            .await
+            .expect_err(range);
+        assert_eq!(
+            refused.code(),
+            Code::InvalidArgument,
+            "{range}: {refused:?}"
+        );
+    }
+    let listed = n
+        .list(network::ListRequest::default())
+        .await
+        .expect("the networks")
+        .into_inner();
+    assert!(listed.networks.is_empty(), "none made: {listed:?}");
+}
